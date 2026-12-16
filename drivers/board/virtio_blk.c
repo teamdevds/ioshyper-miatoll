@@ -46,6 +46,9 @@
 
 /* the request types we use */
 #define VIRTIO_BLK_T_IN         0
+#define VIRTIO_BLK_T_OUT        1
+#define VIRTIO_BLK_T_FLUSH      4
+#define VIRTIO_BLK_F_FLUSH      9
 #define VIRTIO_BLK_S_OK         0
 
 #define VIRTIO_BLK_SECTOR       512             /* virtio-blk counts in these, always */
@@ -141,16 +144,21 @@ reg_write64(struct blk_device *d, uint32_t reg, uint64_t value)
  * One read.  `data` is kernel memory that need not be page aligned and whose pages need
  * not be next to each other in physical memory, so it goes on the queue a page at a time.
  */
+/* (2026-11-23) boot-arg virtio_blk_write=1: the disk takes writes too (QEMU: the flash store's tests) */
+static bool blk_writable;
+static bool blk_flushes;        /* VIRTIO_BLK_F_FLUSH taken: the device caches writes until a flush */
+
 static int
-blk_read(struct blk_device *d, uint64_t offset, void *data, size_t len)
+blk_rw(struct blk_device *d, uint64_t offset, void *data, size_t len, bool write)
 {
+	bool flush = write && data == NULL && len == 0;    /* (a flush: no data) */
 	vm_offset_t va = (vm_offset_t)data;
 	uint16_t idx = 0;
 	size_t done = 0;
 	uint64_t deadline;
 	int error = 0;
 
-	if (len == 0 || len > BLK_MAX_XFER) {
+	if ((len == 0 && !flush) || len > BLK_MAX_XFER) {
 		return EINVAL;
 	}
 	if ((offset % VIRTIO_BLK_SECTOR) != 0) {
@@ -163,7 +171,7 @@ blk_read(struct blk_device *d, uint64_t offset, void *data, size_t len)
 
 	lck_mtx_lock(&d->lock);
 
-	d->hdr->type = VIRTIO_BLK_T_IN;
+	d->hdr->type = flush ? VIRTIO_BLK_T_FLUSH : (write ? VIRTIO_BLK_T_OUT : VIRTIO_BLK_T_IN);
 	d->hdr->reserved = 0;
 	d->hdr->sector = offset / VIRTIO_BLK_SECTOR;
 	*d->status = 0xff;
@@ -189,7 +197,7 @@ blk_read(struct blk_device *d, uint64_t offset, void *data, size_t len)
 		}
 		d->desc[idx].addr = kvtophys(at);
 		d->desc[idx].len = (uint32_t)chunk;
-		d->desc[idx].flags = DESC_F_WRITE | DESC_F_NEXT;
+		d->desc[idx].flags = (write ? 0 : DESC_F_WRITE) | DESC_F_NEXT;   /* (a write: the device reads it) */
 		d->desc[idx].next = (uint16_t)(idx + 1);
 		idx++;
 		done += chunk;
@@ -241,6 +249,52 @@ blk_read(struct blk_device *d, uint64_t offset, void *data, size_t len)
 	return error;
 }
 
+static int
+blk_read(struct blk_device *d, uint64_t offset, void *data, size_t len)
+{
+	return blk_rw(d, offset, data, len, false);
+}
+
+/* (2026-11-23) for the kernel's own users (the flash store): whole sectors, up to BLK_MAX_XFER a call */
+int hakios_vblk_rw(uint64_t offset, void *data, size_t len, bool write);
+int
+hakios_vblk_rw(uint64_t offset, void *data, size_t len, bool write)
+{
+	if (!blk_ready) {
+		return ENXIO;
+	}
+	if (write && !blk_writable) {
+		return EROFS;
+	}
+	for (size_t done = 0; done < len;) {
+		size_t chunk = len - done > BLK_MAX_XFER ? BLK_MAX_XFER : len - done;
+		int error = blk_rw(&blk_dev, offset + done, (uint8_t *)data + done, chunk, write);
+
+		if (error) {
+			return error;
+		}
+		done += chunk;
+	}
+	return 0;
+}
+
+int hakios_vblk_flush(void);
+int
+hakios_vblk_flush(void)
+{
+	if (!blk_ready) {
+		return ENXIO;
+	}
+	return blk_flushes ? blk_rw(&blk_dev, 0, NULL, 0, true) : 0;
+}
+
+uint64_t hakios_vblk_bytes(void);
+uint64_t
+hakios_vblk_bytes(void)
+{
+	return blk_ready ? blk_dev.capacity * VIRTIO_BLK_SECTOR : 0;
+}
+
 /* ---- the block device ---- */
 
 static int
@@ -249,7 +303,7 @@ blk_dev_open(__unused dev_t dev, int flags, __unused int devtype, __unused proc_
 	if (!blk_ready) {
 		return ENXIO;
 	}
-	if (flags & FWRITE) {
+	if ((flags & FWRITE) && !blk_writable) {
 		return EROFS;
 	}
 	return 0;
@@ -275,8 +329,8 @@ blk_dev_strategy(buf_t bp)
 		buf_biodone(bp);
 		return;
 	}
-	if (!(buf_flags(bp) & B_READ)) {
-		buf_seterror(bp, EROFS);         /* this device never writes */
+	if (!(buf_flags(bp) & B_READ) && !blk_writable) {
+		buf_seterror(bp, EROFS);         /* this device never writes (but virtio_blk_write=1) */
 		buf_biodone(bp);
 		return;
 	}
@@ -311,7 +365,7 @@ blk_dev_strategy(buf_t bp)
 			if (chunk > BLK_MAX_XFER) {
 				chunk = BLK_MAX_XFER;
 			}
-			error = blk_read(d, offset + done, dst + done, chunk);
+			error = blk_rw(d, offset + done, dst + done, chunk, !(buf_flags(bp) & B_READ));
 			done += chunk;
 		}
 		buf_setresid(bp, (uint32_t)(buf_count(bp) - (error ? 0 : done)));
@@ -454,8 +508,19 @@ blk_attach(struct blk_device *d, int slot)
 	reg_write(d, VIRTIO_STATUS, STATUS_ACKNOWLEDGE);
 	reg_write(d, VIRTIO_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
 	/* nothing in the low half is wanted; bit 32 is VIRTIO_F_VERSION_1 */
-	reg_write(d, VIRTIO_DRIVER_FEATURES_SEL, 0);
-	reg_write(d, VIRTIO_DRIVER_FEATURES, 0);
+	{
+		uint32_t offered, wanted = 0;
+
+		reg_write(d, VIRTIO_DEVICE_FEATURES_SEL, 0);
+		offered = reg_read(d, VIRTIO_DEVICE_FEATURES);
+		/* (2026-11-23) writable: the device's write cache, flushed when asked (without it QEMU flushes every write) */
+		if (blk_writable && (offered & (1u << VIRTIO_BLK_F_FLUSH))) {
+			wanted |= 1u << VIRTIO_BLK_F_FLUSH;
+			blk_flushes = true;
+		}
+		reg_write(d, VIRTIO_DRIVER_FEATURES_SEL, 0);
+		reg_write(d, VIRTIO_DRIVER_FEATURES, wanted);
+	}
 	reg_write(d, VIRTIO_DRIVER_FEATURES_SEL, 1);
 	reg_write(d, VIRTIO_DRIVER_FEATURES, 1);
 	reg_write(d, VIRTIO_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK);
@@ -498,6 +563,11 @@ hakios_virtio_blk_init(void)
 	struct blk_device *d = &blk_dev;
 	int slot;
 
+	{
+		uint32_t w = 0;
+
+		blk_writable = PE_parse_boot_argn("virtio_blk_write", &w, sizeof(w)) && w != 0;
+	}
 	if (!PE_parse_boot_argn("virtio_blk", &enabled, sizeof(enabled)) || !enabled) {
 		return;
 	}

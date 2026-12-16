@@ -140,6 +140,16 @@ hakios_guard_configure(bool hpf, uint32_t gain)
 	guard.gain = (1ull << 60) / amplitude(gain > HAKIOS_GUARD_MAX_GAIN ? HAKIOS_GUARD_MAX_GAIN : gain);
 }
 
+/* (2026-12-11 vol2) the peak limit in eighths of a dB under full scale at Android's level (default PEAK_LIMIT, 3 dB):
+ * popsicle sets 0 (owner wanted louder; the limiter still holds every sample at full scale, the power limits stay) */
+static uint32_t peak_limit = PEAK_LIMIT;
+
+void
+hakios_guard_peak_limit(uint32_t eighths)
+{
+	peak_limit = eighths > PEAK_LIMIT ? PEAK_LIMIT : eighths;
+}
+
 void
 hakios_guard_attenuation(uint32_t below)
 {
@@ -222,8 +232,8 @@ block(int16_t *frames, uint32_t count)
 
 	/* the peaks: no sample over the limit at the speaker (and none over full scale) */
 	ceiling = FULL_SCALE - 1;
-	if (attenuation != HAKIOS_GUARD_SILENT && attenuation < PEAK_LIMIT) {
-		ceiling = (uint64_t)FULL_SCALE * amplitude(PEAK_LIMIT - attenuation) >> 30;
+	if (attenuation != HAKIOS_GUARD_SILENT && attenuation < peak_limit) {
+		ceiling = (uint64_t)FULL_SCALE * amplitude(peak_limit - attenuation) >> 30;
 	}
 	for (uint32_t f = 0; f < count; f++) {
 		/* (the power guard's gain moves from the last block's to this one's across the block) */

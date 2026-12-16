@@ -108,7 +108,9 @@ ln -s /var/jb/usr/lib/TweakInject "$OUT/root/var/jb/Library/MobileSubstrate/Dyna
 # port can be worked on. Nothing starts it -- a scenario does (userland/userland/rc.jobs.ssh) -- and the
 # key that lets anyone in is not in the repository. dropbear would have been smaller, but its
 # package here depends on libtomcrypt1 and libtommath1, which are in no suite of this repository.
-PREINSTALL=${PREINSTALL-"debianutils launchctl preferenceloader openssh-server openssh-client openssh-sftp-server libssl3 libmd0"}
+# (2026-11-24) ldid and unzip (with libplist3, ldid's): what installerd, the system's IPA installer
+# (components/installer/installerd.m), unpacks and signs an app with.
+PREINSTALL=${PREINSTALL-"debianutils launchctl preferenceloader openssh-server openssh-client openssh-sftp-server libssl3 libmd0 libplist3 ldid unzip"}
 if [ -n "$PREINSTALL" ]; then
 	get "$MIRROR/dists/iphoneos-arm64-rootless/$SUITE/main/binary-iphoneos-arm64/Packages" Packages
 	MIRROR="$MIRROR" python3 "$ROOT/tools/jb-preinstall.py" "$OUT/root" "$OUT/debs/Packages" "$OUT/debs" $PREINSTALL

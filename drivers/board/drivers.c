@@ -28,10 +28,14 @@
 extern void hakios_bt_uart_init(void);
 extern void hakios_scmi_perf_init(void);
 extern void hakios_prof_start(void);            /* osfmk/arm64/prof.c */
+extern void hakios_rear_init(void);             /* bsd/dev/board/rear.c */
 extern void hakios_backlight_init(void);        /* bsd/dev/board/backlight.c */
 extern void hakios_thermal_init(void);          /* bsd/dev/board/thermal.c */
 extern void hakios_imu_init(void);              /* bsd/dev/board/imu.c */
 extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
+extern void hakios_peach_init(void);            /* bsd/dev/board/nw.c */
+extern void hakios_cam8_init(void);             /* bsd/dev/board/camera_sm8850.c */
+extern void hakios_haptic_cs40l26_init(void);   /* bsd/dev/board/haptic_cs40l26.c */
 
 /* The touch screen: the driver of the controller this board has, if it lists one. */
 static void
@@ -44,6 +48,12 @@ touch_controller_init(void)
 			hakios_fts_init();
 		} else {
 			hakios_say("touch: this board's FocalTech FT3658U has no driver in this kernel (CONFIG_TOUCH_FTS)\n");
+		}
+	} else if (hakios_board_has(HAKIOS_HAS_TOUCH_S3910)) {
+		if (CONFIG_TOUCH_SYNAPTICS) {
+			hakios_synaptics_init();
+		} else {
+			hakios_say("touch: this board's Synaptics S3910P has no driver in this kernel (CONFIG_TOUCH_SYNAPTICS)\n");
 		}
 	} else if (hakios_board_has(HAKIOS_HAS_TOUCH_FT5X06)) {
 		if (CONFIG_TOUCH_FT5X06) {
@@ -87,6 +97,9 @@ hakios_drivers_init(void)
 		hakios_virtio_input_init();  /* boot-arg virtio_input=1: QEMU's pointer and keyboard */
 	}
 	touch_controller_init();        /* boot-arg touchscreen=1: the touch screen, by the driver of the controller the board lists */
+	if (CONFIG_TOUCH_GOODIX && hakios_board_has(HAKIOS_HAS_REAR_DISPLAY)) {
+		hakios_goodix_rear_init();  /* (2026-12-06) the rear screen's GT9615 (board/goodix.c): on by default, rear_touch=0 off */
+	}
 	if (CONFIG_PROFILER) {
 		hakios_prof_start();  /* boot-arg hakios_prof=NAME: a sampling profiler */
 	}
@@ -103,11 +116,20 @@ hakios_drivers_init(void)
 		hakios_ufs_init();  /* the phone's storage, read only */
 	}
 	hakios_net_init();             /* en0, if something carries its frames */
+	if (CONFIG_WIFI_PEACH && hakios_board_has(HAKIOS_HAS_WIFI_PEACH)) {
+		hakios_peach_init();  /* (popsicle) nw=1: en0 and Darwin's Wi-Fi now, the radio on PCIe 0 peach_wait s later */
+	}
 	if (CONFIG_ADRENO_A6XX) {
 		hakios_adreno_init();  /* boot-arg adreno=N: the GPU */
 	}
+	if (CONFIG_ADRENO_GEN8 && hakios_board_has(HAKIOS_HAS_GPU_GEN8)) {
+		hakios_gen8_init();     /* (popsicle) gpu=1: the Adreno 840v2 */
+	}
 	if (CONFIG_BACKLIGHT) {
 		hakios_backlight_init();  /* boot-arg backlight=N: the panel's light, hw.backlight.* */
+	}
+	if (CONFIG_REAR_DISPLAY) {
+		hakios_rear_init();  /* (popsicle) rear=0 leaves it: the rear panel off at boot, /dev/hakios-rear for reard */
 	}
 	if (CONFIG_QCOM_THERMAL) {
 		hakios_thermal_init();  /* boot-arg thermal=N: held back when hot, hw.thermal.* */
@@ -119,6 +141,10 @@ hakios_drivers_init(void)
 	}
 	if (CONFIG_AUDIO_DSP) {
 		hakios_adsp_init();  /* boot-arg adsp=1: the audio DSP; sound, the microphones and the battery's details follow it */
+	}
+	if (CONFIG_MODEM_SM8850 && hakios_board_has(HAKIOS_HAS_MODEM_SM8850)) {
+		hakios_sm8850_adsp_mpss_start();  /* (popsicle) mpss=1 / cell=1: the modem, on a thread of its own, first */
+		hakios_sm8850_adsp_init();        /* (popsicle) adsp=1: the SM8850 audio DSP (16.5's modem came up only with it) */
 	}
 	if (CONFIG_MODEM_SM7325) {
 		hakios_mpss_init();  /* boot-arg modem=1: the modem started and linked (board feature "modem-sm7325") */
@@ -135,14 +161,21 @@ hakios_drivers_init(void)
 	if (CONFIG_HAPTIC) {
 		hakios_haptic_init();  /* boot-arg haptic=N: the vibration motor */
 	}
+	if (CONFIG_HAPTIC_CS40L26) {
+		hakios_haptic_cs40l26_init();  /* (popsicle) haptic=N: its CS40L26 (feature haptic-cs40l26; it checks the board) */
+	}
 	if (CONFIG_IMU_LSM6DSO) {
 		hakios_imu_init();  /* boot-arg sensors=N: the motion sensor, the phone's orientation */
 	}
 	if (CONFIG_TORCH) {
 		hakios_torch_init();  /* boot-arg torch=N: the flashlight */
 	}
+	hakios_vbat_init();  /* boot-arg vbat=1: popsicle's battery level from its voltage (after the buttons' SPMI lock exists) */
 	if (CONFIG_CAMERA_SM7325) {
 		hakios_camera_init();  /* boot-arg cam=N: the cameras */
+	}
+	if (CONFIG_CAMERA_SM8850) {
+		hakios_cam8_init();  /* (popsicle) cam=5 or cam8=N: the four cameras (feature camera-sm8850; it checks the board) */
 	}
 	if (CONFIG_BT_WCN_UART) {
 		hakios_bt_uart_init();  /* boot-arg bt=1: Bluetooth UART identification, after RPMh/SPMI users */

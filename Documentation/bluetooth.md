@@ -66,6 +66,14 @@ bluetooth {
 The files are the phone's own, from its Android (`adb pull /vendor/bt_firmware/image/ userland/fw-bt/` at the top of
 the checkout; `userland/userland/build.sh` puts them into `fw/`). `tools/boards.py status NAME` says which a phone sends.
 
+Optional, for a controller wired as popsicle's (Xiaomi 17 Pro Max: a combo chip whose BT_EN is a GPIO of a PMIC on the
+second SPMI bus of a version 8 arbiter): `enable-bus = <1>` (the SoC file's `spmi { }` then gives `cnfg-bus1`, that
+bus's table of owners), `wlan-en` (the chip's Wi-Fi half's enable pin, raised before BT_EN and put back at the end),
+`uart-pulls` and `uart-egpio` (the UART pins' pulls and TLMM's bit 12). After the firmware and its HCI_Reset the
+controller is told to stop sending its own log (btqca's 0xfc17, sub-command 0x14): `bt-uart: the controller's own
+log off`. The log says the enable GPIO's channel: `bt-uart: enable GPIO PPID 0x98c: channel N of the arbiter (SPMI bus
+1)` (popsicle: 2234 under the iOS 16.5 port).
+
 ## The firmware
 
 As Linux's Qualcomm driver sends it (`board/bt_qca.h`, written from what that driver does): each file in segments of at
@@ -88,6 +96,7 @@ port of iOS built on it, APSL 2.0):
 | `0x04` | Read Local Supported Commands: the LE commands bluetoothd counts on, and the reporting above, said. |
 | `0x08` | The controller's own vendor events not handed on: bluetoothd would take them for Broadcom's. |
 | `0x10` | LE Read Periodic Advertiser List Size answered: after the one extended-advertising command of the initialisation, a controller may refuse legacy LE scanning. |
+| `0x20` | LE commands a Qualcomm controller refuses answered done, never sent: 0x2007 (Read Advertising Physical Channel Tx Power, 0 dBm: bluetoothd restarts when it fails), 0x2024, 0x2031, 0x2074, 0x207d (the iOS 16.5 port on popsicle). |
 
 ## What the log says
 

@@ -45,6 +45,8 @@ static bool sta_thread_made;
 static bool sta_calls;                          /* the thread is in a call of the station side's */
 static unsigned sta_reads;                      /* ... and so many others are in its state() */
 static bool sta_on;                             /* the radio's power, as last asked for */
+static bool asked_cycle, sta_cycling;           /* (12-08) a power cycle told to Darwin: asked, under way (power said off) */
+static uint64_t cycled_at;                      /* ... the last one's time (one a minute at most) */
 
 /* what has been asked for and not begun */
 static bool asked_power, asked_power_on, asked_scan, asked_join, asked_leave;
@@ -99,11 +101,11 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 
 	for (;;) {
 		const struct hakios_sta_ops *ops;
-		bool power = false, power_on = false, leave = false, do_join = false, do_rejoin = false, do_scan = false;
+		bool power = false, power_on = false, leave = false, do_join = false, do_rejoin = false, do_scan = false, cycle = false;
 		int error = 0;
 
 		lck_mtx_lock(&sta_lock);
-		while (sta_ops == NULL || !(asked_power || asked_leave || asked_join || asked_scan)) {
+		while (sta_ops == NULL || !(asked_power || asked_leave || asked_join || asked_scan || asked_cycle)) {
 			if (rejoin_at != 0 && sta_ops != NULL && mach_absolute_time() >= rejoin_at) {
 				rejoin_at = 0;
 				if (standing.ssid_length != 0 && sta_on) {
@@ -126,6 +128,11 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			power = true;
 			power_on = asked_power_on;
 			asked_power = false;
+			asked_cycle = false;         /* (a real change of power is told anyway) */
+		} else if (asked_cycle) {
+			cycle = true;
+			asked_cycle = false;
+			sta_cycling = sta_on;
 		} else if (asked_leave) {
 			leave = true;
 			asked_leave = false;
@@ -145,7 +152,21 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 		sta_calls = true;
 		lck_mtx_unlock(&sta_lock);
 
-		if (power) {
+		if (cycle) {
+			/*
+			 * (12-08) as Settings' switch would: wifid hears the radio go off (and reads POWER off), then on again, and
+			 * scans and joins its known networks -- which it did not do for a radio that came up after it read POWER on
+			 */
+			if (sta_cycling) {
+				hakios_apple80211_event(HAKIOS_STA_POWER, 0);
+				delay_for_interval(1500, NSEC_PER_MSEC);
+				lck_mtx_lock(&sta_lock);
+				sta_cycling = false;
+				lck_mtx_unlock(&sta_lock);
+				hakios_apple80211_event(HAKIOS_STA_POWER, 1);
+				hakios_wifi_tell("wifi: the radio is ready: told to iOS as a power cycle (off, on), so that it joins\n");
+			}
+		} else if (power) {
 			struct hakios_sta_state *state = kalloc_data(sizeof(*state), Z_WAITOK | Z_ZERO);
 			bool was_joined = false;
 
@@ -240,7 +261,7 @@ hakios_sta_attach(const struct hakios_sta_ops *ops)
 		 * once the radio is on), and the next station is not to act on any of that. A rejoin of the station gone is
 		 * not tried by the next either.
 		 */
-		asked_power = asked_scan = asked_join = asked_leave = false;
+		asked_power = asked_scan = asked_join = asked_leave = asked_cycle = sta_cycling = false;
 		bzero(&asked_join_what, sizeof(asked_join_what));
 		rejoin_at = 0;
 		rejoining = false;
@@ -307,7 +328,25 @@ hakios_sta_present(void)
 bool
 hakios_sta_powered(void)
 {
-	return sta_ops != NULL && sta_on;
+	return sta_ops != NULL && sta_on && !sta_cycling;
+}
+
+/* (12-08) the radio has come up (or back, after a firmware recovery): told to Darwin as a power cycle (sta_runs) */
+void
+hakios_sta_cycle_power(void)
+{
+	uint64_t now = mach_absolute_time(), minute;
+
+	nanoseconds_to_absolutetime(60ull * NSEC_PER_SEC, &minute);
+	lck_mtx_lock(&sta_lock);
+	if (sta_ops == NULL || !sta_on || asked_power || (cycled_at != 0 && now - cycled_at < minute)) {
+		lck_mtx_unlock(&sta_lock);
+		return;
+	}
+	cycled_at = now;
+	asked_cycle = true;
+	lck_mtx_unlock(&sta_lock);
+	thread_wakeup((event_t)&sta_ops);
 }
 
 bool

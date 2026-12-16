@@ -65,6 +65,16 @@ enum {
 	                                         * board lists one of the two */
 	HAKIOS_HAS_TOUCH_FT5X06    = 1u << 21,  /* a FocalTech controller of the FT5x06 register family (FT5x06, FT5x46,
 	                                         * FT6x36 ...) on I2C, wired as touch-i2c { } says (board/ft5x06.c) */
+	HAKIOS_HAS_MODEM_SM8850    = 1u << 24,  /* an SM8850's modem, IPA v5.5 and SMS, as popsicle has them (board/sm8850_dsp.c
+	                                         * starts it; board/mpss.c, ipa.c, cell.c then as for the first phone) */
+	HAKIOS_HAS_GPU_GEN8        = 1u << 23,  /* an Adreno 840v2 (gen8), as popsicle has it (board/adreno_gen8.c) */
+	HAKIOS_HAS_TOUCH_S3910     = 1u << 22,  /* a Synaptics S3910P on SPI through GPI DMA, as popsicle has it (board/synaptics.c) */
+	HAKIOS_HAS_REAR_DISPLAY    = 1u << 25,  /* popsicle's rear panel on DSI 1, the bootloader's pipeline (board/rear.c) */
+	HAKIOS_HAS_HAPTIC_CS40L26  = 1u << 27,  /* a Cirrus CS40L26/27 vibration motor driver at 0x43 on the bus of popsicle's
+	                                         * CS35L43s, its ROM's effects (board/haptic_cs40l26.c, board/cs35l43.c) */
+	HAKIOS_HAS_CAMERA_SM8850   = 1u << 26,  /* the four cameras of an SM8850 as popsicle has them wired (board/camera_sm8850.c) */
+	HAKIOS_HAS_WIFI_PEACH      = 1u << 28,  /* Qualcomm's peach (WCN7860) on PCIe 0 with the ath12k runtime, as popsicle has it
+	                                         * (board/pcie.c, board/nw.c) */
 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
 };
 
@@ -151,6 +161,8 @@ struct hakios_board {
 		uint32_t channels;              /* writes; 0: not given, and nothing here writes to a PMIC */
 		uint32_t ee;                    /* who this system is to the arbiter (the device tree's qcom,ee) */
 		uint32_t bus;                   /* version 7: which of the arbiter's two buses (qcom,bus-id); cnfg is that bus's */
+		uint32_t cnfg_bus1;             /* version 8: the SECOND bus's table of owners (its node's own cnfg, counted from
+		                                 * its first channel); 0: not given, and that bus is not reached */
 	} spmi;
 
 	/* the SoC's own pins (soc: pins { }) */
@@ -216,6 +228,7 @@ struct hakios_board {
 	struct {
 		uint16_t pon;                   /* the power-on block: power, and volume down on its RESIN_N */
 		uint16_t volume_up;             /* the GPIO volume up pulls low */
+		uint16_t volume_up_tlmm;        /* ... or, instead, this pin of the SoC (TLMM), low while pressed; 0: none */
 		const char *pon_name, *volume_up_name;  /* for the log: "GPIO6 of the PM8350" */
 	} buttons;
 
@@ -289,6 +302,10 @@ struct hakios_board {
 		uint32_t clocks[3], clock_source, vote_register;
 		uint8_t votes[5], uart_pins[4], uart_function, sw_ctrl;
 		uint16_t enable_ppid;
+		uint8_t enable_bus;             /* the SPMI bus of the enable GPIO's PMIC: 0, or 1 (a version 8 arbiter's second) */
+		uint8_t has_wlan_en, wlan_en;   /* a pin of the SoC raised before the enable GPIO: a combo chip's WLAN_EN */
+		uint8_t has_pulls, uart_pulls[4];       /* the UART pins' pulls (PULL_*), CTS RTS TX RX; else none */
+		uint8_t uart_egpio;             /* 1: TLMM bit 12 (EGPIO_ENABLE) set on the UART pins (pinctrl-msm does so) */
 		uint8_t supply_count;
 		const char *supplies[8], *rf_clock;
 		uint16_t supply_mv[8];

@@ -189,6 +189,29 @@ diff --git a/bsd/kern/kern_credential.c b/bsd/kern/kern_credential.c
  	{
  		void *naked_ptr = model_cred->cr_label;
  		void *signed_ptr;
+diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
+--- a/bsd/kern/kern_event.c
++++ b/bsd/kern/kern_event.c
+@@ -8922,12 +8922,17 @@ kev_post_msg_internal(struct kev_msg *event_msg, int wait)
+ 		total_size += event_msg->dv[i].data_length;
+ 	}
+ 
+-	if (total_size > MLEN) {
++	/*
++	 * (hakios 2026-12-06) up to a cluster, not just one small mbuf: Apple's Wi-Fi ASSOC_DONE event carries 0x21c
++	 * bytes (the join's outcome at +0x214) and IO80211 reads 0x1018; refused here, iOS 27's join sheet stayed on
++	 * "Joining..." and its 30 s timer called a working join failed.
++	 */
++	if (total_size > MCLBYTES) {
+ 		os_atomic_inc(&kevtstat.kes_toobig, relaxed);
+ 		return EMSGSIZE;
+ 	}
+ 
+-	m = m_get(wait, MT_DATA);
++	m = total_size > MLEN ? m_getcl(wait, MT_DATA, 0) : m_get(wait, MT_DATA);
+ 	if (m == 0) {
+ 		os_atomic_inc(&kevtstat.kes_nomem, relaxed);
+ 		return ENOMEM;
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
@@ -400,7 +423,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  			    imgp->ip_vfs_context);
  
  			error = open1(imgp->ip_vfs_context, ndp,
-@@ -3963,6 +4115,21 @@ spawn_coalitions_release_all(coalition_t coal[COALITION_NUM_TYPES])
+@@ -3963,6 +4115,46 @@ spawn_coalitions_release_all(coalition_t coal[COALITION_NUM_TYPES])
  #endif
  
  #if CONFIG_PERSONAS
@@ -419,10 +442,35 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	return false;
 +}
 +
++/*
++ * hakios: whether the calling process is the package manager, Sileo, as the system has it: the program
++ * /Applications/Sileo.app/Sileo on a read-only volume (the system's, where no one but root puts files). Sileo
++ * does everything to the system as root by spawning into a persona with uid 0 (mkdir, mv, chown, rm, apt, dpkg:
++ * its APTWrapper and file helpers); the check below refuses that to every other non-root program. (2026-11-24:
++ * without this every such spawn failed with EPERM, the package lists never reached apt's directories, and a
++ * package Sileo had downloaded went back to "Queued".)
++ */
++static bool
++spawn_persona_package_manager(void)
++{
++	proc_t p = current_proc();
++	vnode_t vp = p != PROC_NULL ? p->p_textvp : NULLVP;
++	char path[MAXPATHLEN];
++	int len = sizeof(path);
++
++	if (vp == NULLVP || strncmp(p->p_comm, "Sileo", sizeof(p->p_comm)) != 0 || !vnode_vfsisrdonly(vp)) {
++		return false;
++	}
++	if (vn_getpath(vp, path, &len) != 0) {
++		return false;
++	}
++	return strcmp(path, "/Applications/Sileo.app/Sileo") == 0;
++}
++
  static int
  spawn_validate_persona(struct _posix_spawn_persona_info *px_persona)
  {
-@@ -3970,10 +4137,12 @@ spawn_validate_persona(struct _posix_spawn_persona_info *px_persona)
+@@ -3970,28 +4162,75 @@ spawn_validate_persona(struct _posix_spawn_persona_info *px_persona)
  	struct persona *persona = NULL;
  	kauth_cred_t mycred = kauth_cred_get();
  
@@ -439,15 +487,20 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	if (px_persona->pspi_flags & POSIX_SPAWN_PERSONA_GROUPS) {
  		if (px_persona->pspi_ngroups > NGROUPS_MAX) {
  			return EINVAL;
-@@ -3981,17 +4150,57 @@ spawn_validate_persona(struct _posix_spawn_persona_info *px_persona)
+ 		}
  	}
  
- 	persona = persona_lookup(px_persona->pspi_id);
+-	persona = persona_lookup(px_persona->pspi_id);
 -	if (!persona) {
 -		return ESRCH;
--	}
-+	/* hakios: no personas exist in this port; a missing one is not an error (see spawn_persona_adopt) */
++	/* hakios: the package manager may spawn as whom it asks, root included (see spawn_persona_package_manager) */
++	if (spawn_persona_package_manager()) {
++		return 0;
+ 	}
  
++	persona = persona_lookup(px_persona->pspi_id);
++	/* hakios: no personas exist in this port; a missing one is not an error (see spawn_persona_adopt) */
++
  	// non-root process should not be allowed to set persona with uid/gid 0
  	if (!kauth_cred_issuser(mycred) &&
  	    (px_persona->pspi_uid == 0 || px_persona->pspi_gid == 0)) {
@@ -473,8 +526,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	 */
 +	if (!kauth_cred_issuser(mycred)) {
 +		posix_cred_t pcred = posix_cred_get(mycred);
- 
--	persona_put(persona);
++
 +		if ((px_persona->pspi_flags & POSIX_SPAWN_PERSONA_UID) && px_persona->pspi_uid != pcred->cr_ruid &&
 +		    px_persona->pspi_uid != pcred->cr_uid && px_persona->pspi_uid != pcred->cr_svuid) {
 +			error = EPERM;
@@ -494,14 +546,15 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +			}
 +		}
 +	}
-+
+ 
+-	persona_put(persona);
 +	if (persona) {
 +		persona_put(persona);
 +	}
  	return error;
  }
  
-@@ -4038,7 +4247,36 @@ spawn_persona_adopt(proc_t p, struct _posix_spawn_persona_info *px_persona)
+@@ -4038,7 +4277,36 @@ spawn_persona_adopt(proc_t p, struct _posix_spawn_persona_info *px_persona)
  	 */
  	persona = persona_lookup(px_persona->pspi_id);
  	if (!persona) {
@@ -539,7 +592,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	}
  
  	return persona_proc_adopt(p, persona,
-@@ -4333,6 +4571,7 @@ int
+@@ -4333,6 +4601,7 @@ int
  posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
  {
  	proc_t p = ap;
@@ -547,7 +600,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	user_addr_t pid = uap->pid;
  	int ival[2];            /* dummy retval for setpgid() */
  	char *subsystem_root_path = NULL;
-@@ -4452,6 +4691,28 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+@@ -4452,6 +4721,28 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
  			if ((error = copyin(px_args.attrp, &px_sa, px_sa_offset)) != 0) {
  				goto bad;
  			}
@@ -576,7 +629,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  
  			imgp->ip_px_sa = &px_sa;
  		}
-@@ -4891,6 +5152,7 @@ do_fork1:
+@@ -4891,6 +5182,7 @@ do_fork1:
  		struct kaudit_record *save_uu_ar = uthread->uu_ar;
  		uthread->uu_ar = NULL;
  #endif
@@ -584,7 +637,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  		error = exec_handle_file_actions(imgp,
  		    imgp->ip_px_sa != NULL ? px_sa.psa_flags : 0);
  #if CONFIG_AUDIT
-@@ -4912,6 +5174,7 @@ do_fork1:
+@@ -4912,6 +5204,7 @@ do_fork1:
  		struct kaudit_record *save_uu_ar = uthread->uu_ar;
  		uthread->uu_ar = NULL;
  #endif
@@ -592,7 +645,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  		error = exec_handle_port_actions(imgp, &port_actions);
  #if CONFIG_AUDIT
  		/* Restore the AUE_POSIX_SPAWN audit record. */
-@@ -4953,6 +5216,7 @@ do_fork1:
+@@ -4953,6 +5246,7 @@ do_fork1:
  				goto bad;
  			}
  
@@ -600,7 +653,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  			error = spawn_posix_cred_adopt(p, imgp->ip_px_pcred_info);
  			if (error != 0) {
  				goto bad;
-@@ -4974,6 +5238,7 @@ do_fork1:
+@@ -4974,6 +5268,7 @@ do_fork1:
  			 * to ensure that the new persona has access to the image/file
  			 * being executed.
  			 */
@@ -608,7 +661,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  			error = spawn_persona_adopt(p, imgp->ip_px_persona);
  			if (error != 0) {
  				goto bad;
-@@ -5052,6 +5317,7 @@ do_fork1:
+@@ -5052,6 +5347,7 @@ do_fork1:
  
  #if MAC_SPAWN   /* XXX */
  	if (uap->mac_p != USER_ADDR_NULL) {
@@ -616,7 +669,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  		error = mac_execve_enter(uap->mac_p, imgp);
  		if (error) {
  			goto bad;
-@@ -5063,6 +5329,7 @@ do_fork1:
+@@ -5063,6 +5359,7 @@ do_fork1:
  	 * Warning: If activation failed after point of no return, it returns error
  	 * as 0 and pretends the call succeeded.
  	 */
@@ -624,7 +677,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	error = exec_activate_image(imgp);
  #if defined(HAS_APPLE_PAC)
  	const uint8_t disable_user_jop = imgp->ip_flags & IMGPF_NOJOP ? TRUE : FALSE;
-@@ -5219,6 +5486,10 @@ bad_px_sa:
+@@ -5219,6 +5516,10 @@ bad_px_sa:
  	}
  
  bad:
@@ -635,7 +688,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  
  	if (error == 0) {
  		/* reset delay idle sleep status if set */
-@@ -5282,6 +5553,7 @@ bad:
+@@ -5282,6 +5583,7 @@ bad:
  
  		/* Set task exception ports now that we can check entitlements */
  		if (imgp->ip_px_spa != NULL) {
@@ -643,7 +696,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  			error = exec_handle_exception_port_actions(imgp, &port_actions);
  		}
  
-@@ -5325,8 +5597,11 @@ bad:
+@@ -5325,8 +5627,11 @@ bad:
  				memlimit_options &= ~MEMLIMIT_INACTIVE_FATAL;
  				memlimit_active = -1;
  			}
@@ -655,7 +708,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  		}
  
  		/* Has jetsam relaunch behavior? */
-@@ -5358,6 +5633,7 @@ bad:
+@@ -5358,6 +5663,7 @@ bad:
  			task_set_thread_limit(new_task, (uint16_t)px_sa.psa_thread_limit);
  		}
  		if (error == 0 && imgp->ip_px_sa != NULL && px_sa.psa_conclave_mem_limit > 0) {
@@ -663,7 +716,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  			error = task_set_conclave_mem_limit_internal(new_task, px_sa.psa_conclave_mem_limit);
  		}
  
-@@ -5411,6 +5687,7 @@ bad:
+@@ -5411,6 +5717,7 @@ bad:
  		 * exec_activate_image because task_bank_init checks entitlements that
  		 * aren't loaded until subsequent calls (including exec_resettextvp).
  		 */
@@ -671,7 +724,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  		error = proc_transstart(p, 0, 0);
  
  		if (error == 0) {
-@@ -5473,6 +5750,7 @@ bad:
+@@ -5473,6 +5780,7 @@ bad:
  	if (error == 0 && imgp->ip_px_sa != NULL) {
  		struct _posix_spawnattr *psa = (struct _posix_spawnattr *) imgp->ip_px_sa;
  
@@ -679,7 +732,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  		error = exec_handle_spawnattr_policy(p, imgp->ip_new_thread, psa->psa_apptype, psa->psa_qos_clamp,
  		    psa->psa_darwin_role, &port_actions);
  	}
-@@ -5537,6 +5815,7 @@ bad:
+@@ -5537,6 +5845,7 @@ bad:
  	 * fire.
  	 */
  	if (error == 0) {
@@ -687,7 +740,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  		error = process_signature(p, imgp);
  
  		/*
-@@ -5765,6 +6044,9 @@ bad:
+@@ -5765,6 +6074,9 @@ bad:
  #endif
  
  	assert(spawn_no_exec || exec_failure_reason == NULL);
@@ -697,7 +750,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	return error;
  }
  
-@@ -6724,16 +7006,145 @@ bad:
+@@ -6724,16 +7036,167 @@ bad:
   * Note:	The argument and environment vectors are user space pointers
   *		to arrays of user space pointers.
   */
@@ -713,7 +766,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 + * file was refused whole (EINVAL), no library went into any program, and without the backlight one
 + * SpringBoard died over and over.
 + */
-+static char exec_inject_conf[4096];
++static char exec_inject_conf[16384];   /* (12-08: 16 KB; init reads as much, all206's file was 4103 bytes) */
 +SYSCTL_STRING(_kern, OID_AUTO, exec_inject, CTLFLAG_RW | CTLFLAG_LOCKED, exec_inject_conf, sizeof(exec_inject_conf),
 +    "LIBRARY NAME... [; LIBRARY NAME...]: programs started with the library inserted");
 +
@@ -724,6 +777,10 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	size_t namelen, used;
 +	bool any = false;
 +
++	/*
++	 * (2026-12-11 calls cleanup) as before sip7: callservicesd's "missing" library of 12-10 was a hole in the fetched log
++	 * (it keeps head and tail), not a start without a name lookup; the sip7/sip8 fallbacks and name-check line are gone.
++	 */
 +	if (*p == 0 || imgp->ip_ndp == NULL) {
 +		return false;
 +	}
@@ -761,6 +818,24 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +			memcpy(env + used, library, liblen);
 +			used += liblen;
 +			env[used] = 0;
++			any = true;
++		}
++	}
++	{
++		/*
++		 * (2026-12-06, Wi-Fi join sheet) boot-arg oslog=NAME: that one program also gets libhakios-oslog (its own
++		 * os_log on the console) with no system image change -- inject.conf lives in the image. Daemons only.
++		 */
++		static const char oslog_lib[] = "/hakios/lib/libhakios-oslog.dylib";
++		char want[64];
++
++		if (PE_parse_boot_argn("oslog", want, sizeof(want)) && strlen(want) == namelen &&
++		    strncmp(want, name, namelen) == 0 && used + 1 + sizeof(oslog_lib) < size) {
++			if (any) {
++				env[used++] = ':';
++			}
++			memcpy(env + used, oslog_lib, sizeof(oslog_lib));
++			used += sizeof(oslog_lib) - 1;
 +			any = true;
 +		}
 +	}
@@ -829,7 +904,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  static int
  exec_extract_strings(struct image_params *imgp)
  {
-+	char            inject_env[512];
++	char            inject_env[1024];       /* (12-08: 512 left libhakios-followup out of Preferences, 516 needed) */
  	int error = 0;
  	int     ptr_size = (imgp->ip_flags & IMGPF_WAS_64BIT_ADDR) ? 8 : 4;
  	int new_ptr_size = (imgp->ip_flags & IMGPF_IS_64BIT_ADDR) ? 8 : 4;
@@ -843,7 +918,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	/*
  	 * Adjust space reserved for the path name by however much padding it
  	 * needs. Doing this here since we didn't know if this would be a 32-
-@@ -6897,6 +7308,114 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6897,6 +7360,114 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
@@ -958,7 +1033,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	/* Save space for envv[] NULL terminator */
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
-@@ -7789,11 +8308,33 @@ handle_mac_transition:
+@@ -7789,11 +8360,33 @@ handle_mac_transition:
  	 * Also, ensure we always see a modified identity version (rdar://129775819).
  	 */
  	int previous_pid_version = proc_get_ro(p)->p_idversion;
@@ -997,7 +1072,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	task_set_uniqueid(proc_task(p));
  
  	/*
-@@ -8767,6 +9308,11 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -8767,6 +9360,11 @@ process_signature(proc_t p, struct image_params *imgp)
  	}
  
  done:
@@ -1174,26 +1249,130 @@ diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
  	struct uthread *uth;
  
  	target_act = (thread_t)port_name_to_thread(uap->thread_port,
-@@ -2064,6 +2072,18 @@ psignal_internal(proc_t p, task_t task, thread_t thread, int flavor, int signum,
+@@ -1610,6 +1618,11 @@ terminate_with_payload_internal(struct proc *cur_proc, int target_pid, uint32_t
+ 		 */
+ 		psignal_thread_with_reason(target_proc, current_thread(), SIGKILL, signal_reason);
+ 	} else {
++		/* hakios: a watchdog's kill (runningboardd, 0x8badf00d): where the process hangs, in the log first */
++		if (reason_namespace == 10 && reason_code == 0x8badf00d) {
++			extern void hk_stack_watchdog(task_t task);
++			hk_stack_watchdog(proc_task(target_proc));
++		}
+ 		psignal_with_reason(target_proc, SIGKILL, signal_reason);
+ 	}
+ 
+@@ -2047,6 +2060,88 @@ build_signal_reason(int signum, const char *procname)
+  *
+  * Other ignored signals are discarded immediately.
+  */
++/*
++ * hakios (2026-12-06, Call of Duty: "SIGKILL to cod[1959] from cod[1959]", no reason): a process that kills ITSELF says
++ * nothing about why -- anti-cheat code typically does. Where the call came from, for the loader's log: the calling thread's
++ * user stack (pc + frame-pointer walk), each address with the file mapped there and its offset in that file
++ * ("exec: self-kill #N at ADDR = PATH +0xOFF"), and where the shared cache starts (for addresses in it: offset from it).
++ */
++#include <kern/backtrace.h>
++#include <machine/machine_routines.h>
++#include <sys/bsdtask_info.h>
++#include <sys/vnode.h>
++extern kern_return_t vm_shared_region_start_address(struct vm_shared_region *shared_region, mach_vm_offset_t *start_address);
++extern void loader_log_line(const char *line);
++
++static void
++hakios_self_kill_trace(proc_t p, int flavor)
++{
++	uintptr_t bt[24];
++	struct backtrace_user_info info = BTUINFO_INIT;
++	unsigned int n, i;
++	char line[256];
++	mach_vm_offset_t cache = 0;
++	task_t task = proc_task(p);
++	vm_shared_region_t sr;
++	char *path;
++
++	if (ml_at_interrupt_context() || !ml_get_interrupts_enabled() || (flavor & PSIG_LOCKED) || task == TASK_NULL ||
++	    current_task() != task) {
++		return;
++	}
++	n = backtrace_user(bt, sizeof(bt) / sizeof(bt[0]), NULL, &info);
++	sr = vm_shared_region_get(task);
++	if (sr != NULL) {
++		(void)vm_shared_region_start_address(sr, &cache);
++		vm_shared_region_deallocate(sr);
++	}
++	snprintf(line, sizeof(line), "exec: self-kill of %s[%d]: %u frames (error %d), flavor %#x, shared cache at %#llx\n",
++	    proc_best_name(p), proc_getpid(p), n, info.btui_error, flavor, (unsigned long long)cache);
++	loader_log_line(line);
++	path = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_ZERO);
++	for (i = 0; i < n; i++) {
++		struct proc_regioninfo_internal ri;
++		uintptr_t vnodeaddr = 0;
++		uint32_t vid = 0;
++		bool found = false;
++
++		bzero(&ri, sizeof(ri));
++		if (path != NULL) {
++			path[0] = 0;
++		}
++		if (fill_procregioninfo(task, bt[i], &ri, &vnodeaddr, &vid) != 0 && ri.pri_address <= bt[i] &&
++		    bt[i] < ri.pri_address + ri.pri_size) {
++			found = true;
++			if (vnodeaddr != 0 && path != NULL) {
++				vnode_t vp = (vnode_t)vnodeaddr;
++
++				if (vnode_getwithvid(vp, vid) == 0) {
++					int len = MAXPATHLEN;
++
++					vn_getpath(vp, path, &len);
++					path[MAXPATHLEN - 1] = 0;
++					vnode_put(vp);
++				}
++			}
++		}
++		if (found && path != NULL && path[0] != 0) {
++			snprintf(line, sizeof(line), "exec: self-kill #%u at %#lx = %s +%#llx\n", i, (unsigned long)bt[i], path,
++			    (unsigned long long)(bt[i] - ri.pri_address + ri.pri_offset));
++		} else if (cache != 0 && bt[i] >= cache && bt[i] < cache + 0x200000000ULL) {
++			snprintf(line, sizeof(line), "exec: self-kill #%u at %#lx = shared cache +%#llx\n", i, (unsigned long)bt[i],
++			    (unsigned long long)(bt[i] - cache));
++		} else {
++			snprintf(line, sizeof(line), "exec: self-kill #%u at %#lx = %s (region %#llx+%#llx, tag %u, offset %#llx)\n", i,
++			    (unsigned long)bt[i], found ? "no file" : "not mapped", (unsigned long long)ri.pri_address,
++			    (unsigned long long)ri.pri_size, ri.pri_user_tag, (unsigned long long)ri.pri_offset);
++		}
++		loader_log_line(line);
++	}
++	if (path != NULL) {
++		kfree_data(path, MAXPATHLEN);
++	}
++}
++
+ static void
+ psignal_internal(proc_t p, task_t task, thread_t thread, int flavor, int signum, os_reason_t signal_reason)
+ {
+@@ -2064,6 +2159,21 @@ psignal_internal(proc_t p, task_t task, thread_t thread, int flavor, int signum,
  	char                    *launchd_exit_reason_desc = NULL;
  	boolean_t               update_thread_policy = FALSE;
  
 +	/* hakios: who is killed, by whom and why: a SIGKILL otherwise leaves no word ("exec: " is kept) */
-+	if (signum == SIGKILL && p != PROC_NULL) {
-+		extern void loader_log_line(const char *line);
++	if ((signum == SIGKILL || signum == SIGTERM) && p != PROC_NULL) {   /* (12-10 prof3: SIGTERM too) */
 +		char line[200];
 +		proc_t self = current_proc();
 +
-+		snprintf(line, sizeof(line), "exec: SIGKILL to %s[%d] from %s[%d], reason namespace %u code %#llx\n",
++		snprintf(line, sizeof(line), "exec: %s to %s[%d] from %s[%d], reason namespace %u code %#llx\n",
++		    signum == SIGKILL ? "SIGKILL" : "SIGTERM",
 +		    proc_best_name(p), proc_getpid(p), self ? proc_best_name(self) : "?", self ? proc_getpid(self) : -1,
 +		    signal_reason ? signal_reason->osr_namespace : 0, signal_reason ? signal_reason->osr_code : 0ull);
 +		loader_log_line(line);
++		if (signum == SIGKILL && self == p && self != kernproc) {
++			hakios_self_kill_trace(p, flavor);
++		}
 +	}
 +
  	if ((u_int)signum >= NSIG || signum == 0) {
  		panic("psignal: bad signal number %d", signum);
  	}
-@@ -3111,6 +3131,14 @@ postsig_locked(int signum)
+@@ -3111,6 +3221,14 @@ postsig_locked(int signum)
  			p->p_sigacts.ps_sig = signum;
  			proc_signalend(p, 1);
  			proc_unlock(p);
@@ -1211,10 +1390,16 @@ diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
 diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
 --- a/bsd/kern/kern_sysctl.c
 +++ b/bsd/kern/kern_sysctl.c
-@@ -2361,6 +2361,21 @@ sysctl_sysctl_bootargs
- 	char buf[BOOT_LINE_LENGTH];
+@@ -2358,10 +2358,25 @@ sysctl_sysctl_bootargs
+ (__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+ {
+ 	int error;
+-	char buf[BOOT_LINE_LENGTH];
++	char buf[1536];  /* (hakios 12-08: the line with the board's defaults, pexpert/arm/pe_bootargs.c HAKIOS_BOOTARGS_MAX) */
  
- 	strlcpy(buf, PE_boot_args(), BOOT_LINE_LENGTH);
+-	strlcpy(buf, PE_boot_args(), BOOT_LINE_LENGTH);
+-	error = sysctl_io_string(req, buf, BOOT_LINE_LENGTH, 0, NULL);
++	strlcpy(buf, PE_boot_args(), sizeof(buf));
 +	/*
 +	 * hakios: the root is a RAM disk (rd=mdN), and Darwin 26's launchd takes "rd=md0" in the boot-args
 +	 * for the restore environment: it then runs only the restore boot tasks (no keybagd --init, no
@@ -1230,9 +1415,10 @@ diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
 +			w++;
 +		}
 +	}
- 	error = sysctl_io_string(req, buf, BOOT_LINE_LENGTH, 0, NULL);
++	error = sysctl_io_string(req, buf, sizeof(buf), 0, NULL);
  	return error;
  }
+ 
 diff --git a/bsd/kern/lockdown_mode.c b/bsd/kern/lockdown_mode.c
 --- a/bsd/kern/lockdown_mode.c
 +++ b/bsd/kern/lockdown_mode.c
@@ -1320,3 +1506,34 @@ diff --git a/bsd/sys/spawn_internal.h b/bsd/sys/spawn_internal.h
  /*
   * Task Sec flags, psa_sec_flags
   */
+diff --git a/bsd/uxkern/ux_exception.c b/bsd/uxkern/ux_exception.c
+--- a/bsd/uxkern/ux_exception.c
++++ b/bsd/uxkern/ux_exception.c
+@@ -172,6 +172,27 @@ handle_ux_exception(thread_t                    thread,
+ 		}
+ 	}
+ 
++	/*
++	 * (hakios 12-09) a fault the process's OWN handler will catch (a game's crash reporter, CrashSight...): reported now,
++	 * on the faulting thread -- the report at death only sees the handler's re-raise. At most 3 per process.
++	 */
++	if (ux_signal != 0 && thread == current_thread() && (p->p_sigcatch & sigmask(ux_signal)) &&
++	    (ux_signal == SIGSEGV || ux_signal == SIGBUS || ux_signal == SIGILL || ux_signal == SIGTRAP)) {
++		extern void hk_crash_report(const char *name, int pid, int sig);
++		extern void loader_log_line(const char *line);
++		static int hk_caught_pid, hk_caught_n;
++		int pid = proc_getpid(p);
++
++		if (pid != hk_caught_pid) {
++			hk_caught_pid = pid;
++			hk_caught_n = 0;
++		}
++		if (hk_caught_n++ < 3) {
++			loader_log_line("hakios: caught fault (the app's own signal handler runs next):\n");
++			hk_crash_report(p->p_comm, pid, ux_signal);
++		}
++	}
++
+ 	/* Send signal to thread */
+ 	if (ux_signal != 0) {
+ 		ut->uu_exception = exception;

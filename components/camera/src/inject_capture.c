@@ -37,9 +37,11 @@
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
+#include <CoreVideo/CoreVideo.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
+#include <math.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <pthread.h>
@@ -59,10 +61,17 @@ static void
 say(const char *format, ...) __printflike(1, 2);
 static void preview_path(void);
 
+/*
+ * The standard error the daemon was started with, kept aside: the Metal plug-in puts a pipe in its place later, of which
+ * it passes on the first 40 different lines only -- most of the camera's never came (11-25: not one line of the preview's
+ * geometry in boot-0243-bt1.log). camera_device.c's say() writes there too.
+ */
+int hakios_camera_log = 2;
+
 static void
 say(const char *format, ...)
 {
-	char line[256];
+	char line[512];
 	va_list ap;
 	int n;
 
@@ -73,7 +82,7 @@ say(const char *format, ...)
 		n = (int)sizeof(line) - 1;
 	}
 	if (n > 0) {
-		write(2, line, (size_t)n);
+		write(hakios_camera_log, line, (size_t)n);
 	}
 }
 
@@ -497,6 +506,8 @@ replace_class_method(const char *class_name, const char *selector, const char *t
 	return true;
 }
 
+static void stitcher_render(id self, SEL selector, void *sample_buffer, id input);
+
 static void
 camera_init(void)
 {
@@ -530,7 +541,7 @@ camera_init(void)
 	 * 8 a second) and every one of them was black, green where the zoom button's glass took its colour. The wide
 	 * camera's buffer is passed on as it is; the Preview Scaler after it makes it the preview's size.
 	 */
-	replace("BWPreviewStitcherNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)gnr_render, NULL);
+	replace("BWPreviewStitcherNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)stitcher_render, NULL);
 	if (replace("BWNodeOutput", "emitSampleBuffer:", "v@:^{}", (IMP)emit_sample_buffer, &was)) {
 		original_emit = (emit_fn)was;
 	}
@@ -551,45 +562,321 @@ typedef void (*crop_mode_fn)(id, SEL, int);
 static crop_mode_fn original_set_crop_mode;
 
 /*
- * The stitcher, passed by (below), also turned the camera's landscape buffer (4032x3024) into the preview's
+ * The stitcher, passed by (above), also turned the camera's landscape buffer (4032x3024) into the preview's
  * portrait (828x1792), by the rotation the graph gives it (setRotationDegrees:). Passed by, the Preview Scaler
  * scaled the landscape buffer into the portrait one and wrote only bands of it: the rest of each frame stayed the
  * YCbCr black of an unwritten buffer (logs/054046-run.log, fb_yuv's profile). The rotation is handed to the
  * Preview Scaler instead.
+ *
+ * (popsicle, 2026-11-25) And it does the rest of the stitcher's geometry, all of it read from the stitcher itself:
+ *  - the output (outputDimensions, after the turn: 880x1912, twice the 440x956 points of Camera's preview layer). The
+ *    Preview Scaler's own outputWidth and outputHeight are 0 where there is a stitcher (_buildVideoPreviewSinkPipeline
+ *    sets them only without one): it makes buffers of its input's *format*, the stitcher's output, and fills them with the
+ *    whole of whatever buffer it is given;
+ *  - the primary capture rect (primaryCameraAspectRatio and primaryCaptureRectCenter, which Camera sets): the part of the
+ *    picture that is the photograph fills the short side, its centre where the application wants it along the long one;
+ *  - the mirroring (flipHorizontal, flipVertical, after the turn): the front camera's preview is turned by 270 degrees and
+ *    flipped (FigCaptureRotationDegreesWithMirroring), and without the flip it was upside down.
+ * 11-24's version of this took the size from the last BWPixelTransferNode with crop mode 1 -- which is the Movie File
+ * Scaler (_mfsp_buildMovieFileScalerNode sets it too), 4032x3024 -- and put the 1654x1240 buffer into a 1654x2206 canvas,
+ * which the Preview Scaler turned and squeezed into 880x1912: a strip of 495x1912 (surface 305 of boot-0243-bt1.log).
  */
+struct dims {
+	int             width, height;
+};
+struct point {
+	double          x, y;
+};
+
+struct preview_geometry {
+	struct dims     out;            /* the preview's buffers', after the turn */
+	struct dims     before;         /* ... and before it */
+	struct point    centre;
+	double          aspect;         /* the photograph's long side over its short one; 0: the buffer's */
+	int             degrees;        /* the stitcher's turn */
+	bool            flip_horizontal, flip_vertical;
+	int             turn;           /* what the Preview Scaler is to turn by ... */
+	bool            reversed;       /* ... a buffer with its rows in reverse */
+};
+
 typedef void (*rotation_fn)(id, SEL, int);
 static rotation_fn original_stitcher_rotation;
-static int stitcher_rotation = -1;
+static id preview_stitcher;             /* the last whose rotation was set: the Preview Scaler is made after it */
+static pthread_mutex_t stitcher_lock = PTHREAD_MUTEX_INITIALIZER;
+extern id objc_retain(id);
+extern void objc_release(id);
 
 static void
 stitcher_set_rotation(id self, SEL sel, int degrees)
 {
-	stitcher_rotation = degrees;
+	id before;
+
 	original_stitcher_rotation(self, sel, degrees);
+	pthread_mutex_lock(&stitcher_lock);
+	before = preview_stitcher;
+	preview_stitcher = objc_retain(self);
+	pthread_mutex_unlock(&stitcher_lock);
+	if (before != nil) {
+		objc_release(before);
+	}
+}
+
+/*
+ * The mirroring is done here and not by the Preview Scaler: a flip before the turn is the buffer's rows in reverse and
+ * half a turn more. One flip after a quarter turn is the other one before it (H after R90 = V before R90); H before =
+ * V before and 180 degrees; both flips are 180 degrees.
+ */
+static bool
+geometry(id stitcher, struct preview_geometry *g)
+{
+	bool one, quarter, horizontal_before;
+
+	memset(g, 0, sizeof(*g));
+	g->out = ((struct dims (*)(id, SEL))objc_msgSend)(stitcher, sel_registerName("outputDimensions"));
+	g->degrees = ((int (*)(id, SEL))objc_msgSend)(stitcher, sel_registerName("rotationDegrees"));
+	g->flip_horizontal = ((BOOL (*)(id, SEL))objc_msgSend)(stitcher, sel_registerName("flipHorizontal"));
+	g->flip_vertical = ((BOOL (*)(id, SEL))objc_msgSend)(stitcher, sel_registerName("flipVertical"));
+	g->centre = ((struct point (*)(id, SEL))objc_msgSend)(stitcher, sel_registerName("primaryCaptureRectCenter"));
+	g->aspect = ((double (*)(id, SEL))objc_msgSend)(stitcher, sel_registerName("primaryCameraAspectRatio"));
+	g->degrees = ((g->degrees % 360) + 360) % 360;
+	quarter = g->degrees % 180 != 0;
+	g->before.width = quarter ? g->out.height : g->out.width;
+	g->before.height = quarter ? g->out.width : g->out.height;
+	if (!isfinite(g->aspect) || g->aspect <= 0) {
+		g->aspect = 0;
+	} else if (g->aspect < 1) {
+		g->aspect = 1 / g->aspect;
+	}
+	if (!(g->centre.x > 0 && g->centre.x < 1 && g->centre.y > 0 && g->centre.y < 1)) {
+		g->centre.x = g->centre.y = 0.5;
+	}
+	one = g->flip_horizontal != g->flip_vertical;
+	horizontal_before = one && (g->flip_horizontal != quarter);
+	g->reversed = one;
+	g->turn = (g->degrees + (horizontal_before || (g->flip_horizontal && g->flip_vertical) ? 180 : 0)) % 360;
+	return g->out.width > 0 && g->out.height > 0;
+}
+
+/*
+ * A buffer of the preview's proportions, before the turn, with the camera's whole buffer in its place in it and black
+ * around: the Preview Scaler's fill of its output is then the same scale both ways. 8-bit NV12 only; NULL: as it is.
+ */
+static CVPixelBufferRef
+composed(CVPixelBufferRef from, const struct preview_geometry *g)
+{
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	static CVPixelBufferPoolRef pool;
+	static size_t pool_w, pool_h;
+	static OSType pool_format;
+	static struct preview_geometry told;
+	static long told_w, told_h;
+	static unsigned lines;
+	OSType format = CVPixelBufferGetPixelFormatType(from);
+	long w = (long)CVPixelBufferGetWidth(from), h = (long)CVPixelBufferGetHeight(from), part = h, cw, ch, x, y;
+	long bw = g->before.width, bh = g->before.height;
+	CVPixelBufferRef to = NULL;
+
+	if ((format != '420v' && format != '420f') || w < 16 || h < 16) {
+		static bool said;
+
+		if (!said) {
+			said = true;
+			say("hakios: cameracaptured: preview geometry: a %ldx%ld buffer of format 0x%08x is passed on as it is\n", w, h,
+			    (unsigned)format);
+		}
+		return NULL;
+	}
+	/* the photograph's part of the buffer, where it is wider than the buffer (16:9 of a 4:3 one): its rows */
+	if (bw >= bh && g->aspect * (double)h > (double)w * 1.01) {
+		part = (long)((double)w / g->aspect) & ~1L;
+	}
+	if (bw * part >= bh * w) {
+		ch = part;
+		cw = (part * bw + bh / 2) / bh & ~1L;
+	} else {
+		cw = w;
+		ch = (w * bh + bw / 2) / bw & ~1L;
+	}
+	if (cw < 16 || ch < 16 || cw > 8192 || ch > 8192) {
+		return NULL;
+	}
+	/* (even: the chroma plane is half of each, its samples two bytes -- as many bytes a row as the luma's) */
+	x = (cw - w) / 2 + lround((g->centre.x - 0.5) * (double)cw);
+	x = x >= 0 ? x & ~1L : -(-x & ~1L);
+	y = (ch - h) / 2;
+	y = y >= 0 ? y & ~1L : -(-y & ~1L);
+
+	pthread_mutex_lock(&lock);
+	if ((memcmp(&told, g, sizeof(told)) != 0 || told_w != w || told_h != h) && lines++ < 60) {
+		bool quarter = g->degrees % 180 != 0;
+		double sx = (double)bw / (double)cw, sy = (double)bh / (double)ch;
+
+		told = *g;
+		told_w = w;
+		told_h = h;
+		say("hakios: cameracaptured: preview geometry: the camera's %ldx%ld %s in %ldx%ld at %ld,%ld, turned %d%s -> %dx%d: on the "
+		    "screen the picture is %.0fx%.0f, a circle %.3f as wide as high (stitcher: %d degrees, flips %d %d, aspect %.4f, "
+		    "centre %.4f,%.4f)\n", w, h, format == '420v' ? "420v" : "420f", cw, ch, x, y, g->turn,
+		    g->reversed ? ", rows reversed" : "", g->out.width, g->out.height, quarter ? h * sy : w * sx, quarter ? w * sx : h * sy,
+		    quarter ? sy / sx : sx / sy, g->degrees, g->flip_horizontal, g->flip_vertical, g->aspect, g->centre.x, g->centre.y);
+	}
+	if (cw == w && ch == h && x == 0 && y == 0 && !g->reversed) {
+		pthread_mutex_unlock(&lock);
+		return NULL;                    /* (the proportions already) */
+	}
+	if (pool == NULL || pool_w != (size_t)cw || pool_h != (size_t)ch || pool_format != format) {
+		int32_t wi = (int32_t)cw, hi = (int32_t)ch, fi = (int32_t)format;
+		CFNumberRef nw = CFNumberCreate(NULL, kCFNumberSInt32Type, &wi), nh = CFNumberCreate(NULL, kCFNumberSInt32Type, &hi),
+		    nf = CFNumberCreate(NULL, kCFNumberSInt32Type, &fi);
+		CFDictionaryRef surface = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+		    &kCFTypeDictionaryValueCallBacks);
+		const void *keys[] = { kCVPixelBufferWidthKey, kCVPixelBufferHeightKey, kCVPixelBufferPixelFormatTypeKey,
+			kCVPixelBufferIOSurfacePropertiesKey };
+		const void *values[] = { nw, nh, nf, surface };
+		CFDictionaryRef want = CFDictionaryCreate(NULL, keys, values, 4, &kCFTypeDictionaryKeyCallBacks,
+		    &kCFTypeDictionaryValueCallBacks);
+
+		if (pool != NULL) {
+			CVPixelBufferPoolRelease(pool);
+			pool = NULL;
+		}
+		if (CVPixelBufferPoolCreate(NULL, NULL, want, &pool) != kCVReturnSuccess) {
+			pool = NULL;
+		}
+		CFRelease(want);
+		CFRelease(surface);
+		CFRelease(nw);
+		CFRelease(nh);
+		CFRelease(nf);
+		pool_w = (size_t)cw;
+		pool_h = (size_t)ch;
+		pool_format = format;
+	}
+	if (pool == NULL || CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &to) != kCVReturnSuccess) {
+		to = NULL;
+	}
+	pthread_mutex_unlock(&lock);
+	if (to == NULL) {
+		return NULL;
+	}
+	if (CVPixelBufferLockBaseAddress(from, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+		CVPixelBufferRelease(to);
+		return NULL;
+	}
+	if (CVPixelBufferLockBaseAddress(to, 0) != kCVReturnSuccess) {
+		CVPixelBufferUnlockBaseAddress(from, kCVPixelBufferLock_ReadOnly);
+		CVPixelBufferRelease(to);
+		return NULL;
+	}
+	/* the columns of the picture that are in the canvas, in the canvas's and in the picture's */
+	long left = x > 0 ? x : 0, right = x + (w & ~1L) < cw ? x + (w & ~1L) : cw, into = left - x;
+
+	for (size_t plane = 0; plane < 2; plane++) {
+		uint8_t *d = CVPixelBufferGetBaseAddressOfPlane(to, plane);
+		const uint8_t *s = CVPixelBufferGetBaseAddressOfPlane(from, plane);
+		size_t ds = CVPixelBufferGetBytesPerRowOfPlane(to, plane), ss = CVPixelBufferGetBytesPerRowOfPlane(from, plane);
+		long rows = plane ? ch / 2 : ch, top = plane ? y / 2 : y, high = plane ? h / 2 : h;
+		int black = plane ? 128 : format == '420v' ? 16 : 0;
+
+		if (d == NULL || s == NULL) {
+			break;
+		}
+		for (long r = 0; r < rows; r++) {
+			uint8_t *line = d + (size_t)(g->reversed ? rows - 1 - r : r) * ds;
+
+			if (r < top || r >= top + high || right <= left) {
+				memset(line, black, (size_t)cw);
+				continue;
+			}
+			memset(line, black, (size_t)left);
+			memcpy(line + left, s + (size_t)(r - top) * ss + into, (size_t)(right - left));
+			memset(line + right, black, (size_t)(cw - right));
+		}
+	}
+	CVPixelBufferUnlockBaseAddress(to, 0);
+	CVPixelBufferUnlockBaseAddress(from, kCVPixelBufferLock_ReadOnly);
+	CVBufferPropagateAttachments(from, to);
+	return to;
 }
 
 static void
-set_crop_mode(id self, SEL sel, int mode)
+stitcher_render(id self, SEL selector, void *sample_buffer, id input)
 {
-	static int told;
+	CMSampleBufferRef sb = (CMSampleBufferRef)sample_buffer, made = NULL;
+	CVPixelBufferRef from = sb != NULL ? (CVPixelBufferRef)CMSampleBufferGetImageBuffer(sb) : NULL, to = NULL;
+	CMVideoFormatDescriptionRef description = NULL;
+	CMSampleTimingInfo timing;
+	struct preview_geometry g;
 
-	if (mode == 1 && !told) {
-		told = 1;
-		say("hakios: cameracaptured: a pixel transfer's crop mode 1 (the buffer's FinalCropRect) taken as 0\n");
+	if (from != NULL && geometry(self, &g)) {
+		to = composed(from, &g);
 	}
-	original_set_crop_mode(self, sel, mode == 1 ? 0 : mode);
-	if (mode == 1) {
-		SEL rotate = sel_registerName("setRotationDegrees:");
-		int degrees = stitcher_rotation >= 0 ? stitcher_rotation : 90;
+	if (to != NULL && CMSampleBufferGetSampleTimingInfo(sb, 0, &timing) == 0 &&
+	    CMVideoFormatDescriptionCreateForImageBuffer(NULL, to, &description) == 0 &&
+	    CMSampleBufferCreateReadyWithImageBuffer(NULL, to, description, &timing, &made) == 0) {
+		for (uint32_t mode = 0; mode < 2; mode++) {     /* kCMAttachmentMode_ShouldNotPropagate, _ShouldPropagate */
+			CFDictionaryRef d = CMCopyDictionaryOfAttachments(NULL, sb, mode);
 
-		if (class_respondsToSelector(object_getClass(self), rotate)) {
-			((void (*)(id, SEL, int))objc_msgSend)(self, rotate, degrees);
-			say("hakios: cameracaptured: the Preview Scaler turns the camera's buffer by %d degrees (the stitcher's, which is "
-			    "passed by%s)\n", degrees, stitcher_rotation >= 0 ? "" : "; none given yet: 90");
-		} else {
-			say("hakios: cameracaptured: the Preview Scaler has no setRotationDegrees: the preview stays unturned\n");
+			if (d != NULL) {
+				CMSetAttachments(made, d, mode);
+				CFRelease(d);
+			}
 		}
 	}
+	gnr_render(self, selector, made != NULL ? (void *)made : sample_buffer, input);
+	if (made != NULL) {
+		CFRelease(made);
+	}
+	if (description != NULL) {
+		CFRelease(description);
+	}
+	if (to != NULL) {
+		CVPixelBufferRelease(to);
+	}
+}
+
+/*
+ * Crop mode 1 is the Preview Scaler's and the Movie File Scaler's: both take the whole buffer (0; with no FinalCropRect,
+ * mode 1 is the same). Only a Preview Scaler behind a stitcher is turned -- one that has no size of its own and no turn:
+ * without a stitcher (the preview of another application) it has the graph's, set before its crop mode, and keeps them.
+ */
+static void
+set_crop_mode(id self, SEL sel, int mode)
+{
+	struct preview_geometry g;
+	CFStringRef name;
+	id stitcher;
+	long width;
+	int degrees;
+
+	original_set_crop_mode(self, sel, mode == 1 ? 0 : mode);
+	if (mode != 1) {
+		return;
+	}
+	name = (CFStringRef)((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("name"));
+	if (name == NULL || !CFEqual(name, CFSTR("Preview Scaler"))) {
+		return;
+	}
+	width = ((long (*)(id, SEL))objc_msgSend)(self, sel_registerName("outputWidth"));
+	degrees = ((int (*)(id, SEL))objc_msgSend)(self, sel_registerName("rotationDegrees"));
+	if (width != 0 || degrees != 0) {
+		say("hakios: cameracaptured: a Preview Scaler without a stitcher: %ld wide, turned %d: left as the graph made it\n", width,
+		    degrees);
+		return;
+	}
+	pthread_mutex_lock(&stitcher_lock);
+	stitcher = preview_stitcher != nil ? objc_retain(preview_stitcher) : nil;
+	pthread_mutex_unlock(&stitcher_lock);
+	if (stitcher == nil || !geometry(stitcher, &g)) {
+		g.degrees = g.turn = 90;
+		g.reversed = false;
+	}
+	if (stitcher != nil) {
+		objc_release(stitcher);
+	}
+	((void (*)(id, SEL, int))objc_msgSend)(self, sel_registerName("setRotationDegrees:"), g.turn);
+	say("hakios: cameracaptured: the Preview Scaler turns by %d (the stitcher's %d degrees%s)\n", g.turn, g.degrees,
+	    g.reversed ? ", mirrored" : "");
 }
 
 static void
@@ -627,6 +914,11 @@ image_added(__unused const struct mach_header *header, __unused intptr_t slide)
 __attribute__((constructor)) static void
 capture_init(void)
 {
+	int kept = fcntl(2, F_DUPFD_CLOEXEC, 10);
+
+	if (kept >= 0) {
+		hakios_camera_log = kept;
+	}
 	torch = open("/dev/hakios-torch", O_WRONLY);
 	camera = access("/dev/hakios-camera", F_OK) == 0;
 	if (torch < 0 && !camera) {

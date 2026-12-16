@@ -18,6 +18,8 @@
  * do, since every packet goes to the modem anyway. An address that would be a /24's own or its
  * broadcast address (x.y.z.0, x.y.z.255) gets as much shorter a prefix as it takes (cell_mask()).
  */
+#include <kern/clock.h>
+#include <mach/mach_time.h>
 #include <kern/locks.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -26,6 +28,26 @@
 #include <sys/systm.h>
 #include <sys/board/net.h>
 #include <sys/board/ipa.h>
+#include <stdarg.h>
+/* (11-14) our lines in the loader's log too (what the USB link fetches), as hakios.ipa.c */
+extern void loader_log_putc(char c);
+static int cell_say(const char *format, ...) __printflike(1, 2);
+static int
+cell_say(const char *format, ...)
+{
+	char line[400];
+	va_list list;
+	int length;
+	va_start(list, format);
+	length = vsnprintf(line, sizeof(line), format, list);
+	va_end(list);
+	for (const char *c = line; *c != 0; c++) {
+		loader_log_putc(*c);
+	}
+	printf("%s", line);
+	return length;
+}
+#define printf cell_say
 
 #define CELL_UNIT               1
 #define CELL_MUX                1               /* the QMAP mux id the session is bound to (WDS Bind Mux Data Port) */
@@ -306,6 +328,10 @@ cell_transmit(mbuf_t packet, size_t length)
 	return ok;
 }
 
+extern void hakios_mpss_ims_packet(const uint8_t *packet, size_t length);   /* (12-09 ims7) mux-2 ND */
+extern void hakios_mpss_ims_after_poll(void);   /* (12-09 ims9) its NA, sent outside the poll's lock */
+extern void hakios_mpss_note(const char *line);        /* hakios.mpss.c: a line into the modem log's ring */
+
 /* A packet from the modem: an Ethernet frame from the router made around it. */
 static void
 cell_receive(uint8_t mux, const uint8_t *packet, size_t length)
@@ -313,6 +339,10 @@ cell_receive(uint8_t mux, const uint8_t *packet, size_t length)
 	uint8_t frame[HAKIOS_NET_FRAME_MAX];
 	uint32_t version = length > 0 ? packet[0] >> 4 : 0;
 
+	/* (2026-12-09, ims7) mux 2 = the IMS connection: its ND (the modem's NS for our claimed address) answered in mpss.c */
+	if (mux != CELL_MUX) {
+		hakios_mpss_ims_packet(packet, length);
+	}
 	/* (another mux is another session's, one this interface does not stand for) */
 	if (mux != CELL_MUX || length < 20 || length + 14 > sizeof(frame) || (version != 4 && version != 6)) {
 		cell_count.dropped_in++;
@@ -320,6 +350,42 @@ cell_receive(uint8_t mux, const uint8_t *packet, size_t length)
 	}
 	if (cell_trace) {
 		printf("cell: %zu bytes from the modem on mux %u (IPv%u)\n", length, mux, version);
+	}
+	/*
+	 * (2026-11-17, VoLTE) a packet on another mux than the data session's -- mux 2 is the IMS PDN (hakios.mpss.c "IMS"):
+	 * the first 40 described in the modem log (protocol, addresses' ends, ports), all counted. Does the network's
+	 * answer to the modem's IMS registration come to us instead of to the modem?
+	 */
+	if (mux != CELL_MUX) {
+		static uint32_t other;
+		char line[200];
+
+		if (other++ < 40 && version == 6 && length >= 40) {
+			unsigned next = packet[6], sport = 0, dport = 0;
+
+			if ((next == 6 || next == 17) && length >= 44) {
+				sport = (unsigned)(packet[40] << 8 | packet[41]);
+				dport = (unsigned)(packet[42] << 8 | packet[43]);
+			}
+			snprintf(line, sizeof(line), "cell: MUX %u packet %u: IPv6 %zu bytes, next header %u (6 TCP, 17 UDP, 50 ESP, 58 ICMPv6%s), "
+			    "from ..:%02x%02x:%02x%02x port %u to ..:%02x%02x:%02x%02x port %u\n", mux, other, length, next,
+			    next == 58 && length > 40 ? (packet[40] == 134 ? ": RA" : packet[40] == 135 ? ": NS" : "") : "",
+			    packet[20], packet[21], packet[22], packet[23], sport, packet[36], packet[37], packet[38], packet[39], dport);
+			hakios_mpss_note(line);
+		} else if (other <= 40) {
+			snprintf(line, sizeof(line), "cell: MUX %u packet %u: IPv%u, %zu bytes\n", mux, other, version, length);
+			hakios_mpss_note(line);
+		} else if (other % 500 == 0) {
+			snprintf(line, sizeof(line), "cell: %u packets on other muxes so far\n", other);
+			hakios_mpss_note(line);
+		}
+	}
+	/* (11-14 21:40, cell_ping=1) an echo reply (IPv4, ICMP type 0) to our own ping, said aloud */
+	if (version == 4 && length >= 28 && packet[9] == 1 && packet[(packet[0] & 0xf) * 4] == 0) {
+		const uint8_t *icmp = packet + (packet[0] & 0xf) * 4;
+
+		printf("cell: PING REPLY from %u.%u.%u.%u: seq %u, ttl %u, %zu bytes -- MOBILE DATA WORKS\n", packet[12], packet[13], packet[14],
+		    packet[15], (unsigned)(icmp[6] << 8 | icmp[7]), packet[8], length);
 	}
 	memcpy(frame, cell_mac, 6);
 	memcpy(frame + 6, router_mac, 6);
@@ -332,8 +398,11 @@ cell_receive(uint8_t mux, const uint8_t *packet, size_t length)
 static unsigned
 cell_poll(void)
 {
-	static unsigned ticks;
+	static unsigned ticks, pings;
+	static bool bitmap_fixed;
 	unsigned got = hakios_ipa_poll(cell_receive);
+
+	hakios_mpss_ims_after_poll();   /* (12-09 ims9) */
 	bool stopped = false;
 
 	/*
@@ -354,13 +423,102 @@ cell_poll(void)
 		hakios_net_link_state_unit(CELL_UNIT, false);
 	}
 
-	if (++ticks % 30000 == 0 && (cell_count.to_modem != 0 || cell_count.from_modem != 0 || cell_count.dropped_out != 0)) {
-		char line[256];
+	/*
+	 * (11-14 22:00) once the data session is up the modem has rewritten the IPA's filter tables (bitmap 0: every packet back
+	 * to us): the bitmap written again, once (hakios.ipa.c). cell_fix_bitmap=0: not.
+	 */
+	if (session.up && !bitmap_fixed) {
+		extern void hakios_ipa55_fix_bitmap(void);
+		uint32_t fix = 1;
 
-		hakios_ipa_status(line, sizeof(line));
-		printf("cell: so far %llu packets to the modem, %llu from it; dropped %llu out, %llu in; %llu not IPv4; ARP %llu, DHCP %llu; "
-		    "IPA: %s\n", cell_count.to_modem, cell_count.from_modem, cell_count.dropped_out, cell_count.dropped_in, cell_count.not_ip4,
-		    cell_count.arp, cell_count.dhcp, line);
+		bitmap_fixed = true;
+		PE_parse_boot_argn("cell_fix_bitmap", &fix, sizeof(fix));
+		if (fix != 0) {
+			hakios_ipa55_fix_bitmap();
+		}
+	}
+
+	/* (11-14 21:40) cell_ping=1: five ICMP echo requests, ~2000 polls apart, from the session's address to its first DNS server */
+	if (session.up && pings < 5 && ticks % 2000 == 1999) {
+		static int want = -1;
+
+		if (want < 0) {
+			uint32_t v = 0;
+
+			PE_parse_boot_argn("cell_ping", &v, sizeof(v));
+			want = v != 0;
+		}
+		if (want && session.dns1 != 0) {
+			uint8_t p[60] = { 0 };
+			uint32_t sum = 0;
+
+			p[0] = 0x45;
+			put16(p + 2, sizeof(p));
+			put16(p + 4, (uint16_t)(0x4800 + pings));
+			p[8] = 64;
+			p[9] = 1;                               /* ICMP */
+			put32(p + 12, session.address);
+			put32(p + 16, session.dns1);
+			for (unsigned i = 0; i < 20; i += 2) {
+				sum += (uint32_t)p[i] << 8 | p[i + 1];
+			}
+			while (sum >> 16) {
+				sum = (sum & 0xffff) + (sum >> 16);
+			}
+			put16(p + 10, (uint16_t)~sum);
+			p[20] = 8;                              /* echo request */
+			put16(p + 24, 0x6863);                  /* id */
+			put16(p + 26, (uint16_t)(pings + 1));   /* seq */
+			for (unsigned i = 28; i < sizeof(p); i++) {
+				p[i] = (uint8_t)i;
+			}
+			sum = 0;
+			for (unsigned i = 20; i < sizeof(p); i += 2) {
+				sum += (uint32_t)p[i] << 8 | p[i + 1];
+			}
+			while (sum >> 16) {
+				sum = (sum & 0xffff) + (sum >> 16);
+			}
+			put16(p + 22, (uint16_t)~sum);
+			if (pings == 0 || pings == 4) {
+				extern void hakios_ipa55_dump_tables(const char *when);
+
+				hakios_ipa55_dump_tables(pings == 0 ? "before ping 1" : "before ping 5");
+			}
+			printf("cell: ping %u to %u.%u.%u.%u: %s\n", pings + 1, session.dns1 >> 24, (session.dns1 >> 16) & 0xff, (session.dns1 >> 8) & 0xff,
+			    session.dns1 & 0xff, hakios_ipa_transmit(CELL_MUX, p, sizeof(p)) ? "sent to the modem" : "NOT SENT");
+		}
+		pings++;
+	}
+
+	/*
+	 * (12-04) every 10 s by the clock, not every 30000 askings (which, quiet, was 5 minutes): a big download's data died
+	 * at ~117 MB and the moment fell between two lines. The rings' positions follow, to see which side stops.
+	 */
+	++ticks;
+	if (cell_count.to_modem != 0 || cell_count.from_modem != 0 || cell_count.dropped_out != 0) {
+		static uint64_t last_said;
+		uint64_t now = mach_absolute_time(), ns = 0;
+
+		absolutetime_to_nanoseconds(now - last_said, &ns);
+		if (last_said == 0 || ns >= 10ull * NSEC_PER_SEC) {
+			char line[256], rings[400];
+
+			last_said = now;
+			hakios_ipa_status(line, sizeof(line));
+			hakios_ipa_rings(rings, sizeof(rings));
+			printf("cell: so far %llu packets to the modem, %llu from it; dropped %llu out, %llu in; %llu not IPv4; ARP %llu, DHCP %llu; "
+			    "session %s; IPA: %s\n", cell_count.to_modem, cell_count.from_modem, cell_count.dropped_out, cell_count.dropped_in,
+			    cell_count.not_ip4, cell_count.arp, cell_count.dhcp, session.up ? "up" : "DOWN", line);
+			printf("cell: rings: %s\n", rings);
+			{
+				extern void hakios_cell_nas_summary(char *, size_t);
+				char nas_line[200];
+
+				hakios_cell_nas_summary(nas_line, sizeof(nas_line));
+				printf("cell: %s\n", nas_line);
+			}
+		}
 	}
 	return got;
 }

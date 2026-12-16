@@ -1,86 +1,108 @@
-# HakiOS kernel
+# ios-hyper
 
-Apple's XNU kernel (`xnu-12377.121.6`, the kernel of Darwin 26 and 27) with what it takes to start Darwin on
-Qualcomm phones and in QEMU: our loader, our drivers, and stand-ins for Apple's closed parts.
+English · [中文](README.zh.md)
 
-Nothing of Apple's is in this repository: no firmware, no IPSW, no system images, no screenshots. They are made
-on your machine from files you have.
+iOS 27 on the **Xiaomi 17 Pro Max** (*POPSICLE*, Snapdragon 8 Elite Gen 5), next to HyperOS. A boot menu on the
+phone starts either one: HyperOS stays as it is, iOS runs from a storage area of its own.
 
-## Where things are
+Built on Apple's open-source XNU kernel with what it takes to run Darwin on Qualcomm
+phones and many other open projects: [NOTICE.md](NOTICE.md) credits them all.
 
-| Directory | What |
-| --- | --- |
-| `arch/arm64/` | The machine: `boot/` (the loader and the UEFI port), `boot/dts/` (the boards), `kernel/`, `include/`, `configs/` (defconfigs), `tools/` |
-| `drivers/` | The drivers (`board/`) and the IOKit stand-ins (`iokit/`) |
-| `include/` | The headers the drivers share with user space |
-| `fs/` | Our APFS, read and written, and the file system in memory |
-| `crypto/`, `security/` | The kernel's cryptography provider; the AMFI stand-in |
-| `init/`, `lib/` | The first programs Darwin runs, and their small C library |
-| `components/` | What makes a part of Darwin work: Metal, Apple ID, the keystore, camera, sound, brightness, wallpaper, status bar, tweaks |
-| `kernel/` | Apple's release, the patches to it, and the tools that assemble, check and build the kernel |
-| `darwin/` | Darwin 26/27 user space: the image and library builders |
-| `tools/`, `workbench/` | The tools; the tests that need no phone |
-| `scripts/` | What you run by hand: set a machine up (`setup-ubuntu.sh`), release the sources (`release.sh`) |
-| `samples/` | Starting points to copy: a phone's own repository, a defconfig of your own |
-| `MAINTAINERS` | Each part of the project: its files, its tests, its documents (`scripts/tests-for.py FILE` says what to run) |
-| `Documentation/` | Everything else ([layout.md](Documentation/layout.md) has the whole map) |
+**Nothing of Apple's, Xiaomi's or Qualcomm's is in this repository.** You build everything on your own computer from
+files you have: Apple's iOS download (IPSW) and your own phone's firmware, which a script copies off the phone.
 
-## Where it is
+> This is an experimental, unofficial project. It needs an unlocked bootloader and root. You can always go back to
+> HyperOS as both operating systems co-exist on the device (see the guide), use it at your own risk.
 
-Said plainly, each with where it is recorded; "seen on a phone", "runs in QEMU" and "passes the host tests" are three
-different statements.
+> **Tested on HyperOS 3 (OS3.0.319.0) and HyperOS 4 (OS4.0.8.0, OS4.0.10.0).** Other versions may behave differently. If you are
+> unable to install it on your device, please
+> [open an issue](https://github.com/melvincarroz/ios-hyper/issues/new?template=bug.yml) with your exact HyperOS version
+> (Settings > About phone) and where it stops: an error from a script (its text), no boot menu, the menu but iOS never
+> starts, or straight back to HyperOS.
 
-| What | State |
-| --- | --- |
-| Darwin 27.2 (24B119, the iPhone12,1's files) | The home screen on a Snapdragon 780G phone, from RAM, drawn in software (`gpu=0`); in QEMU the lock screen. [darwin26-boot.md](Documentation/darwin26-boot.md) |
-| Darwin 26.6.2 (23G90) | The home screen on the same phone, first on 31 October 2026. Same document. |
-| Each driver | What it has been seen to do, and how tied it is to one phone: [drivers.md](Documentation/drivers.md); what a phone can turn on next: `tools/boards.py status NAME`. |
-| New, not yet seen on a phone | Bluetooth for Darwin (`bt=2`: the controller's firmware, bluetoothd's service, channel and control), the kernel's own UFS driver in `phone_perf`, one image for a phone ([images.md](Documentation/images.md)). Held by the host tests and, where it can be, by QEMU. |
-| Not there | What Darwin draws with the GPU -- applications' icons, Liquid Glass -- while the GPU is off ([metal-glass.md](Documentation/metal-glass.md)). |
+## Start here
 
-A day with a phone, the runs in order and what each must say: [Documentation/phone-test.ru.md](Documentation/phone-test.ru.md).
+**[The step-by-step guide](Documentation/ios-hyper-guide.md)**: what you need, how to build, how to install, how to undo.
 
-## How do I build it
+**On Windows, a program does it with you:** download this project (**Code > Download ZIP**), unpack it and double-click
+`tools\ios-hyper\windows\ios-hyper.cmd`. It checks your PC and phone, downloads iOS from Apple, builds, and asks before every
+step that writes to the phone ([more](Documentation/ios-hyper-guide.md#the-easy-way-on-windows)).
+It is new: its build was tested on a fresh Ubuntu, its phone steps not yet on a real phone, so back up first.
 
-1. The kernel: `kernel/build.sh` (or `make kernel-check`, with LLVM's tools). It makes the tree beside the repository
-   and builds `BUILD/obj/mach.development.bcm2837` in it. `build.config.arm64` says what kind of kernel.
-2. The loader: `arch/arm64/boot/build.sh`.
-3. Darwin's images: `darwin/userland/root26-darwin.sh` after `darwin/userland/inj26.sh` (`build.config.darwin27`).
+In short:
 
-What each needs: [Documentation/building.md](Documentation/building.md).
+```sh
+tools/ios-hyper/phone/pull-phone.sh ~/ios-hyper-phone      # your phone's files (phone in HyperOS, read only)
+echo "IPSW=$HOME/iPhone12,1_27.0_24A437_Restore.ipsw" >  ios-hyper.conf
+echo "PHONE_PULL=$HOME/ios-hyper-phone"              >> ios-hyper.conf
+./ios-hyper-build.sh                                       # everything else is fetched and built
+```
 
-## How do I run it
+## What works
 
-* In QEMU: `make qemu` (the kernel booted as a phone boots it, its shell and its tests), or
-  `tools/qemu-kernel.sh [--defconfig NAME] KERNEL`.
-* On a phone: `./bench enter`, `./bench ramdisk IMAGE`, then `BENCH_DEFCONFIG=NAME ./bench run`, NAME going
-  `phone_first`, `phone_look`, `phone_metal`, `phone_ufs_check`, `phone_perf` on a phone's first day.
-  `tools/defconfig.py --list` names the defconfigs.
+Each item has been checked on the developer's phone.
 
-The Redwood device package and its U-Boot/Mu-Silicium port are kept in the separate `poco-x5-pro-device` and
-`poco-x5-pro-uefi` repositories beside this checkout; the kernel stays device-generic.
+| Area | |
+|---|---|
+| Boot | A boot menu on the phone's startup: HyperOS, iOS, Restart, Shut Down; Volume up/down keys move, Power confirms your selection. No computer needed: iOS starts and runs unplugged. HyperOS is left as it is |
+| Install | iOS's system on the phone's own storage as an Android DSU image (64, 128 or 256 GB, from HyperOS's free space): installed from HyperOS (`gsi_tool`, root), no repartitioning, removed again with `gsi_tool wipe`. iOS's data (apps, photos, settings) is kept between restarts |
+| Display | 120 Hz; the display engine reads iOS's frames directly, with no copy by the processor; rotation. The phone presents itself as an iPhone 18 Pro Max (iPhone19,3): Dynamic Island, the screen's corners, the status bar's layout |
+| Brightness | The brightness slider in Control Center and Settings sets the panel's real brightness |
+| Light Sensor | Auto-Brightness from the phone's ambient light sensor |
+| Touchscreen | Multitouch |
+| Volume / Power Buttons | Volume up and volume down; Power locks and wakes the phone and confirms selections in the boot menu |
+| Vibration / Haptics | The vibration motor: vibrations and haptic feedback |
+| Flashlight | Adjustable brightness; from Control Center or the lock screen |
+| Rear display | The second screen on the back: now playing (music), timer, clock, charging; a Control Center button (tap: on/off, hold: brightness); touch gestures on the rear screen. Mirroring the main screen to it for games is there, off by default (`rear_mirror=2`) |
+| Graphics | The Adreno 840 through Mesa's Turnip (Vulkan): iOS's interface and apps draw with Metal; OpenGL ES apps and games through Mesa's zink |
+| Wi-Fi | The phone's WCN7880 through Linux's ath12k driver and UniXNU's Peach core: joins saved networks by itself after a reset of the Wi-Fi chip |
+| Bluetooth | Pairing; Mirroring; Audio to headphones and speakers |
+| Calls | VoLTE: incoming and outgoing calls, answer, hang up, speakerphone |
+| Cellular | Mobile data (5G/LTE); Sending and receiving SMS through Messages; Cellular and Personal Hotspot rows in Settings |
+| Sound | Speakers both work; Microphone is functional |
+| Cameras | Front camera and the three back cameras (wide, ultra-wide and telephoto, chosen by the zoom) with a custom ISP |
+| Passcode | The lock screen's passcode |
+| Face ID | Enrollment in Settings and unlocking the lock screen with the front camera |
+| Sensors | Rotation, proximity (the screen off at the ear), raise to wake, compass, motion |
+| GPS | The modem's GPS, into iOS's location services for every app |
+| Video | H.264 and HEVC played with software decoding (FFmpeg) |
+| Files | The Files app with persistent storage (On My iPhone) and Recently Deleted |
+| Apps | Decrypted IPAs install directly through an option in wiggle mode on the home screen |
+| App Store | Apple's own App Store with fully functional downloads and installs through user's Apple ID. Requires en enrollment key (see the guide) |
+| iCloud | A local USB bridge enables Apple ID connectivity via its owner's Mac for native iCloud authentication from Settings. |
 
-A new phone: [Documentation/porting.md](Documentation/porting.md). A phone kept in a repository of its own
-(its `board.dts` at the top) is built with `make phone FROM=URL`.
+## Games
 
-## How do I submit changes
+iOS games draw with Metal or with OpenGL ES. On this phone both end up on the Adreno 840 through Mesa's Turnip. All four games below run smoothly at their default frame rates. Several other games were tested and run flawlessly as well, including PUBG Mobile, Hungry Shark Evolution, Roblox, Angry Birds and Subway Surfers.
 
-1. BEST: change the file where it is kept (`drivers/board/thermal.c`, not a copy in an assembled tree), or work in
-   the tree and take it back with `kernel/export.sh`.
-2. LESS GOOD: a patch made elsewhere: apply it to an assembled tree, then `kernel/export.sh`
-   (`kernel/import-patch.sh` does both).
+WARNING: Delta Force suspended my account instantly due to the unusual environment and their strict anti-cheat during testing.
 
-Requirements:
+| **Geometry Dash** · OpenGL ES | **Minecraft** · OpenGL ES |
+|---|---|
+| <img src="Documentation/screenshots/games/geometry-dash.jpg" width="420" alt="Geometry Dash"> | <img src="Documentation/screenshots/games/minecraft.jpg" width="420" alt="Minecraft"> |
 
-* `make check` passes, and so do `kernel/verify.sh` and `kernel/syntax-check.sh` for a change to the kernel.
-* One topic a commit. The subject starts with what it touches (`drivers/board/thermal:`, `Metal:`, `arch/arm64/boot:`),
-  and the body says why.
-* A driver starts only on the boards whose file lists its feature, and does nothing without its boot argument.
-* Nothing of Apple's, of a phone maker's or of a vendor's is committed: `tools/check-publishable.sh` looks.
+| **Genshin Impact** · Metal | **Call of Duty: Mobile** · Metal |
+|---|---|
+| <img src="Documentation/screenshots/games/genshin-impact.jpg" width="420" alt="Genshin Impact"> | <img src="Documentation/screenshots/games/call-of-duty.jpg" width="420" alt="Call of Duty: Mobile"> |
 
-More: [CONTRIBUTING.md](CONTRIBUTING.md).
+## Not yet
 
-## Licence
+- Siri and Apple Intelligence.
+- USB to a computer while iOS runs.
+- The battery percentage is an estimate from the battery's voltage (charging and the cable are shown correctly).
+- Pedometer (step counting), NFC reader.
+- AirDrop, CarPlay, Touch ID
+- Dual SIM support
 
-Our work is MIT (`LICENSES/preferred/MIT`); what extends Apple's kernel and what came from HakiOS is APSL 2.0
-(`LICENSES/other/APSL-2.0`). [NOTICE.md](NOTICE.md) has the list.
+## Layout
+
+The repository is HakiOS's tree ([Documentation/hakios.md](Documentation/hakios.md) maps it) with what this port adds:
+
+| Path | What |
+|---|---|
+| `ios-hyper-build.sh` | The one build command |
+| `tools/ios-hyper/` | Boot image tools (`mkbase.py`, `mkrecovery.py`, `mkavbfooter.py`); `phone/`: what runs with or on the phone |
+| `external/` | Recipes for the outside projects, each fetched at a pinned version with our patch ([external/README.md](external/README.md)) |
+| `uefi/` | The phone's UEFI: Project Silicium's Mu-Silicium with this port's device package and patches |
+| `arch/arm64/boot/dts/popsicle/` | The phone's device package |
+| `drivers/board/` | The phone's drivers (display, GPU, touch, Wi-Fi, modem, audio, cameras, sensors) |

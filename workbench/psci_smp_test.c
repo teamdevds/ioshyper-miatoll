@@ -255,7 +255,8 @@ refused_start_not_counted(void)
 	CHECK(cpu_on_calls == 1 && cpu_on_target == 0x100, "CPU_ON for MPIDR 0x%llx", (unsigned long long)cpu_on_target);
 	CHECK(cpu_on_entry == (uint64_t)(uintptr_t)LowResetVectorBase && cpu_on_context == 0, "entry 0x%llx",
 	    (unsigned long long)cpu_on_entry);
-	CHECK(hvc_calls == 1 && smc_calls == 0, "HVC %u, SMC %u", hvc_calls, smc_calls);
+	/* (2026-12-14: two -- psci_smp_init's PSCI_FEATURES for the deep idle, then CPU_ON -- both by HVC) */
+	CHECK(hvc_calls == 2 && smc_calls == 0, "HVC %u, SMC %u", hvc_calls, smc_calls);
 	CHECK(psci_smp_started == 0, "not counted: 0x%x", psci_smp_started);
 	CHECK(psci_smp_cpu_stage[1] == 0, "stage %u", psci_smp_cpu_stage[1]);
 	CHECK(logged("already on"), "said why");

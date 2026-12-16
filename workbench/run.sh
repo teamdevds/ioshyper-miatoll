@@ -18,8 +18,17 @@ python3 "$HERE/../arch/arm64/boot/mkidentity.py" --placeholder > "$WORK/identity
 trap 'rm -rf "$WORK"' EXIT
 
 failed=0
+# (ios-hyper) the tests workbench/outdated.txt names are left out, each said so (why: that file)
+OUTDATED=" $(sed 's/#.*//' "$HERE/outdated.txt" | xargs) "
+outdated() {
+	case $OUTDATED in
+	*" $1 "*) echo "== $1: left out (workbench/outdated.txt)"; return 0 ;;
+	esac
+	return 1
+}
 run() {
 	local name=$1; shift
+	outdated "$name" && return 0
 	echo "== $name"
 	if "$CC" -std=c11 -Wall -Wextra -Werror -O2 "$@" -o "$WORK/$name" && "$WORK/$name"; then
 		:
@@ -29,23 +38,23 @@ run() {
 }
 
 echo "== the repository's own checks (tools/check-links.py, tools/components.py)"
-python3 "$HERE/tools_test.py" 2>&1 | tail -3 || failed=1
-python3 "$HERE/maintainers_test.py" 2>&1 | tail -3 || failed=1
-python3 "$HERE/logcheck_test.py" 2>&1 | tail -3 || failed=1
-python3 "$HERE/phone_day_test.py" 2>&1 | tail -3 || failed=1
-python3 "$HERE/phone_ready_test.py" 2>&1 | tail -3 || failed=1
-python3 "$HERE/release_test.py" 2>&1 | tail -3 || failed=1
-python3 "$HERE/kconfig_test.py" 2>&1 | tail -3 || failed=1
-python3 "$HERE/bench_test.py" 2>&1 | tail -3 || failed=1
+outdated tools_test || { python3 "$HERE/tools_test.py" 2>&1 | tail -3 || failed=1; }
+outdated maintainers_test || { python3 "$HERE/maintainers_test.py" 2>&1 | tail -3 || failed=1; }
+outdated logcheck_test || { python3 "$HERE/logcheck_test.py" 2>&1 | tail -3 || failed=1; }
+outdated phone_day_test || { python3 "$HERE/phone_day_test.py" 2>&1 | tail -3 || failed=1; }
+outdated phone_ready_test || { python3 "$HERE/phone_ready_test.py" 2>&1 | tail -3 || failed=1; }
+outdated release_test || { python3 "$HERE/release_test.py" 2>&1 | tail -3 || failed=1; }
+outdated kconfig_test || { python3 "$HERE/kconfig_test.py" 2>&1 | tail -3 || failed=1; }
+outdated bench_test || { python3 "$HERE/bench_test.py" 2>&1 | tail -3 || failed=1; }
 
 echo "== boards (arch/arm64/boot/dts/, tools/boards.py)"
-python3 "$HERE/boards_test.py" 2>&1 | tail -3 || failed=1
+outdated boards_test || { python3 "$HERE/boards_test.py" 2>&1 | tail -3 || failed=1; }
 "$HERE/../tools/boards.py" check || failed=1
 echo "== device packages (tools/device.py)"
-python3 "$HERE/device_test.py" 2>&1 | tail -3 || failed=1
+outdated device_test || { python3 "$HERE/device_test.py" 2>&1 | tail -3 || failed=1; }
 echo "== the boot image a phone is started with (arch/arm64/boot/mkboot.py)"
-python3 "$HERE/mkboot_test.py" 2>&1 | tail -3 || failed=1
-python3 "$HERE/image_test.py" 2>&1 | tail -3 || failed=1
+outdated mkboot_test || { python3 "$HERE/mkboot_test.py" 2>&1 | tail -3 || failed=1; }
+outdated image_test || { python3 "$HERE/image_test.py" 2>&1 | tail -3 || failed=1; }
 # The tables the code under test is built with: the repository's own boards and the tests' phones
 # (workbench/devices), which stand in for real ones -- device
 # packages are not part of this repository.
@@ -79,22 +88,25 @@ else
 fi
 
 echo "== a serial engine's clocks out of Linux's clock driver (tools/qupclocks.py)"
-python3 "$HERE/qupclocks_test.py" 2>&1 | tail -3 || failed=1
+outdated qupclocks_test || { python3 "$HERE/qupclocks_test.py" 2>&1 | tail -3 || failed=1; }
 
 echo "== a phone's identity (tools/identity.py)"
-python3 "$HERE/identity_test.py" 2>&1 | tail -3 || failed=1
+outdated identity_test || { python3 "$HERE/identity_test.py" 2>&1 | tail -3 || failed=1; }
+
+echo "== iOS's system put on the phone and updated in place (tools/ios-hyper/phone/install-system.sh, update-system.py)"
+outdated update_system_test || { python3 "$HERE/update_system_test.py" 2>&1 | tail -3 || failed=1; }
 
 echo "== the Darwin image tool's helpers (darwin/tools/mkimage26.py)"
-python3 "$HERE/darwin_tools_test.py" 2>&1 | tail -3 || failed=1
+outdated darwin_tools_test || { python3 "$HERE/darwin_tools_test.py" 2>&1 | tail -3 || failed=1; }
 
 echo "== the packages put into the prefix of tweaks (components/tweaks/tools/jb-preinstall.py)"
-python3 "$HERE/jb_preinstall_test.py" 2>&1 | tail -3 || failed=1
+outdated jb_preinstall_test || { python3 "$HERE/jb_preinstall_test.py" 2>&1 | tail -3 || failed=1; }
 
 echo "== what the QEMU boot test judges with (workbench/tone_in_wav.py, workbench/screen_shows_draw.py)"
-python3 "$HERE/qemu_helpers_test.py" 2>&1 | tail -3 || failed=1
+outdated qemu_helpers_test || { python3 "$HERE/qemu_helpers_test.py" 2>&1 | tail -3 || failed=1; }
 
 echo "== boot-args reference (tools/bootargs.py)"
-python3 "$HERE/bootargs_test.py" 2>&1 | tail -3 || failed=1
+outdated bootargs_test || { python3 "$HERE/bootargs_test.py" 2>&1 | tail -3 || failed=1; }
 
 echo "== porting_test (Documentation/porting.md on a made-up phone)"
 "$HERE/porting_test.sh" || failed=1
@@ -102,7 +114,7 @@ echo "== porting_test (Documentation/porting.md on a made-up phone)"
 echo "== kernel_tools_test"
 "$HERE/kernel_tools_test.sh" || failed=1
 echo "== place_kernel_test (kernel/host/llvm/place-kernel.py: the kernel ld64.lld links, laid out to boot)"
-python3 "$HERE/place_kernel_test.py" 2>&1 | tail -3 || failed=1
+outdated place_kernel_test || { python3 "$HERE/place_kernel_test.py" 2>&1 | tail -3 || failed=1; }
 
 echo "== APFS images (tools/apfs/mkapfs.py) read back by the kernel's reader, and the drivers' firmware lookup in them"
 "$HERE/apfs_image_test.sh" || failed=1
@@ -144,7 +156,8 @@ scenarios() {
 		timeout 120 $runner "$binary" "$scenario" || failed=1
 	done
 }
-for test in bt_uart_test bt_hci_test bt_qca_test bt_queue_test bt_host_test loader_test loader_window_test loader_download_test loader_dsu_test loader_log_partition_test loader_own_partition_test board_test drivers_list_test touch_goodix_wiring_test touch_fts_wiring_test touch_fts_read_test touch_goodix_poll_test touch_reports_test touch_fts_reports_test touch_fts_thread_test touch_ft5x06_test geni_spi_test spmi_test cmd_db_test rpmh_test tlmm_test i2c_gpio_test smem_test glink_queue_test qrtr_frame_test mdt_test ipc_test backlight_driver_test thermal_driver_test cpufreq_driver_test ddr_driver_test buttons_driver_test rtc_driver_test torch_driver_test battery_driver_test plug_watch_test haptic_driver_test imu_driver_test adreno_driver_test cell_driver_test mpss_driver_test nas_test speaker_driver_test scmi_perf_test audio_device_test station_test apple80211_test lx_test camera_wiring_test camera_driver_test sound_driver_test wifi_driver_test mic_driver_test adsp_driver_test sparse_driver_test ufs_driver_test ufs_whitelist_test ufs_native_read_test input_queue_test guard_test gic_v3_irq_test psci_smp_test a64emu_test user_exception_trace_test memory_floor_test sandbox_blastdoor_test drivers_kconfig_test orientation_test sensor_axes_test sensors_test lsm6dso_test bmi160_test example_led_test; do
+for test in bt_uart_test bt_hci_test bt_qca_test bt_queue_test bt_host_test loader_test loader_window_test loader_download_test loader_dsu_test loader_log_partition_test loader_own_partition_test board_test drivers_list_test touch_goodix_wiring_test touch_fts_wiring_test touch_fts_read_test touch_goodix_poll_test touch_reports_test touch_fts_reports_test touch_fts_thread_test touch_ft5x06_test geni_spi_test spmi_test cmd_db_test rpmh_test tlmm_test i2c_gpio_test smem_test glink_queue_test qrtr_frame_test mdt_test ipc_test backlight_driver_test thermal_driver_test cpufreq_driver_test ddr_driver_test buttons_driver_test rtc_driver_test torch_driver_test battery_driver_test vbat_driver_test plug_watch_test haptic_driver_test imu_driver_test adreno_driver_test cell_driver_test mpss_driver_test nas_test speaker_driver_test scmi_perf_test audio_device_test station_test apple80211_test lx_test camera_wiring_test camera_driver_test sound_driver_test wifi_driver_test mic_driver_test adsp_driver_test sparse_driver_test ufs_driver_test ufs_whitelist_test ufs_native_read_test input_queue_test guard_test gic_v3_irq_test psci_smp_test a64emu_test user_exception_trace_test memory_floor_test sandbox_blastdoor_test drivers_kconfig_test orientation_test sensor_axes_test sensors_test lsm6dso_test bmi160_test example_led_test; do
+	outdated "$test" && continue
 	source=$HERE/$test.c
 	[ -f "$source" ] || source=$EXAMPLES/$test.c
 	echo "== $test (host${SANITIZE[0]:+, sanitizers})"
@@ -165,11 +178,29 @@ for test in bt_uart_test bt_hci_test bt_qca_test bt_queue_test bt_host_test load
 	fi
 done
 
+# /private/var's store on flash (fs/ramfs/ramfs_flash.h) with ramfs.c's nodes and their helpers, cut out of the real
+# file (from RAMFS_MAX_NAME to the include of ramfs_flash.h); its own kernel includes are empty files here. On the host,
+# under the sanitizers: commits full and delta, power lost at a random write, the chain's limits
+if ! outdated ramfs_flash_test; then
+	mkdir -p "$WORK/ramfs/stub/kern" "$WORK/ramfs/stub/sys"
+	: > "$WORK/ramfs/stub/kern/thread.h"
+	: > "$WORK/ramfs/stub/sys/sysctl.h"
+	sed -n '/^#define RAMFS_MAX_NAME/,/^#include "ramfs_flash.h"/p' "$HERE/../fs/ramfs/ramfs.c" | sed '$d' > "$WORK/ramfs/ramfs_nodes.inc"
+	echo "== ramfs_flash_test (host${SANITIZE[0]:+, sanitizers})"
+	if "$CC" -std=gnu11 -Wall -Wextra -O1 "${SANITIZE[@]}" -I"$WORK/ramfs/stub" -I"$WORK/ramfs" -I"$HERE/../fs/ramfs" \
+	    "$HERE/ramfs_flash_test.c" -o "$WORK/ramfs_flash_test"; then
+		scenarios "" "$WORK/ramfs_flash_test"
+	else
+		failed=1
+	fi
+fi
+
 # plain C without the fake kernel, a scenario a process, on the host under the sanitizers and under qemu-aarch64 as the
 # drivers' tests are, with the maths library: the cameras' picture processor of Darwin's capture device
 # (components/camera/src/camera_isp.c) as libhakios-media builds it, and the WPA2 handshake of the Wi-Fi driver's object
 # (kernel/lx/src/lx_wpa.c), which needs nothing of the kernel's outside it
 for test in camera_isp_test lx_wpa_test; do
+	outdated "$test" && continue
 	echo "== $test (host${SANITIZE[0]:+, sanitizers})"
 	if "$CC" -std=gnu11 -Wall -Wextra -Werror -O2 -pthread "${SANITIZE[@]}" "$HERE/$test.c" -o "$WORK/$test" -lm; then
 		scenarios "" "$WORK/$test"
@@ -195,7 +226,9 @@ for header in $(sed -n 's/^#include <\(.*\)>$/\1/p' "$HERE/../kernel/lx/src/lx_b
 	: > "$LXKPI_STUBS/$header"
 done
 echo "== lx_base_test (host${SANITIZE[0]:+, sanitizers})"
-if "$CC" -std=gnu11 -Wall -Wextra -Werror -O2 -pthread "${SANITIZE[@]}" -I"$LXKPI_STUBS" "$HERE/lx_base_test.c" -o "$WORK/lx_base_test"; then
+if outdated lx_base_test; then
+	:
+elif "$CC" -std=gnu11 -Wall -Wextra -Werror -O2 -pthread "${SANITIZE[@]}" -I"$LXKPI_STUBS" "$HERE/lx_base_test.c" -o "$WORK/lx_base_test"; then
 	scenarios "" "$WORK/lx_base_test"
 else
 	failed=1
@@ -214,6 +247,7 @@ for header in CoreFoundation/CoreFoundation.h CoreFoundation/CFPlugInCOM.h CoreA
 	: > "$DARWIN_STUBS/$header"
 done
 for test in audio_plugin_test record_analysis_test brightness_slider_test; do
+	outdated "$test" && continue
 	echo "== $test (host${SANITIZE[0]:+, sanitizers})"
 	if "$CC" -std=gnu11 -Wall -Wextra -Werror -Wno-multichar -O2 -pthread "${SANITIZE[@]}" -I"$DARWIN_STUBS" "$HERE/$test.c" \
 		-o "$WORK/$test" -lm; then
@@ -234,7 +268,9 @@ if command -v "$CLANG" > /dev/null; then
 		CLANG_SANITIZE=(-O1 '-fsanitize=address,undefined' -fno-omit-frame-pointer -fno-sanitize-recover=undefined)
 	fi
 	echo "== camera_device_test (host, clang${CLANG_SANITIZE[0]:+, sanitizers})"
-	if "$CLANG" -std=gnu11 -fblocks -Wall -Wextra -Werror -O2 -pthread "${CLANG_SANITIZE[@]}" -I"$DARWIN_STUBS" \
+	if outdated camera_device_test; then
+		:
+	elif "$CLANG" -std=gnu11 -fblocks -Wall -Wextra -Werror -O2 -pthread "${CLANG_SANITIZE[@]}" -I"$DARWIN_STUBS" \
 		"$HERE/camera_device_test.c" -o "$WORK/camera_device_test" -lm; then
 		TMPDIR=$WORK scenarios "" "$WORK/camera_device_test"
 	else
@@ -253,7 +289,9 @@ mkdir -p "$WORK/inject26"
 sed -n '/^\/\* ---- backboardd: the touch screen and the buttons/,/^\/\* ---- big thread stacks/p' \
 	"$HERE/../userland/userland/src/inject26.c" > "$WORK/inject26/inject26_input.c"
 echo "== backboard_input_test (host${SANITIZE[0]:+, sanitizers})"
-if ! grep -q '^input_thread(' "$WORK/inject26/inject26_input.c"; then
+if outdated backboard_input_test; then
+	:
+elif ! grep -q '^input_thread(' "$WORK/inject26/inject26_input.c"; then
 	echo "FAIL: no input part between the two lines in userland/userland/src/inject26.c"
 	failed=1
 elif "$CC" -std=gnu11 -Wall -Wextra -Werror -O2 -pthread "${SANITIZE[@]}" -I"$WORK/inject26" -I"$HERE/../userland/userland/src" "$HERE/backboard_input_test.c" \
@@ -270,7 +308,9 @@ mkdir -p "$WORK/inject"
 sed -n '/^\/\* ---- backboardd: the touch screen and the buttons/,/^\/\* ---- containermanagerd/p' \
 	"$HERE/../userland/userland/src/inject.c" > "$WORK/inject/inject_input.c"
 echo "== backboard_input16_test (host${SANITIZE[0]:+, sanitizers})"
-if ! grep -q '^input_thread(' "$WORK/inject/inject_input.c"; then
+if outdated backboard_input16_test; then
+	:
+elif ! grep -q '^input_thread(' "$WORK/inject/inject_input.c"; then
 	echo "FAIL: no input part between the two lines in userland/userland/src/inject.c"
 	failed=1
 elif "$CC" -std=gnu11 -Wall -Wextra -Werror -O2 -pthread "${SANITIZE[@]}" -I"$WORK/inject" -I"$HERE/../userland/userland/src" "$HERE/backboard_input16_test.c" \

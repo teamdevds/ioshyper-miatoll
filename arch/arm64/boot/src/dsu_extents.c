@@ -1,7 +1,9 @@
 /* Part of the loader (included by loader.c, not compiled alone): where the DSU image lies in userdata: Android's lp_metadata, read. */
 /* (the DSU image's place on the storage: see "oem dsu" below) */
 static efi_status dsu_read(efi_block_io *data, uint64_t offset, uint64_t n, uint8_t *dest);
-#define DSU_MAX_EXTENTS 4096
+/* (ios-hyper 12-14) 4096 was too few: a 128 GB DSU on a tester's fuller userdata came in ~8700 extents (lp_metadata of
+ * 214 KB), and the phone then started with no system. 65536 extents: 1 MiB of table, a metadata of ~1.5 MB. */
+#define DSU_MAX_EXTENTS 65536
 #define LP_GEOMETRY_MAGIC 0x616c4467u
 #define LP_HEADER_MAGIC   0x414c5030u
 
@@ -10,6 +12,9 @@ static struct {
 } dsu_extent[DSU_MAX_EXTENTS];
 static unsigned dsu_extents;
 static uint64_t dsu_bytes;
+/* why the last lp_metadata with a system_gsi was not taken (dsu_find says it when none was) */
+static const char *dsu_refused;
+static uint64_t dsu_refused_n;
 
 /*
  * A 64-bit number of the metadata, a byte at a time: an extent is 24 bytes packed, so its sector (at 12)
@@ -40,6 +45,7 @@ dsu_parse(const uint8_t *p, uint64_t room, uint64_t userdata_sectors)
 	header_size = *(const uint32_t *)(h + 8);
 	tables_size = *(const uint32_t *)(h + 44);
 	if (header_size < 128 || header_size > 256 || tables_size > room - 4096 - header_size) {
+		dsu_refused = "its tables are longer than the window read", dsu_refused_n = tables_size;
 		return 0;
 	}
 	t = h + header_size;
@@ -64,6 +70,8 @@ dsu_parse(const uint8_t *p, uint64_t room, uint64_t userdata_sectors)
 		first = *(const uint32_t *)(e + 40);
 		n = *(const uint32_t *)(e + 44);
 		if (n == 0 || n > DSU_MAX_EXTENTS || (uint64_t)first + n > en) {
+			dsu_refused = n > DSU_MAX_EXTENTS ? "system_gsi has more extents than the loader takes" : "its extent list is not right";
+			dsu_refused_n = n;
 			return 0;
 		}
 		/* every extent looked at before one is taken: a copy refused half way leaves the table of the one before it whole */
@@ -73,6 +81,7 @@ dsu_parse(const uint8_t *p, uint64_t room, uint64_t userdata_sectors)
 
 			/* (not "sector + count > userdata_sectors": a start or a length near 2^64 makes that sum small) */
 			if (*(const uint32_t *)(ex + 8) != 0 /* linear */ || count > userdata_sectors || sector > userdata_sectors - count) {
+				dsu_refused = "an extent is not linear or lies outside userdata", dsu_refused_n = x;
 				return 0;
 			}
 		}

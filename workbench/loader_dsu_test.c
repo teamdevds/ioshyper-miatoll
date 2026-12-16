@@ -28,7 +28,7 @@ print(const char *format, ...)
 }
 
 /* what the parts before these two give them in the loader: a buffer to read into, the partitions by name */
-static uint8_t ufs_buffer[256 * 1024];
+static uint8_t ufs_buffer[1024 * 1024];      /* (the loader's, src/ufs_survey.c) */
 static efi_block_io *metadata_partition, *userdata_partition;
 
 static efi_block_io *
@@ -414,6 +414,51 @@ copies(void)
 	CHECK(dsu_find(&data) == 0 && strstr(said, "dsu: no %s partition") != NULL, "a phone without the partition: %s", said);
 }
 
+/*
+ * (2026-12-14, a tester's phone) a 128 GB image on a fuller userdata: ~8700 extents, a description of 214 KB. The loader kept
+ * 4096 extents and looked for a copy with only 64 KB of the window after it: it found none, and the phone started with no
+ * system. 9000 extents (~216 KB), at places across a window -- also late in one: found, once, all of them.
+ */
+static void
+a_long_description(void)
+{
+	static struct piece many[9000];
+	static const uint64_t places[] = { 0x3000, 0x3f000, 0x7f000, 0xbf000 };
+	efi_block_io *data = NULL;
+
+	for (unsigned i = 0; i < 9000; i++) {
+		many[i].sector = 0x100000 + (uint64_t)i * 64;
+		many[i].count = 8;
+		many[i].kind = 0;
+	}
+	for (unsigned k = 0; k < sizeof(places) / sizeof(places[0]); k++) {
+		uint32_t length;
+
+		phone();
+		length = metadata(metadata_bytes + places[k], "system_gsi", many, 9000);
+		CHECK(places[k] + length <= sizeof(metadata_bytes), "(the copy fits the partition: %u bytes)", length);
+		CHECK(dsu_find(&data) == 1, "a description of %u bytes at %#llx: %s", length, (unsigned long long)places[k], said);
+		CHECK(dsu_extents == 9000 && dsu_extent[8999].sector == 0x100000 + 8999ULL * 64 && dsu_bytes == 9000ULL * 8 * 512,
+		    "with all its extents: %u", dsu_extents);
+		CHECK(strstr(said, "lp_metadata at") != NULL && strstr(strstr(said, "lp_metadata at") + 1, "lp_metadata at") == NULL,
+		    "... seen once: %s", said);
+	}
+	/* more extents than the loader keeps: refused, and the reason kept for dsu_find to say */
+	{
+		static struct piece too_many[DSU_MAX_EXTENTS + 1];
+		static uint8_t big[4096 + 128 + 4 * 52 + (DSU_MAX_EXTENTS + 4) * 24];
+
+		for (unsigned i = 0; i < DSU_MAX_EXTENTS + 1; i++) {
+			too_many[i].sector = 0x100000 + (uint64_t)i * 16;
+			too_many[i].count = 8;
+		}
+		dsu_refused = NULL;
+		CHECK(dsu_parse(big, metadata(big, "system_gsi", too_many, DSU_MAX_EXTENTS + 1), USERDATA_SECTORS) == 0 &&
+		    dsu_refused != NULL && strstr(dsu_refused, "more extents than the loader takes") != NULL, "too many extents: %s",
+		    dsu_refused != NULL ? dsu_refused : "(no reason)");
+	}
+}
+
 /* the image is read through its extents: each read lies in one extent, in whole blocks */
 static void
 read_through_extents(void)
@@ -635,6 +680,7 @@ main(int argc, char **argv)
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "extents_are_taken", extents_are_taken }, { "another_name", another_name }, { "outside_userdata", outside_userdata },
 		{ "not_of_the_shape_known", not_of_the_shape_known }, { "found_on_the_phone", found_on_the_phone }, { "copies", copies },
+		{ "a_long_description", a_long_description },
 		{ "read_through_extents", read_through_extents }, { "written_through_extents", written_through_extents },
 		{ "only_inside_the_image", only_inside_the_image }, { "not_written_is_said", not_written_is_said }, { "long_patch", long_patch },
 		{ "whole_blocks_before_writing", whole_blocks_before_writing }, { "only_through_uefis_list", only_through_uefis_list },

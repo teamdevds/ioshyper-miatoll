@@ -53,6 +53,8 @@ static struct spmi_model {
 	uint32_t bus, bus_channels[2];  /* ... and how many channels the arbiter says each bus has; the second's follow the first's */
 	uint32_t version, ee;
 	uint32_t says_channels;         /* what the arbiter says of its number of channels, if not the model's own */
+	uint32_t cnfg1, second;         /* version 8 with a second bus: its table of owners, and how many channels it has (they
+	                                 * follow the first bus's, which says_channels then counts); 0: one bus */
 	uint32_t map[SPMI_CHANNELS], owner[SPMI_CHANNELS];
 	struct spmi_peripheral *peripheral[SPMI_PERIPHERALS];
 	uint32_t status[SPMI_CHANNELS], data0[SPMI_CHANNELS], data1[SPMI_CHANNELS];     /* a channel's read */
@@ -70,10 +72,11 @@ static inline struct spmi_peripheral *
 spmi_peripheral_of(uint32_t channel)
 {
 	uint16_t id = (uint16_t)(spmi.map[channel] >> 8 & 0xfff);
-	uint32_t bus = spmi.v7 && channel >= spmi.bus_channels[0];
+	uint32_t bus = spmi.v7 ? channel >= spmi.bus_channels[0] :
+	    spmi.second != 0 && channel >= (spmi.says_channels ? spmi.says_channels - 1 : SPMI_CHANNELS);
 
 	for (unsigned i = 0; i < SPMI_PERIPHERALS; i++) {
-		if (spmi.peripheral[i] != NULL && spmi.peripheral[i]->id == id && (!spmi.v7 || spmi.peripheral[i]->bus == bus)) {
+		if (spmi.peripheral[i] != NULL && spmi.peripheral[i]->id == id && (!(spmi.v7 || spmi.second) || spmi.peripheral[i]->bus == bus)) {
 			return spmi.peripheral[i];
 		}
 	}
@@ -149,6 +152,7 @@ spmi_model_has(uintptr_t address)
 
 	return (spmi.core != 0 && address >= spmi.core && address < spmi.core + 0x2800) ||
 	       (spmi.cnfg != 0 && address >= spmi.cnfg && address < spmi.cnfg + tables) ||
+	       (spmi.cnfg1 != 0 && address >= spmi.cnfg1 && address < spmi.cnfg1 + 0x8000) ||
 	       (spmi.channel_map != 0 && address >= spmi.channel_map && address < spmi.channel_map + tables) ||
 	       (spmi.observer != 0 && address >= spmi.observer && address < spmi.observer + 0x80 * SPMI_CHANNELS) ||
 	       (spmi.channels != 0 && address >= spmi.channels && address < spmi.channels + 0x10000ull * SPMI_CHANNELS);
@@ -184,12 +188,18 @@ spmi_v8_rd(uintptr_t address)
 	if (address >= spmi.core && address < spmi.core + 0x1100) {
 		uint32_t reg = (uint32_t)(address - spmi.core);
 
-		return reg == 0x000 ? spmi.version : reg == 0x004 ? said : 0;
+		return reg == 0x000 ? spmi.version : reg == 0x004 ? said : reg == 0x008 ? spmi.second : 0;
+	}
+	if (spmi.cnfg1 != 0 && address >= spmi.cnfg1 && address < spmi.cnfg1 + 0x8000) {
+		uint32_t n = (uint32_t)(address - spmi.cnfg1) / 4;
+
+		spmi.past_the_table += n >= spmi.second;
+		return said + n < SPMI_CHANNELS ? spmi.owner[said + n] : 0;
 	}
 	if (address >= spmi.channel_map && address < spmi.channel_map + 0x8000) {
 		uint32_t n = (uint32_t)(address - spmi.channel_map) / 4;
 
-		spmi.past_the_table += n >= said;
+		spmi.past_the_table += n >= said + spmi.second;
 		return n < SPMI_CHANNELS ? spmi.map[n] >> 8 : 0;
 	}
 	if (address >= spmi.cnfg && address < spmi.cnfg + 0x8000) {

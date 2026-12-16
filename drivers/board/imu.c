@@ -734,11 +734,15 @@ sysctl_accel SYSCTL_HANDLER_ARGS
  * hw.sensors.sample: "NUMBER TIME X Y Z", one sample's, read together under the lock (TIME in mach_absolute_time), and
  * " GX GY GZ" after them when that sample has the gyroscope's rates (milli-rad/s on Darwin's axes)
  */
+uint32_t hakios_imu_sample_reads;      /* (2026-12-02) how often hw.sensors.sample was read: board/ssc_sm8850.h's summary */
+
 static int
 sysctl_sample SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	char text[128];
+
+	hakios_imu_sample_reads++;
 	int32_t mg[3], rate[3];
 	uint32_t number;
 	uint64_t time;
@@ -1009,6 +1013,55 @@ hakios_imu_init(void)
 	if (kernel_thread_start(imu_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
+}
+
+/*
+ * (2026-12-02, popsicle) The motion samples of a sensor hub instead of a chip on our pins (board/ssc_sm8850.h, ssc=3:
+ * the audio DSP's Qualcomm SEE): the same hw.sensors.* and orientation as a chip read here gives, so backboardd's
+ * library (hid_orientation.h, hid_motion.h, hid_gyro.h) and through it auto-rotate and CoreMotion take them alike.
+ *
+ * hakios_imu_external_begin(): at the kernel's start, before backboardd: hw.sensors.hid, .motion and .gyro say 1 at once,
+ * so the library makes its services and waits for samples rather than giving up after its minute (the hub's samples
+ * come a minute or more into the boot: the DSP, then its files). hakios_imu_external_sample(): one sample, milli-g and
+ * (when rated) milli-rad/s, already on Darwin's axes.
+ */
+void hakios_imu_external_begin(void);
+void hakios_imu_external_sample(const int32_t mg[3], const int32_t rate[3], bool rated);
+
+void
+hakios_imu_external_begin(void)
+{
+	if (level != 0) {
+		return;                 /* (a chip of our own is read: it has the sysctls) */
+	}
+	accel.mount = (struct sensor_mount){ .axis = { 0, 1, 2 }, .sign = { 1, 1, 1 } };
+	accel.scale = (struct sensor_scale){ 1000, 1000 };      /* (milli-g in, milli-g out) */
+	sensors_accel_reset(&accel);
+	__atomic_store_n(&motion_for_darwin, 1, __ATOMIC_SEQ_CST);
+	__atomic_store_n(&followed_for_darwin, 1, __ATOMIC_SEQ_CST);
+	__atomic_store_n(&gyro_for_darwin, 1, __ATOMIC_SEQ_CST);
+	say("imu: the motion samples come from the sensor hub (ssc=3): hw.sensors.hid, .motion and .gyro 1\n");
+}
+
+void
+hakios_imu_external_sample(const int32_t mg[3], const int32_t rate[3], bool rated)
+{
+	int now = orient_update(&accel.orient, mg[0], mg[1], mg[2]);
+
+	if (now != shown_orientation) {
+		changes++;
+		say("imu: %s (%d %d %d milli-g, from the sensor hub)\n", orientation_names[now], mg[0], mg[1], mg[2]);
+	}
+	lck_spin_lock(&shown_lock);
+	for (unsigned i = 0; i < 3; i++) {
+		shown_mg[i] = mg[i];
+		shown_rate[i] = rated ? rate[i] : 0;
+	}
+	shown_rate_ok = rated;
+	shown_orientation = now;
+	shown_time = mach_absolute_time();
+	shown_number = ++samples;
+	lck_spin_unlock(&shown_lock);
 }
 
 /*

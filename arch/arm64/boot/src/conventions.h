@@ -14,8 +14,12 @@ struct payload_entry { char name[16]; uint32_t size; uint32_t reserved; };
 
 #define KERNEL_VIRT_BASE    0xFFFFFFF004000000ULL /* boot_args.virtBase */
 #define KERNEL_LINK_OFFSET  0x03000000ULL         /* kernel text sits 48 MB above the base */
-#define BASE_ALIGN          0x02000000ULL         /* 32 MB: L2 block size with 16K pages */
-#define MAX_MEM_SIZE        0x1F0000000ULL        /* 7.75 GB; the kernel's bootstrap page tables cover 8 */
+#define BASE_ALIGN          0x02000000ULL         /* 32 MB: L2 block size with 16K pages (popsicle's kernel uses 4K: 2 MB) */
+/* popsicle 2026-11-26: 12 GB (was 7.75). The kernel's BOOTSTRAP_TABLE_SIZE (osfmk/arm/pmap/pmap.h) is 48 pages = ~22 GB;
+ * the phone's largest free block is 13 GB at 0x8c0000000, and choose_window() never takes more than the block.
+ * NOT 13 GB: tried 2026-11-27 (boot B4), the GPU's GMU then did not answer ("phase 4 (3D core power) FAILED", no glass):
+ * the top GB 0xBC0000000..0xC00000000 is no good for the GPU's memory. */
+#define MAX_MEM_SIZE        0x300000000ULL
 /*
  * A root image too big for the payload area is placed here, at a fixed
  * offset inside the kernel's memory window, once; it then survives any

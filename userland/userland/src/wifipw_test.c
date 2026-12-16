@@ -15,8 +15,8 @@
 #include <stdlib.h>
 #include <unistd.h>
 
-#define SSID	CFSTR("hakios-wifipw-test")
-#define SECRET	CFSTR("not-a-real-password")
+#define SSID	CFSTR("ExampleNetwork")
+#define SECRET	CFSTR("example-password")
 
 static CFStringRef (*copy_password)(CFStringRef ssid);
 

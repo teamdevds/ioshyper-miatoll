@@ -40,6 +40,26 @@ diff --git a/osfmk/mach/shared_region.h b/osfmk/mach/shared_region.h
  #define SHARED_REGION_NESTING_BASE_ARM64        SHARED_REGION_BASE_ARM64
  #define SHARED_REGION_NESTING_SIZE_ARM64        SHARED_REGION_SIZE_ARM64
  #define SHARED_REGION_NESTING_MIN_ARM64         ?
+diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -865,6 +865,16 @@ vm_compressor_set_size(void)
+ 	if (vm_compression_limit == 0) {
+ 		compressor_pool_size = max_mem;
+ 	}
++	/*
++	 * hakios (popsicle, 2026-11-26): at most 8 GB of the kernel's address space for the compressor.
++	 * Its claim comes out of the same 64 GB as the kmem DATA ranges (every ramfs page of /private/var
++	 * and every GPU buffer: full = SIGBUS everywhere); with the 12 GB window it would take 4 GB more
++	 * of them. 8 GB is about what it had with the 7.75 GB window; c_segment_pages_compressed_limit is
++	 * still raised to max_mem below.
++	 */
++	if (compressor_pool_size > (8ULL << 30)) {
++		compressor_pool_size = 8ULL << 30;
++	}
+ 
+ #if XNU_TARGET_OS_WATCH
+ 	compressor_pool_multiplier = 2;
 diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
 --- a/osfmk/vm/vm_dyld_pager.c
 +++ b/osfmk/vm/vm_dyld_pager.c
@@ -140,6 +160,26 @@ diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
  	case DYLD_CHAINED_PTR_64:
  		fixupPage64(userVA, contents, link_info, segInfo, pageIndex, false);
  		break;
+diff --git a/osfmk/vm/vm_kern.c b/osfmk/vm/vm_kern.c
+--- a/osfmk/vm/vm_kern.c
++++ b/osfmk/vm/vm_kern.c
+@@ -3134,6 +3134,16 @@ kmem_add_extra_claims(struct mach_vm_range km_range)
+ 		.kc_size  = shared_data_range_size,
+ 		.kc_flags = KC_NO_ENTRY,
+ 	};
++
++	/* hakios (popsicle, 2026-11-26): the layout once in the log (a full DATA range = SIGBUS everywhere) */
++	printf("hakios: kmem: %llu MB of address space, %llu MB claimed before ptr/data, ptr %llu MB, data %llu + %llu MB\n",
++	    (unsigned long long)(mach_vm_range_size(&km_range) >> 20), (unsigned long long)(total_claims >> 20),
++	    (unsigned long long)(ptr_range_size >> 20), (unsigned long long)(data_range_size >> 20),
++	    (unsigned long long)(shared_data_range_size >> 20));
++	for (uint32_t i = 0; i < kmem_claim_count; i++) {
++		printf("hakios: kmem: claim %s %llu MB\n", kmem_claims[i].kc_name,
++		    (unsigned long long)(kmem_claims[i].kc_size >> 20));
++	}
+ }
+ 
+ __startup_func
 diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
 --- a/osfmk/vm/vm_shared_region.c
 +++ b/osfmk/vm/vm_shared_region.c

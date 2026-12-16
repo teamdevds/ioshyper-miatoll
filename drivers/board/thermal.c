@@ -17,6 +17,16 @@
  *
  * At the run's end the rows are given back, so the loader is not left slow.
  *
+ * The guard (popsicle, 2026-11-25; th_guard=0: off), in every mode but thermal=0, writes no clock of the cores': a step a
+ * look more from TH_GUARD_TRIP, a step less at TH_GUARD_CLEAR, all at TH_GUARD_CRITICAL.
+ *   - the GPU's highest speed is that many steps lower (hakios_thermal_guard(), read by board/adreno_gen8.c);
+ *   - from TH_GUARD_PARK steps the scheduler is told to leave the prime cores alone until the guard is at 0 again
+ *     (sched_perfcontrol_update_recommended_cores(), as board/cpufreq.c's parking; only with park_small=0, which leaves
+ *     that call to nobody else). A prime core at the 4.4 GHz and more the boot loader leaves it at costs some six times
+ *     what a performance core does for the same work (dynamic-power-coefficient 0x24c against 0xee in the device tree,
+ *     times voltage squared), and the firmware answers the heat by slowing every core, the interface's too.
+ * Under the firmware's own limits, which stay as they are.
+ *
  * And every look a line, "tl: h at US hottest TENTHS sensor N limit MHz,... asked MHz,... gpu MHz": the
  * hottest sensor; each group's frequency as the hardware allows it now (EPSS's DOMAIN_STATE, the OSM's current vote: the limit its
  * own LMh, the SoC's limits-management hardware, sets when hot -- below the row asked for when it throttles,
@@ -66,6 +76,7 @@ extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 extern uint32_t hakios_adreno_core_mhz(void);
 extern int hakios_scmi_perf_domain(unsigned domain, uint32_t *found, uint32_t *top);
 extern int hakios_scmi_perf_set(unsigned domain, uint32_t level);
+extern void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores);
 
 #define say hakios_say
 
@@ -247,6 +258,121 @@ static uint32_t period_ms = PERIOD_MS;          /* boot-arg th_period_ms (100 to
 
 static int poke;
 
+#define TH_GUARD_MOST           9
+#define TH_GUARD_PARK           2
+/*
+ * trip, clear, critical: tenths of a degree. (perf 2026-12-10, owner's item 3) 85 / 77 C, were 80 / 70: in the robot benchmark
+ * the hottest sensor sat at 76-80 C, so a step taken at 80 was never given back (70 never came) and the GPU ran the whole
+ * time at 646-967 MHz of its 1050, the prime cores parked from step 2. Boot-args th_gtrip=N th_gclear=N (tenths; 800 700 =
+ * before); critical stays 100 C, and the SoC's own limits (LMh) are under all of it.
+ */
+/* (2026-12-11, owner for the calls default kernel: "back to 80/70" -- 85/77 gave no gain in the bench; th_gtrip=850 th_gclear=770
+ * still picks the 12-10 values) */
+static struct th_policy guard_policy = { 800, 700, 1000 };
+static TUNABLE(uint32_t, guard_on, "th_guard", 1);
+static volatile uint32_t guard;                 /* 0 to TH_GUARD_MOST */
+static bool guard_may_park, guard_parked;
+
+/* how far the guard holds back now: 0 (not at all) to 9 */
+uint32_t hakios_thermal_guard(void);
+uint32_t
+hakios_thermal_guard(void)
+{
+	return guard;
+}
+
+/* the prime cores (those the loader does not call small) left out of the scheduler's recommended ones, or given back */
+static void
+guard_park(bool park)
+{
+	const ml_topology_info_t *topology = ml_get_topology_info();
+	uint32_t small = 0, all = 0;
+
+	for (unsigned i = 0; i < topology->num_cpus && i < 32; i++) {
+		uint32_t bit = 1u << topology->cpus[i].cpu_id;
+
+		all |= bit;
+		small |= topology->cpus[i].l2_access_penalty != 0 ? bit : 0;
+	}
+	if (!guard_may_park || small == 0 || small == all || park == guard_parked) {
+		return;
+	}
+	sched_perfcontrol_update_recommended_cores(park ? small : all);
+	guard_parked = park;
+	say("thermal: the guard: the prime cores (%#x) %s\n", all & ~small, park ? "parked" : "back");
+}
+
+/*
+ * (2026-12-07) Parked, the prime cores stay out for TH_GUARD_PARK_S at least, however soon the guard is back at 0: their hot spot
+ * cools within a second of their stopping, and given back at once they made it again as fast -- 66 -> 81 -> 101.5 C, parked,
+ * back, again, through iOS's whole start-up (dd4-120). Looked at every look the guard is at 0 (guard_look_idle()).
+ */
+#define TH_GUARD_PARK_S         20
+static uint64_t guard_parked_at;
+
+static void
+guard_unpark_when_due(void)
+{
+	uint64_t ns;
+
+	if (!guard_parked) {
+		return;
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time() - guard_parked_at, &ns);
+	if (ns >= (uint64_t)TH_GUARD_PARK_S * NSEC_PER_SEC) {
+		guard_park(false);
+	}
+}
+
+static void
+guard_look(int32_t t, unsigned silent)
+{
+	uint32_t next;
+
+	if (!guard_on) {
+		return;
+	}
+	next = th_next_step(guard, TH_GUARD_MOST, t, &guard_policy);
+	if (next == 0 && guard == 0) {
+		guard_unpark_when_due();        /* (parked, the guard back at 0 earlier than TH_GUARD_PARK_S after) */
+	}
+	if (next == guard || (silent != 0 && next < guard)) {
+		return;
+	}
+	guard = next;
+	say("thermal: the guard: %d tenths C: step %u of %u\n", t, next, TH_GUARD_MOST);
+	if (next >= TH_GUARD_PARK) {
+		if (!guard_parked) {
+			guard_parked_at = mach_absolute_time();
+		}
+		guard_park(true);
+	} else if (next == 0) {
+		guard_unpark_when_due();
+	}
+}
+
+/* each controller's hottest, as text: "41.2 63.0 ..." (what the whole-degree hottest is of) */
+static const char *
+controllers_text(char *text, size_t size)
+{
+	size_t at = 0;
+
+	text[0] = 0;
+	for (unsigned c = 0; c < TH_CONTROLLERS && at < size; c++) {
+		int32_t hot = TH_NONE;
+
+		for (unsigned s = 0; tsens[c] != 0 && s < TH_SENSORS; s++) {
+			int32_t t = th_tsens_tenths(rd(tsens[c] + TSENS_STATUS(s)));
+
+			hot = t > hot ? t : hot;
+		}
+		if (tsens[c] != 0) {
+			at += (size_t)snprintf(text + at, size - at, " %d", hot == TH_NONE ? -273 : hot / 10);
+		}
+	}
+	return text;
+}
+
 static void
 th_thread(__unused void *argument, __unused wait_result_t result)
 {
@@ -258,7 +384,10 @@ th_thread(__unused void *argument, __unused wait_result_t result)
 		int32_t t = read_hottest(&which, &silent);
 
 		hottest = t;
-		tell_look(t, which);
+		if (epss[0] != 0 || looks % 10 == 0) {
+			tell_look(t, which);            /* (no EPSS: no frequencies in it, and the log is small) */
+		}
+		guard_look(t, silent);
 		if (mode >= 2) {
 			/*
 			 * applied at every look, not only when the step changes: apply() writes only the groups that are not
@@ -302,8 +431,11 @@ th_thread(__unused void *argument, __unused wait_result_t result)
 		if (looks++ % 10 == 0) {
 			char degrees[16];
 
-			say("thermal: hottest sensor %s C%s\n", tenths_text(t, degrees, sizeof(degrees)),
-			    mode >= 2 ? "" : " (thermal=1: looking only)");
+			char all[64];
+
+			say("thermal: hottest sensor %s C (controller %u sensor %u; each controller's hottest:%s), guard %u%s\n",
+			    tenths_text(t, degrees, sizeof(degrees)), which / TH_SENSORS, which % TH_SENSORS,
+			    controllers_text(all, sizeof(all)), guard, mode >= 2 ? "" : " (thermal=1: looking only)");
 		}
 		assert_wait_timeout(&poke, THREAD_UNINT, period_ms, NSEC_PER_MSEC);
 		thread_block(THREAD_CONTINUE_NULL);
@@ -429,6 +561,27 @@ hakios_thermal_init(void)
 		if (mode >= 2) {
 			most = top_row[d] - floor_row[d] > most ? top_row[d] - floor_row[d] : most;
 		}
+	}
+	{
+		uint32_t park_small = 1;
+
+		/* (with cpufreq.c's parking on, the scheduler's recommended cores are its to say) */
+		(void)PE_parse_boot_argn("park_small", &park_small, sizeof(park_small));
+		guard_may_park = park_small == 0;
+		{
+			uint32_t gtrip = (uint32_t)guard_policy.trip, gclear = (uint32_t)guard_policy.clear;
+
+			(void)PE_parse_boot_argn("th_gtrip", &gtrip, sizeof(gtrip));
+			(void)PE_parse_boot_argn("th_gclear", &gclear, sizeof(gclear));
+			/* only an order that makes sense, and never past the critical step */
+			if (gclear < gtrip && gtrip < (uint32_t)guard_policy.critical && gclear >= 400) {
+				guard_policy.trip = (int32_t)gtrip;
+				guard_policy.clear = (int32_t)gclear;
+			}
+		}
+		say("thermal: the guard is %s: from %d C, given back at %d C, all at %d C; the GPU's ceiling%s\n",
+		    guard_on ? "on" : "off (th_guard=0)", guard_policy.trip / 10, guard_policy.clear / 10, guard_policy.critical / 10,
+		    guard_may_park ? " and the prime cores" : "");
 	}
 	{
 		char tops[48], floors[48];

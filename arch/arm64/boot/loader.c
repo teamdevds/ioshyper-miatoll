@@ -59,6 +59,9 @@
 #include "src/download.c"         /* where a download over USB goes, and how much of it fits */
 #include "src/commands.c"         /* the commands taken over USB */
 #include "src/ramfb.c"            /* QEMU's display in the shape of the phone's screen */
+#include "src/slot.c"             /* the A/B slot flags of one GPT entry; the boot menu's Volume Up */
+#include "src/menu_screen.c"      /* the boot menu's screen: big words drawn into the framebuffer */
+#include "src/autoboot.c"         /* a start with no computer: what the host sends, read from a partition */
 
 efi_status EFIAPI
 efi_main(efi_handle image, efi_system_table *st)
@@ -103,12 +106,42 @@ efi_main(efi_handle image, efi_system_table *st)
 	wdt_arm();
 
 	int have_payload = parse_payload(&pi, 0);
+	if (have_payload && pi.menu != NULL) {
+		/* (12-12 owner: no blank or text screen while the phone starts: the logo from the start, the menu after) */
+		menu_screen_boot();
+	}
 	/* ABL/U-Boot may start the loader without an XNUP payload. That is a
 	 * recoverable packaging or transfer error, not a reason to cold-reset the
 	 * phone: bring up the same fastboot channel used by --usb payloads so the
 	 * host can send a payload and run it. */
 	if (!have_payload) {
 		print("no XNUP payload; entering USB recovery\n");
+	}
+	/*
+	 * (popsicle 2026-12-12) "autoboot" in the payload: the resident image and the kernel's payload from a partition, and
+	 * run, with no host. Not there, Volume Down, or not right: on as before (autoboot.c).
+	 */
+	if (have_payload && pi.autoboot != NULL && autoboot(&pi)) {
+		/* (USB up too when the payload asks for it: a computer plugged in may fetch the log while the kernel runs) */
+		if (pi.usb_mode && !usb_start()) {
+			print("autoboot: no USB (the run goes on without it)\n");
+		}
+		flush_log();
+		print("== XNULOADER run (autoboot) ==\n");
+		if (run_kernel(0, 0)) {
+			if (kernel_power_off) {
+				hc_take_back("before the switched-off mark");
+				menu_off_mark(menu_slot_part, 1);       /* (autoboot.c: a cable that wakes it again: dark) */
+				power_off();
+			}
+			reboot();
+		}
+		print("autoboot: the kernel was not started\n");
+		pi.usb_mode = 1;                /* (the payload read is not the loader's own any more: USB, to be looked at) */
+		if (USB != NULL) {              /* (started above: once is enough) */
+			flush_log();
+			usb_command_loop();
+		}
 	}
 	if ((!have_payload || pi.usb_mode) && usb_start()) {
 		flush_log();

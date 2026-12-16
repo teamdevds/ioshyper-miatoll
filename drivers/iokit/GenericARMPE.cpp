@@ -488,3 +488,56 @@ GenericARMPE::getMachineName(char * name, int maxLength)
 	}
 	return true;
 }
+
+/*
+ * (popsicle, 2026-11-23) The storage, as MobileGestalt asks for it: NANDSize() takes IOBSDNameMatching("disk0") and
+ * reads its kIOMediaSizeKey ("Size", a 64-bit number); Settings' Capacity and iPhone Storage's "of N GB" are that
+ * number (DiskUsage.TotalDiskCapacity). There is no IOMedia on this port, so without this they say 0 KB. Only the
+ * name and the size: nothing opens it, and no device node is made for it. ramfs on flash publishes it when
+ * /private/var is mounted on the storage (fs/ramfs/ramfs_flash.h), with the size of the whole file it lives in.
+ */
+class HakiosDisk : public IOService
+{
+	OSDeclareDefaultStructors(HakiosDisk);
+};
+
+OSDefineMetaClassAndStructors(HakiosDisk, IOService);
+
+#include <sys/errno.h>
+extern "C" int hakios_disk0_publish(uint64_t bytes);
+
+extern "C" int
+hakios_disk0_publish(uint64_t bytes)
+{
+	static HakiosDisk * published;
+	HakiosDisk * made;
+	IOService * platform = IOService::getPlatform();
+	OSNumber * size;
+
+	if (published != NULL) {
+		published->setProperty("Size", bytes, 64);
+		return 0;
+	}
+	made = OSTypeAlloc(HakiosDisk);
+	if (platform == NULL || made == NULL || !made->init()) {
+		OSSafeReleaseNULL(made);
+		return ENOMEM;
+	}
+	made->setName("disk0");
+	made->setProperty("BSD Name", "disk0");
+	size = OSNumber::withNumber(bytes, 64);
+	if (size != NULL) {
+		made->setProperty("Size", size);
+		size->release();
+	}
+	made->setProperty("Whole", kOSBooleanTrue);
+	made->setProperty("Writable", kOSBooleanTrue);
+	if (!made->attach(platform)) {
+		made->release();
+		return ENXIO;
+	}
+	made->registerService();
+	published = made;
+	IOLog("disk0: published for MobileGestalt: %llu bytes\n", bytes);
+	return 0;
+}

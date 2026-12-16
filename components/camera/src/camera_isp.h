@@ -70,14 +70,20 @@ struct isp_tuning {
 
 struct isp {
 	float           wb[3];          /* the white balance's gains, green 1 */
+	bool            wb_started;     /* they have been a picture's: from then on a little of the way at a time */
+	uint64_t        wb_sequence;    /* the frame they were last changed with */
+	float           wb_to[2];       /* what they are on their way to (red, blue) ... */
+	float           wb_neutral;     /* ... and how much of that is the nearly grey cells' (0 to 1) */
 	float           digital;        /* more gain, for what AE cannot reach with the sensor's */
 	float           zoom;           /* the picture is the middle 1/zoom of the sensor each way (1: the whole of it) */
+	float           asked_zoom;     /* the graph's ZoomFactor this zoom stands for (0: zoom itself): the metadata's */
 	bool            turned;         /* the picture turned half round (a sensor mounted the other way up) */
 	float           ccm[3][3];      /* the colour matrix, camera RGB (white balanced) to linear sRGB; rows sum to 1 */
 	struct isp_lsc  lsc;
 	uint8_t         gamma[4096];    /* linear (959 above black is 3836) to 8 bits, sRGB's curve */
 	uint32_t        asked_lines, asked_gain, asked_frame_lines;     /* what AE asked for last */
 	bool            asked;
+	unsigned        asked_wait;     /* (12-03) frames since the last ask without it in them: after 15, AE goes on anyway */
 	uint32_t        max_frame_lines;        /* the longest frame AE may ask for (0: twice the shortest) */
 	struct isp_tuning *tuning;              /* isp_load_tuning()'s, or none */
 };
@@ -95,6 +101,9 @@ bool isp_frame_readable(const struct hakios_camera_frame *f);
  * the same scene at any exposure the same; and green's mean level there (level, may be NULL).
  */
 float isp_sharpness(const struct hakios_camera_frame *f, const uint8_t *raw, float x0, float y0, float x1, float y1, float *level);
+/* the part of the frame a picture of this size is made of, in 2x2 cells */
+void isp_crop(const struct isp *isp, const struct hakios_camera_frame *f, uint32_t width, uint32_t height, uint32_t *x0, uint32_t *y0,
+    uint32_t *cw, uint32_t *ch);
 /* the levels, from every 4th cell of every 4th pair of lines (with the processor's lens shading and white balance, if isp) */
 void isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, struct isp_stats *s);
 /* the exposure for the frames to come: true, and the command filled in, when it should change */
@@ -103,7 +112,7 @@ bool isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct i
  * The white balance: grey world -- of the nearly grey, when enough is -- kept to the line of the
  * tuning's reference lights when there is one, a little of the way at a time.
  */
-void isp_awb(struct isp *isp, const struct isp_stats *s);
+void isp_awb(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *s);
 /*
  * A picture of the frame, width x height, of the sensor's middle part with the picture's proportions
  * (rows from first_row to end_row only, for doing it in pieces). NV12: y and uv planes, full range (420f) or video
@@ -113,6 +122,10 @@ void isp_render_nv12(const struct isp *isp, const struct hakios_camera_frame *f,
     uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row, bool video_range);
 void isp_render_bgra(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *out, size_t stride,
     uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row);
+/* (2026-12-01) isp_render_nv12()'s picture on the GPU: the kernel's arguments (src/gpu_isp.h) for this frame */
+struct gisp_params;
+void isp_gpu_params(const struct isp *isp, const struct hakios_camera_frame *f, uint32_t width, uint32_t height, bool video_range,
+    struct gisp_params *P);
 /*
  * Every pixel at the sensor's own size (f->width x f->height): the two colours a site does not have
  * from the same colour's sites around it (bilinear); rows from first_row to end_row (even), NV12.

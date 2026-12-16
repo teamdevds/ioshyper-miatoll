@@ -39,7 +39,7 @@ wdt_pet(void)
 {
 	uint64_t freq = READ_SYSREG(CNTFRQ_EL0);
 
-	if (wdt_armed && READ_SYSREG(CNTVCT_EL0) - host_last_cmd < HOST_SILENCE_SECONDS * freq) {
+	if (wdt_armed && (loader_untethered || READ_SYSREG(CNTVCT_EL0) - host_last_cmd < HOST_SILENCE_SECONDS * freq)) {
 		smc_call(VIRT_WDT_PET, 0, 0, NULL, NULL);
 	}
 }
@@ -64,6 +64,10 @@ wdt_arm(void)
 
 	if (PLAT == &platform_qemu_virt) {
 		return; /* SMC is not routed anywhere useful on QEMU virt */
+	}
+	if (PLAT->no_watchdog) {
+		print("watchdog: left alone (the board's loader { no-watchdog; })\n");
+		return;
 	}
 	uint64_t st = smc_call(VIRT_WDT_STATUS, 0, 0, &ctl, &since);
 	uint64_t r_time = smc_call(VIRT_WDT_SET_TIME, WDT_BITE_MS, WDT_BITE_MS, NULL, NULL);

@@ -478,7 +478,24 @@ diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
 diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
 --- a/bsd/vfs/vfs_subr.c
 +++ b/bsd/vfs/vfs_subr.c
-@@ -11432,6 +11432,11 @@ vfs_getextflags(mount_t mp)
+@@ -4290,6 +4290,16 @@ unmount_callback(mount_t mp, void *arg)
+ 	    && ((mp->mnt_flag & MNT_ROOTFS) || (mp->mnt_kern_flag & MNTK_SYSTEM))) { //MNTK_BACKS_ROOT
+ 		printf("unmount(%d) %s skipped\n", uip->u_only_non_system, mntname);
+ 		mount_iterdrop(mp);     // VFS_ITERATE_CB_DROPREF
++	} else if (!uip->u_only_non_system
++	    && (((mp->mnt_flag & MNT_ROOTFS) && (mp->mnt_flag & MNT_RDONLY)) ||
++	    strncmp(mp->mnt_vfsstat.f_fstypename, "devfs", MFSNAMELEN) == 0)) {
++		/*
++		 * (HakiOS 2026-12-14) The last pass of a halt or restart leaves devfs and a read-only root mounted: neither has
++		 * anything to write, and devfs's forced unmount waited for good on a device a driver of ours still holds open
++		 * (iOS's Shut Down stopped after "unmount(0) /dev", the screen black, the phone not off).
++		 */
++		printf("unmount(%d) %s left mounted (nothing to write)\n", uip->u_only_non_system, mntname);
++		mount_iterdrop(mp);     // VFS_ITERATE_CB_DROPREF
+ 	} else {
+ 		printf("unmount(%d) %s\n", uip->u_only_non_system, mntname);
+ 
+@@ -11432,6 +11442,11 @@ vfs_getextflags(mount_t mp)
  	return flags_ext;
  }
  
@@ -490,7 +507,7 @@ diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
  char *
  vfs_getfstypenameref_locked(mount_t mp, size_t *lenp)
  {
-@@ -11441,6 +11446,10 @@ vfs_getfstypenameref_locked(mount_t mp, size_t *lenp)
+@@ -11441,6 +11456,10 @@ vfs_getfstypenameref_locked(mount_t mp, size_t *lenp)
  		name = mp->fstypename_override;
  	} else {
  		name = mp->mnt_vfsstat.f_fstypename;
@@ -504,7 +521,70 @@ diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
 diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
-@@ -14427,6 +14427,16 @@ fsgetpath_extended(user_addr_t buf, user_size_t bufsize, user_addr_t user_fsid,
+@@ -5385,6 +5385,44 @@ open_dprotected_np(__unused proc_t p, struct open_dprotected_np_args *uap, int32
+ 	           uap->class, uap->dpflags, AT_FDCWD, AUTH_OPEN_NOAUTHFD, UIO_USERSPACE, retval);
+ }
+ 
++/*
++ * (12-09) boot-arg open_log=NAME: NAME's opens and stats that fail, into the loader's log (300 a boot) -- which file a
++ * program looked for and did not find (AC Mirage loads one that comes back empty and reads its header through NULL).
++ */
++static char hk_open_log_name[MAXCOMLEN + 1];
++static int hk_open_log_state;           /* 0 not read yet, 1 on, 2 off */
++
++static void
++hk_path_failed(user_addr_t path, enum uio_seg segflg, int error, const char *what)
++{
++	extern void loader_log_line(const char *line);
++	static uint32_t said;
++	char me[MAXCOMLEN + 1], p[256], line[300];
++	size_t got = 0, n;
++
++	if (error == 0 || hk_open_log_state == 2) {
++		return;
++	}
++	if (hk_open_log_state == 0) {
++		hk_open_log_state = (PE_parse_boot_argn("open_log", hk_open_log_name, sizeof(hk_open_log_name)) &&
++		    hk_open_log_name[0] != '\0') ? 1 : 2;
++		if (hk_open_log_state == 2) {
++			return;
++		}
++	}
++	proc_selfname(me, sizeof(me));
++	if (strncmp(me, hk_open_log_name, sizeof(me)) != 0 || segflg != UIO_USERSPACE || said >= 300) {
++		return;
++	}
++	said++;
++	p[0] = '\0';
++	(void)copyinstr(path, p, sizeof(p) - 1, &got);
++	p[sizeof(p) - 1] = '\0';
++	n = strnlen(p, sizeof(p));
++	snprintf(line, sizeof(line), "hakios: %s %s[%d] failed %d: %s\n", what, me, proc_selfpid(), error, n > 150 ? p + n - 150 : p);
++	loader_log_line(line);
++}
++
+ static int
+ openat_internal(vfs_context_t ctx, user_addr_t path, int flags, int mode,
+     int fd, enum uio_seg segflg, int *retval, uint64_t *objidp, fsid_t *fsidp)
+@@ -5426,6 +5464,7 @@ openat_internal(vfs_context_t ctx, user_addr_t path, int flags, int mode,
+ 
+ out:
+ 	kfree_type(typeof(*__open_data), __open_data);
++	hk_path_failed(path, segflg, error, "open");
+ 
+ 	return error;
+ }
+@@ -7555,6 +7594,9 @@ out:
+ 	if (fsec != KAUTH_FILESEC_NONE) {
+ 		kauth_filesec_free(fsec);
+ 	}
++	if (path != USER_ADDR_NULL) {
++		hk_path_failed(path, segflg, error, "stat");
++	}
+ 	return error;
+ }
+ 
+@@ -14427,6 +14469,16 @@ fsgetpath_extended(user_addr_t buf, user_size_t bufsize, user_addr_t user_fsid,
  	int error;
  
  	if (options & ~(FSOPT_NOFIRMLINKPATH | FSOPT_ISREALFSID)) {
@@ -521,7 +601,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  		return EINVAL;
  	}
  
-@@ -14456,6 +14466,19 @@ fsgetpath_extended(user_addr_t buf, user_size_t bufsize, user_addr_t user_fsid,
+@@ -14456,6 +14508,19 @@ fsgetpath_extended(user_addr_t buf, user_size_t bufsize, user_addr_t user_fsid,
  
  	*retval = (user_ssize_t)length; /* may be superseded by error */
  out:

@@ -32,11 +32,27 @@
 #define CFG_DRIVE_MA(ma)        ((uint32_t)((ma) / 2 - 1) << 6)
 #define CFG_OUTPUT              (1u << 9)
 
+/*
+ * (2026-12-06) A pin the low-power island may own carries EGPIO_PRESENT (bit 11); it is this processor's only with
+ * EGPIO_ENABLE (bit 12) set, as Linux's pinctrl-msm sets it for every function but the island's ("egpio", 11 on
+ * SM8850). Without it the write configures the island's view and the pin does nothing for us (synaptics.c did this
+ * for its own pins already). Pins without EGPIO_PRESENT are written as before. Only for a driver that defines
+ * HAKIOS_TLMM_EGPIO before including this file (goodix.c): the others keep writing exactly what they wrote.
+ */
+#define GPIO_EGPIO_PRESENT_BIT  (1u << 11)
+#define GPIO_EGPIO_ENABLE_BIT   (1u << 12)
+
 /* `function' 0 is a plain GPIO, the others are the SoC's own uses of the pin; `ma' the drive strength, 2 to 16 in twos */
 static inline void __attribute__((unused))
 gpio_configure(unsigned pin, unsigned function, unsigned pull, unsigned ma, bool output)
 {
-	wr(GPIO_CFG(pin), pull | CFG_FUNCTION(function) | CFG_DRIVE_MA(ma) | (output ? CFG_OUTPUT : 0));
+#ifdef HAKIOS_TLMM_EGPIO
+	uint32_t egpio = (rd(GPIO_CFG(pin)) & GPIO_EGPIO_PRESENT_BIT) ? GPIO_EGPIO_ENABLE_BIT : 0;
+#else
+	uint32_t egpio = 0;
+#endif
+
+	wr(GPIO_CFG(pin), pull | CFG_FUNCTION(function) | CFG_DRIVE_MA(ma) | (output ? CFG_OUTPUT : 0) | egpio);
 }
 
 static inline void __attribute__((unused))

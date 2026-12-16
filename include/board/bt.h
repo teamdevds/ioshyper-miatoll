@@ -22,5 +22,7 @@ int board_bt_start(const struct board_bt_controller *controller);
 /* The service bluetoothd finds the controller by (iokit/Kernel/BoardBluetooth.cpp): 0, or an errno; and taken away again */
 int board_bt_publish(void);
 void board_bt_unpublish(void);
+/* The controller's own address, in the order it is written (before board_bt_start()): the service's instead of the loader's */
+void board_bt_set_address(const uint8_t address[6]);
 
 #endif /* _SYS_BOARD_BT_H */

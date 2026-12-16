@@ -156,6 +156,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	int camera_requested = 0;
 	/* (the loader stays for run after run: what the last run's arguments said must not hold for this one) */
 	gamut_p3 = 0;
+	island_subtype = 0;
+	product_model[0] = 0;
 	/* a run that does not ask for writes does not get them, whatever an earlier run of this
 	 * loader asked for (the loader stays resident across runs) */
 	block_write_requested = 0;
@@ -164,7 +166,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	hc_requested = 0;
 	for (const char *c = pi.cmdline; *c; c++) {
 		if (starts_with(c, "bootcpu=") && (c == pi.cmdline || c[-1] == ' ') && c[8] >= '0' && c[8] <= '7') {
-			kernel_mpidr = (uint64_t)(c[8] - '0') << PLAT->core_shift;
+			kernel_mpidr = plat_core_mpidr(PLAT, c[8] - '0');
 		}
 		more_cores |= (starts_with(c, "cpus=") || starts_with(c, "cpumask=")) && (c == pi.cmdline || c[-1] == ' ');
 		battery_requested |= starts_with(c, "battery=1") && (c == pi.cmdline || c[-1] == ' ') &&
@@ -172,6 +174,39 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		torch_requested |= starts_with(c, "torch=") && (c == pi.cmdline || c[-1] == ' ') && c[6] >= '1' && c[6] <= '9';
 		camera_requested |= starts_with(c, "cam=5") && (c == pi.cmdline || c[-1] == ' ') && (c[5] == 0 || c[5] == ' ');
 		gamut_p3 |= starts_with(c, "gamut=p3") && (c == pi.cmdline || c[-1] == ' ');
+		if (starts_with(c, "island=") && (c == pi.cmdline || c[-1] == ' ')) {
+			/* (popsicle) the Dynamic Island: 2556 (14 Pro) or 2796 (14 Pro Max) as /product's artwork-device-subtype */
+			uint32_t v = 0;
+
+			for (const char *d = c + 7; *d >= '0' && *d <= '9' && v < 100000; d++) {
+				v = v * 10 + (uint32_t)(*d - '0');
+			}
+			/* (11-23) and 2622 / 2868: the iPhone 18 Pro / 18 Pro Max, screen and name with it (devicetree.c phone_*) */
+			island_subtype = (v == 2556 || v == 2796 || v == 2622 || v == 2868) ? v : 0;
+		}
+		if (starts_with(c, "pt=") && (c == pi.cmdline || c[-1] == ' ')) {
+			/* (11-26) pt=19,3: the root's model "iPhone19,3" (devicetree.c product_model); digits and one comma, 3..7 */
+			char v[8];
+			int n = 0, commas = 0;
+
+			for (const char *d = c + 3; n < 7 && ((*d >= '0' && *d <= '9') || *d == ','); d++) {
+				commas += *d == ',';
+				v[n++] = *d;
+			}
+			if (n >= 3 && commas == 1 && v[0] != ',' && v[n - 1] != ',' && (c[3 + n] == 0 || c[3 + n] == ' ')) {
+				const char *prefix = "iPhone";
+				int at = 0;
+
+				while (prefix[at] != 0) {
+					product_model[at] = prefix[at];
+					at++;
+				}
+				for (int k = 0; k < n; k++) {
+					product_model[at++] = v[k];
+				}
+				product_model[at] = 0;
+			}
+		}
 		if (starts_with(c, "ufs=") && (c == pi.cmdline || c[-1] == ' ') && c[4] >= '1' && c[4] <= '2' &&
 		    (c[5] == 0 || c[5] == ' ')) {
 			ufs_requested = c[4] - '0';
@@ -212,6 +247,22 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			for (c += 20; *c >= '0' && *c <= '9'; c++) {
 				kernel_budget = kernel_budget * 10 + (uint64_t)(*c - '0');
 			}
+			break;
+		}
+	}
+	/* (popsicle 2026-11-27) untethered=1: run with the PC unplugged (the watchdog follows the kernel, not the host) */
+	for (const char *c = pi.cmdline; *c; c++) {
+		if (starts_with(c, "untethered=1")) {
+			loader_untethered = 1;
+			break;
+		}
+	}
+	if (loader_untethered) {
+		print("watchdog: untethered -- fed by the kernel's heartbeat, not the host (the PC may be unplugged)\n");
+	}
+	for (const char *c = pi.cmdline; *c; c++) {
+		if (starts_with(c, "core0_doze=0")) {
+			loader_doze = 0;
 			break;
 		}
 	}
@@ -395,9 +446,11 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	/* what iBoot takes from the factory configuration of a real phone; fixed size fields */
 	dt_prop_padded(&w, "serial-number", unit.serial, 32);
 	dt_prop_padded(&w, "mlb-serial-number", unit.mlb, 32);
-	dt_prop_padded(&w, "model-number", "MQAC2", 32);
-	dt_prop_padded(&w, "region-info", "LL/A", 32);
-	dt_prop_padded(&w, "regulatory-model-number", "A1865", 32);
+	/* (11-26) with island=2868 the iPhone 18 Pro Max's part number, MJXQ4 QL/A (the owner's: burgundy, Switzerland) --
+	   Settings > About's "Model Number" is the two together; else upstream's MQAC2 LL/A */
+	dt_prop_padded(&w, "model-number", island_subtype == 2868 ? "MJXQ4" : "MQAC2", 32);
+	dt_prop_padded(&w, "region-info", island_subtype == 2868 ? "QL/A" : "LL/A", 32);
+	dt_prop_padded(&w, "regulatory-model-number", phone_screen() ? phone_regulatory() : "A1865", 32);
 	dt_prop_u32(&w, "#address-cells", 2);
 	dt_prop_u32(&w, "#size-cells", 2);
 
@@ -410,9 +463,15 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 * The iPhone's screen (identity.h, from its /product): what MobileGestalt answers "main screen scale" from,
 	 * and the size the kernel's display reports (MiniIOMobileFramebuffer), whatever the panel really is
 	 */
-	dt_prop_u32(&w, "display-scale", id.scale);
+	/* (11-23) island=2622|2868: the iPhone 18 Pro's / Pro Max's screen instead, the panel's own shape (1200 x 2608 = 2.173) */
+	dt_prop_u32(&w, "display-scale", phone_screen() ? 3 : id.scale);
 	{
 		uint32_t size[2] = { id.width, id.height };
+
+		if (phone_screen()) {
+			size[0] = island_subtype == 2868 ? 1320 : 1206;
+			size[1] = island_subtype;
+		}
 		dt_prop(&w, "display-size", size, sizeof(size));
 	}
 	dt_prop_u32(&w, "display-rotation", 0);
@@ -560,13 +619,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 * this loader stays on while it watches is not the kernel's, nor any the firmware runs.
 	 */
 	uint64_t cpu_mpidr[8] = { kernel_mpidr };
-	int cpu_count = 1, boot_core = (int)(kernel_mpidr >> plat->core_shift);
+	int cpu_count = 1, boot_core = plat_core_of(plat, kernel_mpidr);
 
 	if (more_cores) {
 		for (int distance = 1; distance < plat->cores; distance++) {
 			for (int side = 0; side < 2; side++) {
 				int core = side == 0 ? boot_core + distance : boot_core - distance;
-				uint64_t mpidr = (uint64_t)core << plat->core_shift;
+				uint64_t mpidr = core < 0 || core >= plat->cores ? 0 : plat_core_mpidr(plat, core);
 				int64_t state;
 
 				if (core < 0 || core >= plat->cores || mpidr == this_mpidr) {
@@ -602,7 +661,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		dt_prop_u64(&w, "bus-frequency", 100000000ULL);
 		dt_prop_u64(&w, "memory-frequency", 100000000ULL);
 		dt_prop_u64(&w, "peripheral-frequency", 24000000ULL);
-		if (plat->small_cores & (1u << ((cpu_mpidr[i] >> plat->core_shift) & 31))) {
+		if (plat_core_of(plat, cpu_mpidr[i]) >= 0 && (plat->small_cores & (1u << (plat_core_of(plat, cpu_mpidr[i]) & 31)))) {
 			dt_prop_u32(&w, "small-core", 1);
 		}
 		dt_end(&w);
@@ -819,6 +878,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			print("  (pa-va slide %x: subtract it from physical addresses to symbolicate)\n", slide);
 			set_result("early-exception", 0, loader_ctx[CTX_ELR]);
 			klog_len = klog_len > (1u << 20) ? 0 : klog_len;
+		} else if (reason == 3) {
+			print("the kernel halted (iOS's Shut Down): the phone is to be switched off\n");
+			set_result("halted", klog_len, 0);
+			kernel_power_off = 1;
 		} else {
 			set_result("returned", klog_len, 0);
 		}

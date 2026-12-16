@@ -18,8 +18,17 @@
  *   reach NAME            what SCNetworkReachability says: the question applications ask first
  *   nwpath SECONDS        what Network.framework says about the path, and again on every change
  *   wait SECONDS
+ *   name                  (11-26) the phone's name, if it has none: "iPhone" as configd's ComputerName, HostName and
+ *                         LocalHostName. bluetoothd announces SCDynamicStoreCopyComputerName (without one: "localhost", what
+ *                         the other phone showed) and Settings showed "(null)". A name already set (Settings > General >
+ *                         About > Name, kept by configd in /private/var/preferences/SystemConfiguration/preferences.plist)
+ *                         is never touched: the name is read from that file (not from configd's dynamic store, whose
+ *                         ComputerName iOS 27's configd gives only to holders of an entitlement we do not have), and
+ *                         "iPhone" is written only when the file has none -- under configd's preferences lock, checked
+ *                         again there. Anything that cannot be read: nothing is written. The name is never printed.
+ *                         A name without a HostName gets one made of it (host_name): no "localhost" fallback left.
  *   wifi                  what the job com.hakios.wifi runs in every image: if the kernel was
- *                         started with wifi=1, wait for the radio's interface (en0) to appear,
+ *                         started with wifi=1 (or nw=1, popsicle's radio), wait for the radio's interface (en0) to appear,
  *                         and ask for it to be configured by DHCP ("dhcp en0") only if configd
  *                         has no network service of its own for it; else nothing
  *   watch SECONDS         for so long, say when configd's store changes what tells an interface's
@@ -61,6 +70,7 @@
 #include <errno.h>
 #include <ifaddrs.h>
 #include <mach/mach.h>
+#include <mach/notify.h>
 #include <sys/sysctl.h>
 #include <mach/mach_time.h>
 #include <net/if.h>
@@ -73,6 +83,7 @@
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 /* not in the Darwin SDK's headers (net/bpf.h): two requests of the packet filter's */
@@ -86,8 +97,22 @@ typedef const struct __SCDynamicStore *SCDynamicStoreRef;
 extern SCDynamicStoreRef SCDynamicStoreCreate(CFAllocatorRef allocator, CFStringRef name, void *callout, void *context);
 extern CFArrayRef SCDynamicStoreCopyKeyList(SCDynamicStoreRef store, CFStringRef pattern);
 extern CFPropertyListRef SCDynamicStoreCopyValue(SCDynamicStoreRef store, CFStringRef key);
+extern Boolean SCDynamicStoreSetValue(SCDynamicStoreRef store, CFStringRef key, CFPropertyListRef value);   /* (12-08 rank1) */
+extern const char *SCErrorString(int status);
 extern Boolean SCDynamicStoreSetNotificationKeys(SCDynamicStoreRef store, CFArrayRef keys, CFArrayRef patterns);
 extern CFRunLoopSourceRef SCDynamicStoreCreateRunLoopSource(CFAllocatorRef allocator, SCDynamicStoreRef store, CFIndex order);
+extern CFStringRef SCDynamicStoreCopyComputerName(SCDynamicStoreRef store, CFStringEncoding *encoding);
+typedef const struct __SCPreferences *SCPreferencesRef;
+extern SCPreferencesRef SCPreferencesCreate(CFAllocatorRef allocator, CFStringRef name, CFStringRef prefsID);
+extern Boolean SCPreferencesLock(SCPreferencesRef prefs, Boolean wait);
+extern Boolean SCPreferencesUnlock(SCPreferencesRef prefs);
+extern Boolean SCPreferencesCommitChanges(SCPreferencesRef prefs);
+extern Boolean SCPreferencesApplyChanges(SCPreferencesRef prefs);
+extern Boolean SCPreferencesSetComputerName(SCPreferencesRef prefs, CFStringRef name, CFStringEncoding encoding);
+extern Boolean SCPreferencesSetLocalHostName(SCPreferencesRef prefs, CFStringRef name);
+extern Boolean SCPreferencesSetHostName(SCPreferencesRef prefs, CFStringRef name);
+extern CFPropertyListRef SCPreferencesPathGetValue(SCPreferencesRef prefs, CFStringRef path);
+extern int SCError(void);
 
 static double
 seconds(void)
@@ -204,6 +229,43 @@ struct set_reply {
 };
 #pragma pack(pop)
 
+/* (11-26) the send right to configd's IPConfiguration of the last dhcp() (kept, not given back: net_test cell watches it die) */
+static mach_port_t dhcp_server = MACH_PORT_NULL;
+
+/*
+ * (12-08 rank1) mobile data's service ranked "Last": Wi-Fi first whenever it is joined. en1 has no IOKit object and no
+ * preferences entry, so configd's IPMonitor had no reason to put Wi-Fi before it -- Wi-Fi never became the primary
+ * interface: a grey Wi-Fi icon, and 60 s after every join wifid's __WiFiDeviceManagerPrimaryTimeoutCallback ("failed to
+ * become primary interface") left the network and joined it again, for ever (kernel leave1 backtrace, 12-08 15:40).
+ * "Last" still makes mobile data the primary one when nothing else is there. The rank goes into the service's dynamic
+ * State: entity, where IPMonitor reads a service's PrimaryRank as well as from its Setup: one.
+ */
+static void
+rank_last(const char *service_id)
+{
+	SCDynamicStoreRef store = SCDynamicStoreCreate(NULL, CFSTR("net_test"), NULL, NULL);
+	NSString *key = [NSString stringWithFormat:@"State:/Network/Service/%s/Service", service_id];
+	NSMutableDictionary *value;
+	CFPropertyListRef old;
+	Boolean ok;
+
+	if (store == NULL) {
+		printf("net_test: rank: no dynamic store: %s\n", SCErrorString(SCError()));
+		return;
+	}
+	old = SCDynamicStoreCopyValue(store, (__bridge CFStringRef)key);
+	value = old != NULL && CFGetTypeID(old) == CFDictionaryGetTypeID() ?
+	    [(__bridge NSDictionary *)old mutableCopy] : [NSMutableDictionary dictionary];
+	if (old != NULL) {
+		CFRelease(old);
+	}
+	value[@"PrimaryRank"] = @"Last";        /* (kSCPropNetServicePrimaryRank = kSCValNetServicePrimaryRankLast) */
+	ok = SCDynamicStoreSetValue(store, (__bridge CFStringRef)key, (__bridge CFDictionaryRef)value);
+	printf("net_test: rank: mobile data's service %s ranked Last (Wi-Fi first): %s\n", service_id,
+	    ok ? "done" : SCErrorString(SCError()));
+	CFRelease(store);
+}
+
 static void
 dhcp(const char *interface)
 {
@@ -223,6 +285,7 @@ dhcp(const char *interface)
 		printf("net_test: dhcp: configd's IPConfiguration is not there: %#x\n", result);
 		return;
 	}
+	dhcp_server = server;
 	memset(&message, 0, sizeof(message));
 	message.request.head.msgh_bits = MACH_MSGH_BITS_COMPLEX | MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE);
 	message.request.head.msgh_size = sizeof(message.request);
@@ -250,6 +313,9 @@ dhcp(const char *interface)
 		message.reply.service[sizeof(message.reply.service) - 1] = 0;
 		printf("net_test: dhcp: IPConfiguration says of \"setservice %s DHCP\": %d (%s), service %s\n", interface, status,
 		    status >= 0 && status < 8 ? statuses[status] : "?", message.reply.service);
+		if (status == 0 && strcmp(interface, "en1") == 0 && message.reply.service[0] != 0) {
+			rank_last(message.reply.service);
+		}
 	}
 }
 
@@ -406,7 +472,7 @@ wifi(void)
 		return;
 	}
 	for (const char *word = strtok(arguments, " "); word != NULL; word = strtok(NULL, " ")) {
-		wanted |= strcmp(word, "wifi=1") == 0;
+		wanted |= strcmp(word, "wifi=1") == 0 || strcmp(word, "nw=1") == 0;     /* (nw=1: popsicle's radio) */
 	}
 	if (!wanted) {
 		return;
@@ -443,6 +509,441 @@ wifi(void)
 	}
 	printf("net_test: wifi: configd has no network service for en0 (a kernel without its IOKit objects): DHCP asked for\n");
 	dhcp("en0");
+}
+
+/*
+ * (2026-11-14) mobile data: en1 is the modem's packets through the IPA (bsd/dev/hakios.cell.c), an interface with no IOKit
+ * object, so configd makes no service of it. With mpss=1 among the kernel's arguments: wait for en1 (it appears once the
+ * IPA's data path is up, ~20-60 s in), then ask IPConfiguration for DHCP on it -- the kernel answers with the data
+ * session's address, router and DNS as soon as the session is up, and configd then routes and resolves through it.
+ */
+static void
+cell(void)
+{
+	char arguments[1024] = "";
+	size_t size = sizeof(arguments) - 1;
+	double start = seconds();
+	bool wanted = false, there = false;
+
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0) {
+		return;
+	}
+	for (const char *word = strtok(arguments, " "); word != NULL; word = strtok(NULL, " ")) {
+		wanted |= strcmp(word, "mpss=1") == 0 || strcmp(word, "cell=1") == 0;
+	}
+	if (!wanted) {
+		return;
+	}
+	while (!(there = if_nametoindex("en1") != 0) && seconds() - start < 300) {
+		usleep(500000);
+	}
+	if (!there) {
+		printf("net_test: cell: no en1 after %.0f s: the IPA's data path has not come up\n", seconds() - start);
+		return;
+	}
+	printf("net_test: cell: en1 is there after %.1f s: DHCP asked for (the kernel answers once the data session is up)\n",
+	    seconds() - start);
+	dhcp("en1");
+	/*
+	 * (11-26) configd ended (jetsam's idle exit, 03:55:52) and with it en1's service: mobile data stopped for the rest of the run.
+	 * So: told when the port of configd's IPConfiguration dies (a dead-name notification), wait for the next configd (launchd
+	 * starts it again: KeepAlive, root26-darwin.sh), and ask it for en1 again. For the whole run; at most once every 5 s.
+	 */
+	mach_port_t notify = MACH_PORT_NULL;
+	if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &notify) != KERN_SUCCESS) {
+		return;
+	}
+	for (unsigned again = 1;; again++) {
+		mach_port_t previous = MACH_PORT_NULL;
+		struct {
+			mach_msg_header_t head;
+			char body[256];
+		} note;
+
+		if (dhcp_server == MACH_PORT_NULL || mach_port_request_notification(mach_task_self(), dhcp_server, MACH_NOTIFY_DEAD_NAME, 0,
+		    notify, MACH_MSG_TYPE_MAKE_SEND_ONCE, &previous) != KERN_SUCCESS) {
+			printf("net_test: cell: configd's end cannot be watched: en1 is not set up again if it ends\n");
+			return;
+		}
+		if (previous != MACH_PORT_NULL) {
+			mach_port_deallocate(mach_task_self(), previous);
+		}
+		if (mach_msg(&note.head, MACH_RCV_MSG | MACH_RCV_LARGE, 0, sizeof(note), notify, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL) !=
+		    KERN_SUCCESS) {
+			printf("net_test: cell: the watch on configd failed\n");
+			return;
+		}
+		mach_port_deallocate(mach_task_self(), dhcp_server);     /* the dead name */
+		dhcp_server = MACH_PORT_NULL;
+		printf("net_test: cell: configd ENDED (%u): en1 asked for again once it is back\n", again);
+		for (double since = seconds(); dhcp_server == MACH_PORT_NULL && seconds() - since < 600;) {
+			sleep(5);
+			if (if_nametoindex("en1") != 0) {
+				dhcp("en1");                                     /* (looks configd up again: launchd starts it if need be) */
+			}
+		}
+		if (dhcp_server == MACH_PORT_NULL) {
+			printf("net_test: cell: no configd for 10 min: en1 left as it is\n");
+			return;
+		}
+	}
+}
+
+/* ---- name ------------------------------------------------------------------------------------------- */
+
+#define DEFAULT_NAME CFSTR("iPhone")
+#define PREFS_FILE "/private/var/preferences/SystemConfiguration/preferences.plist"
+
+/*
+ * The name configd keeps on the flash (System/System/ComputerName of its preferences file), read as a file: 1 (and its
+ * length) if there is one, 0 if there is none (no file, or no ComputerName in it), -1 if that cannot be told (the file is
+ * there but cannot be read, or is not a property list). SCPreferences alone cannot tell the last case from the second: it
+ * takes a file it cannot read for an empty one.
+ */
+static int
+stored_name(CFIndex *length, const char **why)
+{
+	int fd = open(PREFS_FILE, O_RDONLY | O_CLOEXEC);
+	struct stat sb;
+
+	*length = 0;
+	if (fd < 0) {
+		*why = errno == ENOENT ? "no preferences file" : strerror(errno);
+		return errno == ENOENT ? 0 : -1;
+	}
+	if (fstat(fd, &sb) != 0 || sb.st_size <= 0 || sb.st_size > 16 * 1024 * 1024) {
+		close(fd);
+		*why = "the preferences file has no size that can be read";
+		return -1;
+	}
+	NSMutableData *data = [NSMutableData dataWithLength:(NSUInteger)sb.st_size];
+	ssize_t got = 0;
+	while (got < sb.st_size) {
+		ssize_t n = read(fd, (char *)data.mutableBytes + got, (size_t)(sb.st_size - got));
+		if (n <= 0) {
+			break;
+		}
+		got += n;
+	}
+	close(fd);
+	if (got != sb.st_size) {
+		*why = "the preferences file could not be read whole";
+		return -1;
+	}
+	id plist = [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:NULL error:NULL];
+	if (![plist isKindOfClass:NSDictionary.class]) {
+		*why = "the preferences file is not a property list";
+		return -1;
+	}
+	id system = plist[@"System"];
+	if (system == nil) {
+		*why = "no System in the preferences";
+		return 0;
+	}
+	id inner = [system isKindOfClass:NSDictionary.class] ? system[@"System"] : @1;
+	if (inner == nil) {
+		*why = "no System/System in the preferences";
+		return 0;
+	}
+	id value = [inner isKindOfClass:NSDictionary.class] ? inner[@"ComputerName"] : @1;
+	if (value == nil || ([value isKindOfClass:NSString.class] && [value length] == 0)) {
+		*why = "no ComputerName in the preferences";
+		return 0;
+	}
+	if (![value isKindOfClass:NSString.class]) {
+		*why = "the preferences' System/System is not what configd writes";
+		return -1;
+	}
+	*length = (CFIndex)[value length];
+	return 1;
+}
+
+/*
+ * A DNS label from a name, as lockdownd makes LocalHostName and HostName of the name Settings gives it (sanitize_device_name,
+ * 24A437 0x100006f84): 1 to 63 characters; " ", "_" and "--" made "-"; "-" trimmed off both ends; each word's Latin
+ * transcription (CFStringTokenizer, word boundaries); then "Latin; NFD; [^-_a-zA-Z0-9] Remove"; 1 to 63 characters left,
+ * else none (lockdownd then takes "iPhone"). A name with an apostrophe and a space: the space a "-", the apostrophe gone.
+ */
+static CFStringRef
+dns_label(CFStringRef name)
+{
+	CFIndex length = CFStringGetLength(name);
+
+	if (length < 1 || length > 63) {
+		return NULL;
+	}
+	CFMutableStringRef text = CFStringCreateMutableCopy(NULL, 0, name);
+	if (text == NULL) {
+		return NULL;
+	}
+	CFStringFindAndReplace(text, CFSTR(" "), CFSTR("-"), CFRangeMake(0, CFStringGetLength(text)), 0);
+	CFStringFindAndReplace(text, CFSTR("_"), CFSTR("-"), CFRangeMake(0, CFStringGetLength(text)), 0);
+	CFStringFindAndReplace(text, CFSTR("--"), CFSTR("-"), CFRangeMake(0, CFStringGetLength(text)), 0);
+	CFStringTrim(text, CFSTR("-"));
+	if (CFStringGetLength(text) < 1) {
+		CFRelease(text);
+		return NULL;
+	}
+	CFMutableStringRef latin = NULL;
+	CFStringTokenizerRef words = CFStringTokenizerCreate(NULL, text, CFRangeMake(0, CFStringGetLength(text)),
+	    kCFStringTokenizerUnitWordBoundary | kCFStringTokenizerAttributeLatinTranscription, NULL);
+	if (words != NULL) {
+		latin = CFStringCreateMutable(NULL, 0);
+		while (CFStringTokenizerAdvanceToNextToken(words) != kCFStringTokenizerTokenNone) {
+			CFTypeRef word = CFStringTokenizerCopyCurrentTokenAttribute(words, kCFStringTokenizerAttributeLatinTranscription);
+			if (word != NULL) {
+				CFStringAppend(latin, word);
+				CFRelease(word);
+			}
+		}
+		CFRelease(words);
+	} else {
+		latin = CFStringCreateMutableCopy(NULL, 0, text);
+	}
+	CFRelease(text);
+	if (latin == NULL) {
+		return NULL;
+	}
+	CFRange all = CFRangeMake(0, CFStringGetLength(latin));
+	CFStringTransform(latin, &all, CFSTR("Latin; NFD; [^-_a-zA-Z0-9] Remove"), false);
+	length = CFStringGetLength(latin);
+	CFStringRef label = CFStringCreateWithSubstring(NULL, latin, CFRangeMake(0, length < 255 ? length : 255));
+	CFRelease(latin);
+	if (label != NULL && (CFStringGetLength(label) < 1 || CFStringGetLength(label) > 63)) {
+		CFRelease(label);
+		label = NULL;
+	}
+	return label;
+}
+
+/*
+ * (11-26) A name without a HostName (an earlier boot's net_test set only ComputerName and LocalHostName): configd's kern.hostname
+ * comes from HostName first (else DHCP's, LocalHostName.local, "localhost"), and bluetoothd, when configd gives it no ComputerName,
+ * takes SCPreferencesGetHostName and then gethostname() -- "localhost" before configd has set one. So: a HostName made of the
+ * ComputerName there is, as lockdownd makes it (dns_label; "iPhone" if none comes out), under configd's preferences lock; a
+ * HostName already there and the ComputerName are never changed. Nothing is written when anything cannot be read. Only
+ * lengths are printed.
+ */
+static void
+host_name(void)
+{
+	SCPreferencesRef prefs = SCPreferencesCreate(NULL, CFSTR("net_test name"), NULL);
+
+	if (prefs == NULL || !SCPreferencesLock(prefs, TRUE)) {
+		printf("net_test: name: host name: configd's preferences cannot be locked (SCError %d): nothing done\n", SCError());
+		if (prefs != NULL) {
+			CFRelease(prefs);
+		}
+		return;
+	}
+	CFPropertyListRef system = SCPreferencesPathGetValue(prefs, CFSTR("/System/System"));
+	CFTypeRef computer = system != NULL && CFGetTypeID(system) == CFDictionaryGetTypeID() ?
+	    CFDictionaryGetValue(system, CFSTR("ComputerName")) : NULL;
+	CFTypeRef host = system != NULL && CFGetTypeID(system) == CFDictionaryGetTypeID() ?
+	    CFDictionaryGetValue(system, CFSTR("HostName")) : NULL;
+	if (host != NULL) {
+		/* (read before prefs goes: the string is prefs' own, and was read after it -- signal 11 here every boot) */
+		if (CFGetTypeID(host) == CFStringGetTypeID()) {
+			printf("net_test: name: host name there (%ld characters): left as it is\n", (long)CFStringGetLength(host));
+		} else {
+			printf("net_test: name: host name there, not a string: left as it is\n");
+		}
+		SCPreferencesUnlock(prefs);
+		CFRelease(prefs);
+		return;
+	}
+	if (computer == NULL || CFGetTypeID(computer) != CFStringGetTypeID() || CFStringGetLength(computer) == 0) {
+		SCPreferencesUnlock(prefs);
+		CFRelease(prefs);
+		printf("net_test: name: no host name, and configd's preferences show no name under the lock: nothing done\n");
+		return;
+	}
+	CFStringRef label = dns_label(computer);
+	if (label == NULL) {
+		label = CFRetain(DEFAULT_NAME);     /* (as lockdownd: MarketingDeviceFamilyName) */
+	}
+	CFIndex length = CFStringGetLength(label);
+	bool ok = SCPreferencesSetHostName(prefs, label) && SCPreferencesCommitChanges(prefs) && SCPreferencesApplyChanges(prefs);
+	int error = ok ? 0 : SCError();
+	CFRelease(label);
+	SCPreferencesUnlock(prefs);
+	CFRelease(prefs);
+	if (ok) {
+		printf("net_test: name: no host name: now one made of the name (%ld characters)\n", (long)length);
+	} else {
+		printf("net_test: name: the host name could not be set (SCError %d)\n", error);
+	}
+}
+
+static void
+name(void)
+{
+	double start = seconds();
+	SCDynamicStoreRef session = NULL;
+	CFIndex length;
+	const char *why = "";
+	int kept;
+
+	/* configd answers once it is up (a minute at most); it has read its preferences file by then */
+	while ((session = SCDynamicStoreCreate(NULL, CFSTR("net_test name"), NULL, NULL)) == NULL && seconds() - start < 120) {
+		sleep(2);
+	}
+	if (session == NULL) {
+		printf("net_test: name: no session with configd after %.0f s: nothing done\n", seconds() - start);
+		return;
+	}
+	CFRelease(session);
+	/* first without the lock: the usual answer, a name, costs nothing */
+	if ((kept = stored_name(&length, &why)) != 0) {
+		if (kept > 0) {
+			printf("net_test: name: the phone has a name (%ld characters): left as it is\n", (long)length);
+			host_name();
+		} else {
+			printf("net_test: name: the stored name cannot be read (%s): nothing done\n", why);
+		}
+		return;
+	}
+	/* none: configd's preferences locked (lockdownd, which Settings renames through, waits on the same lock), and looked
+	   at again under the lock, through SCPreferences and as the file; only then written */
+	SCPreferencesRef prefs = SCPreferencesCreate(NULL, CFSTR("net_test name"), NULL);
+	if (prefs == NULL || !SCPreferencesLock(prefs, TRUE)) {
+		printf("net_test: name: configd's preferences cannot be locked (SCError %d): nothing done\n", SCError());
+		if (prefs != NULL) {
+			CFRelease(prefs);
+		}
+		return;
+	}
+	CFPropertyListRef system = SCPreferencesPathGetValue(prefs, CFSTR("/System/System"));
+	CFTypeRef now = system != NULL && CFGetTypeID(system) == CFDictionaryGetTypeID() ?
+	    CFDictionaryGetValue(system, CFSTR("ComputerName")) : NULL;
+	bool none = (system == NULL || CFGetTypeID(system) == CFDictionaryGetTypeID()) &&
+	    (now == NULL || (CFGetTypeID(now) == CFStringGetTypeID() && CFStringGetLength(now) == 0));
+	if (!none || (kept = stored_name(&length, &why)) != 0) {
+		SCPreferencesUnlock(prefs);
+		CFRelease(prefs);
+		if (!none || kept > 0) {
+			printf("net_test: name: the phone has a name (seen under the lock): left as it is\n");
+			host_name();
+		} else {
+			printf("net_test: name: the stored name cannot be read (%s): nothing done\n", why);
+		}
+		return;
+	}
+	CFStringRef label = dns_label(DEFAULT_NAME);
+	if (label == NULL) {
+		label = CFRetain(DEFAULT_NAME);     /* (as lockdownd: MarketingDeviceFamilyName) */
+	}
+	bool ok = SCPreferencesSetComputerName(prefs, DEFAULT_NAME, kCFStringEncodingUTF8) &&
+	    SCPreferencesSetHostName(prefs, label) && SCPreferencesSetLocalHostName(prefs, label) &&
+	    SCPreferencesCommitChanges(prefs) && SCPreferencesApplyChanges(prefs);
+	int error = ok ? 0 : SCError();
+	CFRelease(label);
+	SCPreferencesUnlock(prefs);
+	CFRelease(prefs);
+	if (ok) {
+		printf("net_test: name: no name (%s): now \"iPhone\" (configd's ComputerName, HostName and LocalHostName)\n", why);
+	} else {
+		printf("net_test: name: the name could not be set (SCError %d)\n", error);
+	}
+}
+
+/*
+ * (r9, 11-26) namewatch: Settings' renames when lockdownd does not answer. On iOS 27 here lockdownd starts and then stops
+ * answering (its log ends after "data_ark_set ... UseRaptorCerts"), so Settings' SetDeviceName gets no answer.
+ * libhakios-name-settings.dylib (components/name/inject_name_settings.c) then writes the new name into NAME_REQUEST (a file
+ * of the mobile user, 0600, put there by rename) and posts NAME_REQUEST_NOTE; this step (root, rc.jobs) does what lockdownd's
+ * set_device_name does -- configd's ComputerName, and HostName + LocalHostName made of it (dns_label, else "iPhone") --
+ * under configd's preferences lock, removes the file and posts NAME_DONE_NOTE. Only lengths are printed, never the name.
+ * A request left from an earlier boot is removed unread.
+ */
+#include <notify.h>
+#define NAME_REQUEST      "/private/var/mobile/Library/Caches/com.hakios.name-request"
+#define NAME_REQUEST_NOTE "com.hakios.name.request"
+#define NAME_DONE_NOTE    "com.hakios.name.done"
+
+static void
+name_apply(void)
+{
+	char text[1024];
+	struct stat st;
+	ssize_t n;
+	int fd = open(NAME_REQUEST, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+
+	if (fd < 0) {
+		printf("net_test: namewatch: asked, but no request there (errno %d)\n", errno);
+		return;
+	}
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (st.st_uid != 501 && st.st_uid != 0) || st.st_size < 1 ||
+	    st.st_size > 1000) {
+		close(fd);
+		unlink(NAME_REQUEST);
+		printf("net_test: namewatch: request refused (not a small file of the mobile user)\n");
+		return;
+	}
+	n = read(fd, text, sizeof(text) - 1);
+	close(fd);
+	unlink(NAME_REQUEST);
+	CFStringRef raw = n > 0 ? CFStringCreateWithBytes(NULL, (const UInt8 *)text, n, kCFStringEncodingUTF8, false) : NULL;
+	if (raw == NULL) {
+		printf("net_test: namewatch: request refused (not UTF-8)\n");
+		return;
+	}
+	CFMutableStringRef name = CFStringCreateMutableCopy(NULL, 0, raw);
+	CFRelease(raw);
+	CFStringTrimWhitespace(name);
+	CFIndex length = CFStringGetLength(name);
+	if (length < 1 || length > 255) {
+		CFRelease(name);
+		printf("net_test: namewatch: request refused (%ld characters)\n", (long)length);
+		return;
+	}
+	CFStringRef label = dns_label(name);
+	if (label == NULL) {
+		label = CFRetain(DEFAULT_NAME);     /* (as lockdownd: MarketingDeviceFamilyName) */
+	}
+	SCPreferencesRef prefs = SCPreferencesCreate(NULL, CFSTR("net_test namewatch"), NULL);
+	bool ok = false;
+	int error = 0;
+	if (prefs != NULL && SCPreferencesLock(prefs, TRUE)) {
+		ok = SCPreferencesSetComputerName(prefs, name, kCFStringEncodingUTF8) && SCPreferencesSetHostName(prefs, label) &&
+		    SCPreferencesSetLocalHostName(prefs, label) && SCPreferencesCommitChanges(prefs) && SCPreferencesApplyChanges(prefs);
+		error = ok ? 0 : SCError();
+		SCPreferencesUnlock(prefs);
+	} else {
+		error = SCError();
+	}
+	if (prefs != NULL) {
+		CFRelease(prefs);
+	}
+	CFIndex label_length = CFStringGetLength(label);
+	CFRelease(label);
+	CFRelease(name);
+	if (ok) {
+		printf("net_test: namewatch: the name (%ld characters) set: configd's ComputerName, HostName and LocalHostName "
+		    "(%ld characters)\n", (long)length, (long)label_length);
+		notify_post(NAME_DONE_NOTE);
+	} else {
+		printf("net_test: namewatch: the name could not be set (SCError %d)\n", error);
+	}
+}
+
+static void
+namewatch(void)
+{
+	int token;
+
+	if (unlink(NAME_REQUEST) == 0) {
+		printf("net_test: namewatch: a request from before this boot removed unread\n");
+	}
+	if (notify_register_dispatch(NAME_REQUEST_NOTE, &token, dispatch_get_main_queue(), ^(int t) {
+		(void)t;
+		name_apply();
+	}) != NOTIFY_STATUS_OK) {
+		printf("net_test: namewatch: cannot listen for %s\n", NAME_REQUEST_NOTE);
+		return;
+	}
+	printf("net_test: namewatch: waiting for Settings' renames (%s)\n", NAME_REQUEST_NOTE);
+	dispatch_main();
 }
 
 /* ---- watch ------------------------------------------------------------------------------------------ */
@@ -703,6 +1204,12 @@ main(int argc, char **argv)
 				usleep((useconds_t)(atof(argv[++i]) * 1e6));
 			} else if (strcmp(step, "wifi") == 0) {
 				wifi();
+			} else if (strcmp(step, "cell") == 0) {
+				cell();
+			} else if (strcmp(step, "name") == 0) {
+				name();
+			} else if (strcmp(step, "namewatch") == 0) {
+				namewatch();
 			} else if (strcmp(step, "watch") == 0 && i + 1 < argc) {
 				watch(atof(argv[++i]));
 			} else if (strcmp(step, "announce") == 0 && i + 2 < argc) {

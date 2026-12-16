@@ -276,6 +276,102 @@ static const struct cdevsw touch_cdevsw = {
 	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
 };
 
+/*
+ * (2026-12-06) /dev/hakios-rear-touch: the rear screen's fingers (board/goodix.c in rear mode), the same records as
+ * /dev/hakios-touch, for reard (components/rear/reard.m), which draws that screen and turns taps and swipes on it into
+ * play/pause, next/previous and the like. A queue of its own: none of these are touches on the main screen. Only root reads
+ * it (reard runs as root); it cannot be written. With nobody reading, the oldest are dropped.
+ */
+#define REAR_QUEUE      128             /* records; a power of two */
+
+static struct hakios_touch rear_queue[REAR_QUEUE];
+static uint32_t rear_head, rear_tail;   /* with touch_lock held */
+
+void
+hakios_rear_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y)
+{
+	struct hakios_touch *t;
+
+	lck_mtx_lock(&touch_lock);
+	if (rear_tail - rear_head == REAR_QUEUE) {
+		rear_head++;
+	}
+	t = &rear_queue[rear_tail++ % REAR_QUEUE];
+	t->time = mach_absolute_time();
+	t->type = type;
+	t->finger = finger;
+	t->x = x > 65535 ? 65535 : x;
+	t->y = y > 65535 ? 65535 : y;
+	lck_mtx_unlock(&touch_lock);
+	wakeup(&rear_queue);
+}
+
+static int
+rear_open(__unused dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
+{
+	return (flags & FWRITE) != 0 ? EPERM : touch_root() ? 0 : EPERM;
+}
+
+static int
+rear_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+{
+	return 0;
+}
+
+static int
+rear_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+{
+	struct hakios_touch t;
+	int error = 0, moved = 0;
+
+	if (uio_resid(uio) < (user_ssize_t)sizeof(t)) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&touch_lock);
+	while (rear_head == rear_tail) {
+		error = msleep(&rear_queue, &touch_lock, PZERO | PCATCH, "hakios-rear-touch", NULL);
+		if (error) {
+			lck_mtx_unlock(&touch_lock);
+			return error;
+		}
+	}
+	while (rear_head != rear_tail && uio_resid(uio) >= (user_ssize_t)sizeof(t)) {
+		t = rear_queue[rear_head++ % REAR_QUEUE];
+		lck_mtx_unlock(&touch_lock);
+		error = uiomove((caddr_t)&t, sizeof(t), uio);
+		lck_mtx_lock(&touch_lock);
+		if (error) {
+			break;
+		}
+		moved++;
+	}
+	lck_mtx_unlock(&touch_lock);
+	return moved ? 0 : error;
+}
+
+static const struct cdevsw rear_cdevsw = {
+	.d_open = rear_open, .d_close = rear_close, .d_read = rear_read, .d_write = eno_rdwrt,
+	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
+	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
+};
+
+/* made by the rear touch driver once it is started (board/goodix.c hakios_goodix_rear_init) */
+void
+hakios_rear_touch_device(void)
+{
+	static bool made;
+	int major;
+
+	if (made) {
+		return;
+	}
+	made = true;
+	major = cdevsw_add(-1, &rear_cdevsw);
+	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, "hakios-rear-touch") == NULL) {
+		printf("hakios-rear-touch: cannot create the device\n");
+	}
+}
+
 void
 hakios_input_init(void)
 {
@@ -285,4 +381,133 @@ hakios_input_init(void)
 		printf("hakios-touch: cannot create the device\n");
 	}
 	exit_call = thread_call_allocate(exit_hold_elapsed, NULL);
+}
+
+/*
+ * (popsicle 12-10 bench1) A robot finger for benchmarks without anybody at the phone: boot-arg autotouch=N runs N cycles of
+ * gestures on the LOCK SCREEN, autotouch_at=S seconds after this kernel's cputop started (default 150), autotouch_scene=M
+ * (bit 0 Control Center open/close twice, bit 1 the widgets page + scrolling it; default 3). The screen is woken with a press
+ * of the side button if it is dark. Each gesture is a finger (AT_FINGER) moved in steps of AT_STEP_MS, through
+ * hakios_touch_post as a touch screen's would be (0..65535 across the width and down the height). Nothing that unlocks: no
+ * passcode, no swipe up from the bottom edge except while Control Center is open (that closes it). A real finger on the
+ * screen (hakios_touch_last newer than the robot's own last) stops the robot at once. "autotouch:" lines.
+ */
+#define AT_FINGER       5
+#define AT_STEP_MS      8
+#define AT_UNIT         65535u
+
+static uint32_t at_cycles, at_after = 150, at_scene = 3;
+static uint64_t at_mine;                 /* the robot's last post, absolute time */
+static bool at_stopped;
+
+static bool
+at_real_finger(void)
+{
+	/* (any post that is not the robot's own -- a finger, a button -- moved hakios_touch_last past it) */
+	if (!at_stopped && at_mine != 0 && hakios_touch_last != at_mine) {
+		at_stopped = true;
+		hakios_tl("autotouch: a real finger or button: the robot stops\n");
+	}
+	return at_stopped;
+}
+
+static void
+at_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y)
+{
+	hakios_touch_post(type, finger, x, y);
+	at_mine = hakios_touch_last;
+}
+
+static void
+at_wait(uint32_t ms)
+{
+	delay_for_interval(ms, NSEC_PER_MSEC);
+}
+
+/* from (x0, y0) to (x1, y1), thousandths of the width and height, in `ms` */
+static void
+at_swipe(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t ms)
+{
+	uint32_t steps = ms / AT_STEP_MS;
+
+	if (at_real_finger()) {
+		return;
+	}
+	steps = steps < 2 ? 2 : steps;
+	at_post(HAKIOS_TOUCH_DOWN, AT_FINGER, x0 * AT_UNIT / 1000, y0 * AT_UNIT / 1000);
+	for (uint32_t i = 1; i <= steps; i++) {
+		int64_t x = (int64_t)x0 + ((int64_t)x1 - (int64_t)x0) * (int64_t)i / (int64_t)steps;
+		int64_t y = (int64_t)y0 + ((int64_t)y1 - (int64_t)y0) * (int64_t)i / (int64_t)steps;
+
+		at_wait(AT_STEP_MS);
+		at_post(HAKIOS_TOUCH_MOVE, AT_FINGER, (uint32_t)x * AT_UNIT / 1000, (uint32_t)y * AT_UNIT / 1000);
+	}
+	at_wait(AT_STEP_MS);
+	at_post(HAKIOS_TOUCH_UP, AT_FINGER, x1 * AT_UNIT / 1000, y1 * AT_UNIT / 1000);
+}
+
+extern uint32_t hakios_backlight_power(void);
+
+static void
+at_wake(void)
+{
+	if (hakios_backlight_power() == 1 || at_real_finger()) {
+		return;
+	}
+	hakios_tl("autotouch: the screen is %s: the side button\n", hakios_backlight_power() == 0 ? "off" : "dimmed");
+	at_post(HAKIOS_BUTTON_DOWN, HAKIOS_BUTTON_LOCK, 0, 0);
+	at_wait(90);
+	at_post(HAKIOS_BUTTON_UP, HAKIOS_BUTTON_LOCK, 0, 0);
+	at_wait(2500);
+}
+
+static void
+autotouch_thread(void *arg __unused, wait_result_t w __unused)
+{
+	at_wait(at_after * 1000);
+	hakios_tl("autotouch: %u cycles, scenes %#x\n", at_cycles, at_scene);
+	for (uint32_t c = 0; c < at_cycles && !at_real_finger(); c++) {
+		uint64_t t0 = mach_absolute_time(), ns;
+
+		at_wake();
+		if (at_scene & 1) {
+			for (int k = 0; k < 2; k++) {
+				at_swipe(900, 4, 900, 550, 280);        /* Control Center down from the top right corner */
+				at_wait(1500);
+				at_swipe(500, 990, 500, 450, 280);      /* ... and closed by the bottom edge */
+				at_wait(1500);
+			}
+		}
+		if (at_scene & 2) {
+			at_swipe(120, 550, 880, 550, 300);              /* the widgets page, from the lock screen */
+			at_wait(1500);
+			for (int k = 0; k < 4; k++) {
+				at_swipe(500, 750, 500, 300, 220);      /* scroll its widgets up ... */
+				at_wait(600);
+				at_swipe(500, 300, 500, 750, 220);      /* ... and down */
+				at_wait(600);
+			}
+			at_swipe(880, 550, 120, 550, 300);              /* back to the lock screen */
+			at_wait(1500);
+		}
+		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+		hakios_tl("autotouch: cycle %u done in %llu ms (screen %u)\n", c + 1, ns / NSEC_PER_MSEC, hakios_backlight_power());
+	}
+	hakios_tl("autotouch: finished\n");
+}
+
+void hakios_autotouch_start(void);
+void
+hakios_autotouch_start(void)
+{
+	thread_t th;
+
+	if (!PE_parse_boot_argn("autotouch", &at_cycles, sizeof(at_cycles)) || at_cycles == 0) {
+		return;
+	}
+	(void)PE_parse_boot_argn("autotouch_at", &at_after, sizeof(at_after));
+	(void)PE_parse_boot_argn("autotouch_scene", &at_scene, sizeof(at_scene));
+	if (kernel_thread_start(autotouch_thread, NULL, &th) == KERN_SUCCESS) {
+		thread_deallocate(th);
+	}
 }

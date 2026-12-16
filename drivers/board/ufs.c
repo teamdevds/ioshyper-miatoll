@@ -61,9 +61,10 @@
 /* the page the loader publishes: the same layout as struct loader_block in xnuloader/loader.c */
 #define BLOCK_MAGIC        0x4b434f4c42574452ULL       /* "RDWBLOCK" */
 #define BLOCK_VERSION      3
-#define BLOCK_MAX_PARTS    160
+#define BLOCK_MAX_PARTS    192     /* (popsicle: 154 partitions + 6 units + the DSU image did not fit in 160) */
 #define BLOCK_MAX_UNITS    16
 #define BLOCK_PART_UNIT    1u                          /* a whole logical unit, not a partition */
+#define BLOCK_PART_DSU     2u                          /* the DSU image (popsicle: it is darwin) */
 #define BLOCK_PART_RAW_GPT 4u                          /* GPT slice on raw UEFI Block I/O */
 #define BLOCK_OP_READ      0u
 #define BLOCK_OP_WRITE     1u
@@ -209,6 +210,7 @@ static int ufs_var_busy_pid;
 
 /* ufs_write=1 and the one partition it is for: everything else answers EROFS as it always did */
 static int ufs_write_part = -1;
+static uint64_t ufs_write_first = UINT64_MAX;   /* (popsicle) the first block a write may reach: the board's, or the loader's for the DSU */
 static volatile bool ufs_write_busy;            /* a write of ours has this kernel's list out: not a failure */
 static bool ufs_write_out, ufs_write_was_native;        /* the list is out for writing, and was in before */
 static uint64_t ufs_writes, ufs_write_bytes, ufs_write_errors, ufs_write_refused;
@@ -343,8 +345,35 @@ ufs_page_wrong(void)
  * Native blocks [lba, lba + count) of partition part, one request of at most the buffer's size:
  * read into dst, or, with src, written from there. Called with ufs_lock held.
  */
+static int ufs_request_raw(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *dst, const uint8_t *src);
+extern void hakios_scm_serialize(bool enter);   /* mpss.c: one TrustZone call at a time */
+
+/*
+ * (popsicle, 2026-11-26) A request and a TrustZone call of ours never at the same time: with the system image read from
+ * the storage (root_apfs=ufs_darwin) core 0's UEFI driver was busy all through the modem's and the audio DSP's start, and
+ * both failed (modem PAS auth -3145799, DSP step 7 RPMh) -- never seen in a boot from RAM. Boot-arg ufs_scm=0: not.
+ */
 static int
 ufs_request(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *dst, const uint8_t *src)
+{
+	static int with_scm = -1;
+	int r, arg = 1;
+
+	if (with_scm < 0) {
+		with_scm = !(PE_parse_boot_argn("ufs_scm", &arg, sizeof(arg)) && arg == 0);
+		printf("ufs: requests %s the TrustZone lock (ufs_scm=%d)\n", with_scm ? "take" : "do not take", with_scm);
+	}
+	if (!with_scm) {
+		return ufs_request_raw(op, part, lba, count, dst, src);
+	}
+	hakios_scm_serialize(true);
+	r = ufs_request_raw(op, part, lba, count, dst, src);
+	hakios_scm_serialize(false);
+	return r;
+}
+
+static int
+ufs_request_raw(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *dst, const uint8_t *src)
 {
 	uint64_t bytes = count * ufs_page->part[part].block_size, started, waited_ms = 0;
 	uint32_t seq = ++ufs_seq;
@@ -655,7 +684,7 @@ ufs_write(uint32_t part, uint64_t offset, const uint8_t *src, uint64_t len)
 	if (len == 0 || offset % nbs != 0 || len % nbs != 0) {
 		return EINVAL;          /* whole blocks only: nothing is read before a write */
 	}
-	if (offset / nbs < UFS_WRITE_FIRST || offset > ufs_part_bytes(part) ||
+	if (offset / nbs < ufs_write_first || offset > ufs_part_bytes(part) ||
 	    len > ufs_part_bytes(part) - offset) {
 		/* the Darwin volume, the cryptexes, and anything past the partition's end: never */
 		ufs_write_refused++;
@@ -718,6 +747,39 @@ ufs_write_restore(void)
 		ufs_write_out = false;
 	}
 	lck_mtx_unlock(&ufs_write_mtx);
+}
+
+/*
+ * (popsicle) the writable part of darwin, for ramfs on flash (fs/ramfs/ramfs_flash.h): bytes from the first block a
+ * write may reach to the partition's end. Offsets are into darwin; whole 4096-byte blocks.
+ */
+uint64_t hakios_ufs_store_first(void);
+uint64_t hakios_ufs_store_bytes(void);
+int hakios_ufs_store_rw(uint64_t offset, void *data, size_t len, bool write);
+
+uint64_t
+hakios_ufs_store_first(void)
+{
+	return ufs_ready && ufs_write_part >= 0 ? ufs_write_first * 4096 : 0;
+}
+
+uint64_t
+hakios_ufs_store_bytes(void)
+{
+	return ufs_ready && ufs_write_part >= 0 ? ufs_part_bytes((uint32_t)ufs_write_part) : 0;
+}
+
+int
+hakios_ufs_store_rw(uint64_t offset, void *data, size_t len, bool write)
+{
+	if (!ufs_ready || ufs_write_part < 0) {
+		return ENXIO;
+	}
+	if (offset < ufs_write_first * 4096) {
+		return EROFS;
+	}
+	return write ? ufs_write((uint32_t)ufs_write_part, offset, data, len) :
+	       ufs_read((uint32_t)ufs_write_part, offset, data, len);
 }
 
 /* ---- the devices ---- */
@@ -1057,12 +1119,15 @@ static const struct cdevsw ufs_cdevsw = {
  * so twenty seconds here is well inside both. Nothing else of the way out has happened yet: the
  * GPU, the DSPs and this kernel's transfer list are still as the run had them.
  */
+void hakios_ramfs_flash_commit(const char *why);       /* (popsicle) fs/ramfs/ramfs_flash.h */
+
 void
 hakios_var_save_on_return(void)
 {
 	uint32_t ms = VAR_SAVE_MS;
 	uint64_t waited = 0;
 
+	hakios_ramfs_flash_commit("the run is ending");    /* (popsicle) /private/var on flash: down before the loader */
 	if (!ufs_ready || ufs_write_part < 0 || ufs_var_save != VAR_SAVE_IDLE) {
 		return;
 	}
@@ -1701,7 +1766,19 @@ hakios_ufs_init(void)
 	if (PE_parse_boot_argn("ufs_write", &check, sizeof(check)) && check == 1) {
 		uint32_t offered = ufs_page->write_part_plus_one;
 
-		if (!UFS_OWN) {
+		/*
+		 * (popsicle) no partition of the port's own: darwin is the DSU image in HyperOS's userdata, written through its
+		 * extents by the loader from its write_first on (loader { dsu-darwin }: past the system image). The loader
+		 * keeps the bound itself; here it is only checked to be one.
+		 */
+		if (offered != 0 && offered <= ufs_parts && (ufs_page->part[offered - 1].flags & BLOCK_PART_DSU) &&
+		    strncmp((const char *)ufs_page->part[offered - 1].name, "darwin", 7) == 0 &&
+		    ufs_page->part[offered - 1].block_size == 4096 && ufs_page->write_first >= 262144 &&
+		    ufs_page->write_first < ufs_page->part[offered - 1].blocks) {
+			ufs_write_part = (int)(offered - 1);
+			ufs_write_first = ufs_page->write_first;
+			offered = 0;            /* (the checks below are of a partition of the port's own) */
+		} else if (!UFS_OWN) {
 			printf("ufs: nothing takes writes: this board's file does not say which partition is the port's own (storage { })\n");
 			offered = 0;
 		} else if (offered == 0 || offered > ufs_parts || ufs_page->write_first != UFS_WRITE_FIRST) {
@@ -1736,11 +1813,13 @@ hakios_ufs_init(void)
 				continue;
 			}
 			ufs_write_part = (int)i;
+			ufs_write_first = UFS_WRITE_FIRST;
 		}
 		if (ufs_write_part >= 0) {
-			printf("ufs: /dev/rufs_darwin takes writes, whole blocks from %llu on (%llu MB of it); "
-			    "everything else of the storage is read only\n", UFS_WRITE_FIRST,
-			    (UFS_DARWIN_BLOCKS - UFS_WRITE_FIRST) * 4096 >> 20);
+			printf("ufs: /dev/rufs_darwin takes writes, whole blocks from %llu on (%llu MB of it)%s; "
+			    "everything else of the storage is read only\n", ufs_write_first,
+			    (ufs_page->part[ufs_write_part].blocks - ufs_write_first) * 4096 >> 20,
+			    (ufs_page->part[ufs_write_part].flags & BLOCK_PART_DSU) ? " -- the DSU image" : "");
 		} else {
 			printf("ufs: nothing takes writes: darwin is not among the partitions\n");
 		}

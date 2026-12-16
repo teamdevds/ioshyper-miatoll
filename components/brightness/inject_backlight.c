@@ -33,6 +33,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdbool.h>
@@ -57,7 +58,13 @@ static SEL complete_sel;
 static void
 say(const char *text)
 {
-	write(2, text, strlen(text));
+	/* (12-01) /dev/console, where the other libraries' lines go and the PC's log reads them (was standard error) */
+	int fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
+
+	write(fd >= 0 ? fd : 2, text, strlen(text));
+	if (fd >= 0) {
+		close(fd);
+	}
 }
 
 /*
@@ -228,12 +235,21 @@ mode_name_init(void)
 	}
 }
 
+/* (popsicle 2026-11-30) the idle timeout used to be +24h UNCONDITIONALLY -- the slow-boot panel-blackout
+ * workaround, which also disabled auto-lock for good. Keep that hold only during a short boot grace (while
+ * the UI is still coming up); after the grace ends, honor the real timeout so the phone auto-locks on
+ * inactivity like a normal iPhone. */
+static void reset_after_grace(void);
+static bool boot_grace = true;
 static double
 timeout(id self, SEL selector, double base)
 {
 	double t = original_timeout(self, selector, base);
 
-	return t > 0 ? t + 24 * 60 * 60 : t;
+	if (t > 0 && boot_grace) {
+		return t + 24 * 60 * 60;
+	}
+	return t;
 }
 
 static void
@@ -248,9 +264,165 @@ idle_timer_init(void)
 		say(line);
 		return;
 	}
-	original_timeout = (timeout_fn)method_getImplementation(m);     /* (kept before ours can be called) */
-	method_setImplementation(m, (IMP)timeout);
-	say("hakios: SpringBoard: the idle timer dims and sleeps a day later\n");
+	/*
+	 * (12-01) NO boot grace any more (the owner asked whether it was needed; it was the last thing in the way): its +24 h was
+	 * worked into the timer while SpringBoard came up and stayed there -- the timer is not asked again when the grace ends, and
+	 * 27's SBIdleTimerGlobalCoordinator has no +sharedInstance to reset it with. The real Auto-Lock timeout from the start.
+	 */
+	(void)timeout;
+	(void)reset_after_grace;
+	boot_grace = false;
+	say("hakios: SpringBoard: idle timer left as iOS sets it (no boot grace): Auto-Lock is live\n");
+}
+
+/*
+ * ---- (2026-12-01) the idle timer's resets: Enable Auto-Lock 1.3 (16.5, ~/port/tweaks/EnableAutoLock), built in ----
+ * The screen never went off by itself (owner, 12-01): CommCenter does not run here, so SpringBoard's telephony manager keeps
+ * seeing its "restart" (-[SBTelephonyManager _handleTelephonyDaemonRestart] -> updateCalls -> -updateSpringBoard), refreshes
+ * the call state and, as for a call coming in, resets the idle timer -- about once a second on 16.5; the Auto-Lock countdown
+ * never runs out. A reset that comes from inside -[SBTelephonyManager updateSpringBoard] (main thread) while no call exists
+ * (no call counted, none incoming or outgoing) is dropped; every other reset (touches, buttons, notifications, a real call)
+ * goes through. Logged: the first resets that pass with their reason, the first drops, the timer running out, and once a
+ * minute the counts. When the boot grace ends the timer is reset once, so its timeout is worked out again without the +24 h.
+ */
+#include <pthread.h>
+
+static unsigned telephony_depth;       /* > 0 while -[SBTelephonyManager updateSpringBoard] runs on the main thread */
+static id telephony;                   /* that manager (SpringBoard keeps it for its whole life) */
+static unsigned passed, dropped;
+
+static bool
+call_exists(id manager)
+{
+	SEL count = sel_registerName("callCount"), in = sel_registerName("incomingCallExists"),
+	    out = sel_registerName("outgoingCallExists");
+
+	if (manager == nil) return true;        /* (unknown: let it through) */
+	if (class_respondsToSelector(object_getClass(manager), count) &&
+	    ((unsigned long long (*)(id, SEL))objc_msgSend)(manager, count) > 0) return true;
+	if (class_respondsToSelector(object_getClass(manager), in) && ((bool (*)(id, SEL))objc_msgSend)(manager, in)) return true;
+	if (class_respondsToSelector(object_getClass(manager), out) && ((bool (*)(id, SEL))objc_msgSend)(manager, out)) return true;
+	return false;
+}
+
+static void
+say_reason(const char *what, id reason)
+{
+	char line[300], text[160] = "?";
+	CFStringRef d = reason != nil ? CFCopyDescription((CFTypeRef)reason) : NULL;
+
+	if (d != NULL) {
+		CFStringGetCString(d, text, sizeof(text), kCFStringEncodingUTF8);
+		CFRelease(d);
+	}
+	snprintf(line, sizeof(line), "hakios: SpringBoard: idle timer %s (reason %s)\n", what, text);
+	say(line);
+}
+
+static bool
+reset_allowed(id reason)
+{
+	if (telephony_depth > 0 && pthread_main_np() && !call_exists(telephony)) {
+		if (dropped++ < 3) say_reason("reset from the telephony manager's refresh DROPPED (no call)", reason);
+		return false;
+	}
+	if (passed++ < 8) say_reason("reset passed", reason);
+	return true;
+}
+
+typedef void (*update_fn)(id, SEL);
+static update_fn orig_update;
+static void
+my_update(id self, SEL _cmd)
+{
+	telephony = self;
+	telephony_depth++;
+	orig_update(self, _cmd);
+	telephony_depth--;
+}
+
+typedef void (*reset_reason_fn)(id, SEL, id);
+static reset_reason_fn orig_reset_reason;
+static void my_reset_reason(id self, SEL _cmd, id reason) { if (reset_allowed(reason)) orig_reset_reason(self, _cmd, reason); }
+typedef void (*reset_source_fn)(id, SEL, id, id);
+static reset_source_fn orig_reset_source;
+static void
+my_reset_source(id self, SEL _cmd, id source, id reason)
+{
+	if (reset_allowed(reason)) orig_reset_source(self, _cmd, source, reason);
+}
+typedef void (*reset_ideal_fn)(id, SEL, double, id);
+static reset_ideal_fn orig_reset_ideal;
+static void
+my_reset_ideal(id self, SEL _cmd, double at_least, id reason)
+{
+	if (reset_allowed(reason)) orig_reset_ideal(self, _cmd, at_least, reason);
+}
+typedef void (*expire_fn)(id, SEL, id);
+static expire_fn orig_expire;
+static void
+my_expire(id self, SEL _cmd, id t)
+{
+	say("hakios: SpringBoard: the idle timer ran out: Auto-Lock\n");
+	orig_expire(self, _cmd, t);
+}
+
+/* the method, if the class has it with these types (offsets left out); IMP kept in *orig */
+static void
+hook_typed(const char *cls, const char *name, const char *want, IMP mine, IMP *orig)
+{
+	Class c = objc_getClass(cls);
+	Method m = c ? class_getInstanceMethod(c, sel_registerName(name)) : NULL;
+	char types[48] = "?", line[220];
+
+	if (m == NULL || !types_of(m, types, sizeof(types)) || strcmp(types, want) != 0) {
+		snprintf(line, sizeof(line), "hakios: SpringBoard: -[%s %s] %s (%s): left alone\n", cls, name, m ? "has other types" : "missing",
+		    types);
+		say(line);
+		return;
+	}
+	*orig = method_getImplementation(m);
+	method_setImplementation(m, mine);
+}
+
+static void
+idle_resets_init(void)
+{
+	hook_typed("SBTelephonyManager", "updateSpringBoard", "v@:", (IMP)my_update, (IMP *)&orig_update);
+	hook_typed("SBIdleTimerGlobalCoordinator", "resetIdleTimerForReason:", "v@:@", (IMP)my_reset_reason, (IMP *)&orig_reset_reason);
+	hook_typed("SBIdleTimerGlobalCoordinator", "resetIdleTimerIfNonConsecutiveSource:forReason:", "v@:@@", (IMP)my_reset_source,
+	    (IMP *)&orig_reset_source);
+	hook_typed("SBIdleTimerGlobalCoordinator", "resetIdleTimerIfCurrentIdealDurationAtLeast:forReason:", "v@:d@",
+	    (IMP)my_reset_ideal, (IMP *)&orig_reset_ideal);
+	hook_typed("SBIdleTimerPolicyAggregator", "idleTimerDidExpire:", "v@:@", (IMP)my_expire, (IMP *)&orig_expire);
+	static dispatch_source_t t;
+	t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+	dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), 60 * NSEC_PER_SEC, NSEC_PER_SEC);
+	dispatch_source_set_event_handler(t, ^{
+		static unsigned minutes;
+		char line[160];
+		if (minutes++ < 30) {
+			snprintf(line, sizeof(line), "hakios: SpringBoard: idle timer resets so far: %u passed, %u dropped (telephony)\n",
+			    passed, dropped);
+			say(line);
+		}
+	});
+	dispatch_resume(t);
+	say("hakios: SpringBoard: idle timer resets from the telephony manager's refresh are dropped while there is no call\n");
+}
+
+/* after the boot grace: the timer reset once, its timeout worked out again (now without the +24 h) */
+static void
+reset_after_grace(void)
+{
+	Class c = objc_getClass("SBIdleTimerGlobalCoordinator");
+	SEL shared = sel_registerName("sharedInstance"), reset = sel_registerName("resetIdleTimerForReason:");
+	id coordinator = c && class_respondsToSelector(object_getClass((id)c), shared) ? ((id (*)(id, SEL))objc_msgSend)((id)c, shared) : nil;
+
+	if (coordinator != nil && class_respondsToSelector(object_getClass(coordinator), reset)) {
+		((void (*)(id, SEL, id))objc_msgSend)(coordinator, reset, (id)CFSTR("hakios: boot grace over"));
+		say("hakios: SpringBoard: idle timer reset after the boot grace\n");
+	}
 }
 
 __attribute__((constructor)) static void
@@ -263,6 +435,7 @@ backlight_init(void)
 	char types[32] = "?", done_types[32] = "?", line[256];
 
 	idle_timer_init();
+	idle_resets_init();
 	mode_name_init();
 	complete_sel = sel_registerName("didCompleteTransitionToDisplayMode:withError:");
 	done = interface ? class_getInstanceMethod(interface, complete_sel) : NULL;

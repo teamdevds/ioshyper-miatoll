@@ -717,9 +717,14 @@ to_handler(struct qmi_state *s, uint8_t type, uint16_t id, uint16_t message, uin
 		}
 	}
 	if (h == NULL || h->fn == NULL) {
-		if (!s->said_unknown) {
-			s->said_unknown = true;
-			os_log("qmi: a message nobody handles: type %u, id %#x, %zu bytes (said once)\n", type, message, length);
+		{
+			static unsigned unknown_said;
+
+			/* (every one, up to 24: a firmware that waits for the host may be telling it what for) */
+			if (unknown_said < 24) {
+				unknown_said++;
+				os_log("qmi: a message nobody handles: type %u, id %#x, %zu bytes\n", type, message, length);
+			}
 		}
 		return;
 	}

@@ -27,6 +27,7 @@
 #                       tools/image.py personalize gives an image one
 #     --audio FILE      a virtio sound device, whose output QEMU writes into FILE (a WAV file); the kernel
 #                       plays /dev/hakios-audio through it
+#     --disk-rw FILE    (popsicle) the same, writable (the kernel needs virtio_blk_write=1)
 #     --disk FILE       a disk image on a virtio disk, read only, which the kernel gets as the block device /dev/rvblk0
 #     --cpus N          processors (default 1)
 #     --qemu ARGS       more for QEMU: devices, e.g. --qemu "-device virtio-keyboard-device" (the kernel's virtio
@@ -72,6 +73,7 @@ while [ $# -gt 0 ] && [ "${1#--}" != "$1" ]; do
 	--ramdisk) ramdisk=$(realpath -e "$2") || exit 1; shift 2 ;;
 	--identity) identity=$(realpath -e "$2") || exit 1; shift 2 ;;
 	--disk) disk=$(realpath -e "$2") || exit 1; shift 2 ;;
+	--disk-rw) disk=$(realpath -e "$2") || exit 1; disk_rw=1; shift 2 ;;   # (popsicle) writable, with virtio_blk_write=1
 	--audio) audio=$(realpath -m "$2"); shift 2 ;;
 	--cpus) cpus=$2; shift 2 ;;
 	--qemu) read -ra extra <<< "$2"; shift 2 ;;
@@ -99,7 +101,11 @@ if [ -n "$audio" ]; then
 fi
 if [ -n "$disk" ]; then
 	[ ${#devices[@]} -gt 0 ] || devices=(-global virtio-mmio.force-legacy=false)
-	devices+=(-drive "file=$disk,format=raw,if=none,id=disk0,readonly=on" -device 'virtio-blk-device,drive=disk0')
+	if [ -n "${disk_rw:-}" ]; then
+		devices+=(-drive "file=$disk,format=raw,if=none,id=disk0" -device 'virtio-blk-device,drive=disk0')
+	else
+		devices+=(-drive "file=$disk,format=raw,if=none,id=disk0,readonly=on" -device 'virtio-blk-device,drive=disk0')
+	fi
 fi
 [ -z "$qmp" ] || devices+=(-qmp "unix:$qmp,server,nowait")
 [ -n "$image" ] || { kernel=$(realpath -e "$1") || exit 1; }
@@ -120,7 +126,7 @@ if [ -n "$image" ]; then
 	"$HERE/tools/image.py" extract "$image" --payload "$W/payload.bin" --loader "$W/esp/EFI/BOOT/BOOTAA64.EFI" > /dev/null ||
 		die "$image: not an image tools/image.py made"
 else
-	cp "$HERE/arch/arm64/boot/loader.efi" "$W/esp/EFI/BOOT/BOOTAA64.EFI"
+	cp "${QEMU_LOADER:-$HERE/arch/arm64/boot/loader.efi}" "$W/esp/EFI/BOOT/BOOTAA64.EFI"   # (popsicle) QEMU_LOADER: one built with the default payload address
 	# (a device tree made into the blob the loader reads, as ./bench makes it; a blob as it is)
 	if [ -n "$identity" ] && [ "$(head -c 4 "$identity")" != IDNT ]; then
 		python3 "$HERE/arch/arm64/boot/mkidentity.py" --blob "$W/identity.bin" "$identity" > /dev/null || die "no identity made of $identity"

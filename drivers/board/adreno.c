@@ -273,6 +273,26 @@ static struct block gcc = { "gcc", 0, 0x80000 };                        /* soc: 
 
 #include "cmd_db.h"
 
+/* (popsicle) an Adreno 840v2: everything below is board/adreno_gen8.c's */
+void gen8_gpu_stop(void);
+bool gen8_gpu_ready(void);
+bool gen8_gpu_parameter(uint32_t which, uint64_t *value);
+uint64_t gen8_gpu_address(uint64_t size);
+void gen8_gpu_address_free(uint64_t address, uint64_t size);
+void gen8_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *holes, unsigned *most, uint64_t *lost,
+    uint32_t *refused);
+bool gen8_gpu_map(uint64_t address, uint64_t phys, bool read_only);
+void gen8_gpu_mapped(void);
+void gen8_gpu_unmap(uint64_t address, uint64_t size);
+void gen8_gpu_to_memory(void *start, uint64_t size);
+bool gen8_gpu_done(uint32_t fence);
+uint32_t gen8_gpu_last(void);
+void gen8_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7]);
+uint32_t gen8_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count);
+void gen8_gpu_report(const char *why);
+bool gen8_gpu_recover(void);
+void hakios_gen8_quiesce(void);
+
 static const struct cmd_db_header *cmd_db;
 
 /*
@@ -3141,6 +3161,10 @@ gpu_block_stop(void)
 void
 hakios_adreno_quiesce(void)
 {
+	if (hakios_board_has(HAKIOS_HAS_GPU_GEN8)) {
+		hakios_gen8_quiesce();
+		return;
+	}
 	if (cx_off) {
 		return;
 	}
@@ -3330,6 +3354,10 @@ static void gpu_block_stop(void);
 void
 hakios_gpu_stop(void)
 {
+	if (hakios_board_has(HAKIOS_HAS_GPU_GEN8)) {
+		gen8_gpu_stop();
+		return;
+	}
 	if (gpu_kept) {
 		uint32_t waited = 0;
 
@@ -3354,6 +3382,10 @@ hakios_gpu_stop(void)
 void
 hakios_adreno_stop(void)
 {
+	if (hakios_board_has(HAKIOS_HAS_GPU_GEN8)) {
+		gen8_gpu_stop();
+		return;
+	}
 	uint32_t dirty = 0;
 
 	if (gpu_kept && !(PE_parse_boot_argn("adreno_dirty", &dirty, sizeof(dirty)) && dirty)) {
@@ -3364,6 +3396,9 @@ hakios_adreno_stop(void)
 bool
 hakios_gpu_ready(void)
 {
+	if (hakios_board_has(HAKIOS_HAS_GPU_GEN8)) {
+		return gen8_gpu_ready();
+	}
 	return gpu_kept;
 }
 
@@ -3388,6 +3423,9 @@ hakios_adreno_core_mhz(void)
 bool
 hakios_gpu_parameter(uint32_t which, uint64_t *value)
 {
+	if (hakios_board_has(HAKIOS_HAS_GPU_GEN8)) {
+		return gen8_gpu_parameter(which, value);
+	}
 	if (gpu_profile == NULL) { return false; }
 	switch (which) {
 	case 0x01:                              /* GPU_ID: none, the chip ID says it */
@@ -3447,6 +3485,9 @@ hakios_gpu_parameter(uint32_t which, uint64_t *value)
 uint64_t
 hakios_gpu_address(uint64_t size)
 {
+	if (hakios_board_has(HAKIOS_HAS_GPU_GEN8)) {
+		return gen8_gpu_address(size);
+	}
 	/*
 	 * (a size of 0, or one within a granule of 2^64, made a span of 0: an address given and not taken from the free
 	 * list, given again to the next buffer, and its free later a hole of nothing that made the real one's look freed twice)
@@ -3477,6 +3518,10 @@ hakios_gpu_address(uint64_t size)
 void
 hakios_gpu_address_free(uint64_t address, uint64_t size)
 {
+	if (hakios_board_has(HAKIOS_HAS_GPU_GEN8)) {
+		gen8_gpu_address_free(address, size);
+		return;
+	}
 	unsigned at;
 
 	size = gpu_address_span(size);
@@ -3528,6 +3573,10 @@ void
 hakios_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *holes, unsigned *most, uint64_t *lost,
     uint32_t *refused)
 {
+	if (hakios_board_has(HAKIOS_HAS_GPU_GEN8)) {
+		gen8_gpu_space(used, live, largest, holes, most, lost, refused);
+		return;
+	}
 	*largest = 0;
 	for (unsigned i = 0; i < gpu_free_count; i++) {
 		if (gpu_free[i].size > *largest) {
@@ -3546,18 +3595,29 @@ hakios_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *ho
 bool
 hakios_gpu_map(uint64_t address, uint64_t phys, bool read_only)
 {
+	if (hakios_board_has(HAKIOS_HAS_GPU_GEN8)) {
+		return gen8_gpu_map(address, phys, read_only);
+	}
 	return space_map(&core_space, address, phys, PTE_CORE | (read_only ? PTE_READ_ONLY : 0));
 }
 
 void
 hakios_gpu_mapped(void)
 {
+	if (hakios_board_has(HAKIOS_HAS_GPU_GEN8)) {
+		gen8_gpu_mapped();
+		return;
+	}
 	space_commit(&core_space);
 }
 
 bool
 hakios_gpu_unmap(uint64_t address, uint64_t size)
 {
+	if (hakios_board_has(HAKIOS_HAS_GPU_GEN8)) {
+		gen8_gpu_unmap(address, size);
+		return true;
+	}
 	uint32_t context = smmu_context(&core_space);
 
 	for (uint64_t offset = 0; offset < size; offset += 4096) {
@@ -3585,6 +3645,10 @@ hakios_gpu_unmap(uint64_t address, uint64_t size)
 void
 hakios_gpu_to_memory(void *start, uint64_t size)
 {
+	if (hakios_board_has(HAKIOS_HAS_GPU_GEN8)) {
+		gen8_gpu_to_memory(start, size);
+		return;
+	}
 	to_memory((vm_offset_t)start, size);
 }
 
@@ -3592,6 +3656,9 @@ hakios_gpu_to_memory(void *start, uint64_t size)
 bool
 hakios_gpu_done(uint32_t fence)
 {
+	if (hakios_board_has(HAKIOS_HAS_GPU_GEN8)) {
+		return gen8_gpu_done(fence);
+	}
 	volatile uint32_t *word = (volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT);
 
 	to_memory((vm_offset_t)word, 4);
@@ -3601,6 +3668,9 @@ hakios_gpu_done(uint32_t fence)
 uint32_t
 hakios_gpu_last(void)
 {
+	if (hakios_board_has(HAKIOS_HAS_GPU_GEN8)) {
+		return gen8_gpu_last();
+	}
 	return gpu_fence;
 }
 
@@ -3659,6 +3729,10 @@ gpu_times(void)
 void
 hakios_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7])
 {
+	if (hakios_board_has(HAKIOS_HAS_GPU_GEN8)) {
+		gen8_gpu_worked(microseconds, submissions, by);
+		return;
+	}
 	gpu_times();
 	*microseconds = gpu_ticks * 10 / 192;
 	*submissions = gpu_timed_count;
@@ -3676,6 +3750,9 @@ hakios_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7])
 uint32_t
 hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 {
+	if (hakios_board_has(HAKIOS_HAS_GPU_GEN8)) {
+		return gen8_gpu_submit(addresses, words, count);
+	}
 	uint32_t wanted, room = 0;
 
 	if (count > RING_WORDS / 4) {
@@ -3735,6 +3812,10 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 void
 hakios_gpu_report(const char *why)
 {
+	if (hakios_board_has(HAKIOS_HAS_GPU_GEN8)) {
+		gen8_gpu_report(why);
+		return;
+	}
 	uint32_t context = smmu_context(&core_space);
 
 	if (!gpu_kept) {
@@ -3812,6 +3893,9 @@ hakios_gpu_report(const char *why)
 bool
 hakios_gpu_recover(void)
 {
+	if (hakios_board_has(HAKIOS_HAS_GPU_GEN8)) {
+		return gen8_gpu_recover();
+	}
 	uint32_t fence_status;
 
 	if (!gpu_kept || !gpu_recover) {
@@ -4175,6 +4259,37 @@ hakios_display_scan_start(void)
 	scan_ready = disp_intf.base != 0;
 	scan_video = scan_ready && rd(disp_intf.base + INTF_TIMING_ENGINE_EN) != 0;   /* (its own timing: a video panel) */
 	return scan_ready;
+}
+
+/*
+ * (popsicle 2026-12-07, board/backlight.c's 120 Hz switch) The interface's tear check, read only (Linux dpu_hw_intf.c:
+ * 0x280 MDP_VSYNC_SEL .. 0x2b4 AUTOREFRESH_CONFIG; SYNC_CONFIG_VSYNC bit 20 = the panel's TE drives it, bits 0-18 the
+ * vsync count of the MDP vsync clock), and how many frames the interface sent in `ms` milliseconds.
+ */
+void hakios_display_tear_say(const char *when, uint32_t ms);
+bool hakios_display_scan(uint32_t *frame, uint32_t *line);
+void
+hakios_display_tear_say(const char *when, uint32_t ms)
+{
+	uint32_t f0, f1, line, sel, en, vsync, height, thresh, autorefresh;
+
+	if (!hakios_display_scan_start() || !hakios_display_scan(&f0, &line)) {
+		printf("display: tear check (%s): the interface's registers are not reachable\n", when);
+		return;
+	}
+	sel = rd(disp_intf.base + 0x280);
+	en = rd(disp_intf.base + 0x284);
+	vsync = rd(disp_intf.base + 0x288);
+	height = rd(disp_intf.base + 0x28c);
+	thresh = rd(disp_intf.base + 0x29c);
+	autorefresh = rd(disp_intf.base + 0x2b4);
+	sleep_ms(ms);
+	if (!hakios_display_scan(&f1, &line)) {
+		return;
+	}
+	printf("display: tear check (%s): vsync sel %#x, check %#x, sync vsync %#x (TE %s, count %u), height %u, thresh %#x, "
+	    "autorefresh %#x; %u frames in %u ms (%u Hz)\n", when, sel, en, vsync, vsync & (1u << 20) ? "on" : "off",
+	    vsync & 0x7ffff, height, thresh, autorefresh, f1 - f0, ms, ms != 0 ? (f1 - f0) * 1000 / ms : 0);
 }
 
 /* The panel interface's frame counter and the line it is reading out now (1 between frames). */

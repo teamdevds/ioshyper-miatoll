@@ -27,7 +27,7 @@
  */
 #define BLOCK_MAGIC        0x4b434f4c42574452ULL       /* "RDWBLOCK" */
 #define BLOCK_VERSION      3
-#define BLOCK_MAX_PARTS    160
+#define BLOCK_MAX_PARTS    192     /* (popsicle: 154 partitions + 6 units + the DSU image did not fit in 160) */
 #define BLOCK_MAX_UNITS    16
 #define BLOCK_PART_UNIT    1u                          /* the entry is a whole logical unit, not a partition */
 #define BLOCK_PART_DSU     2u                          /* the DSU image: blocks mapped through its extents, read only */

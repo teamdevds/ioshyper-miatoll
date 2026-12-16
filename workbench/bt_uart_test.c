@@ -12,6 +12,11 @@ static const struct hakios_board *b;
 static struct spmi_peripheral en;
 /* "second_bus": the enable GPIO on the second bus of a version 7 arbiter, and a GPIO at its address on the first */
 static bool on_second_bus;
+/* "v8_second_bus": popsicle's wiring -- the enable GPIO on the second bus of a version 8 arbiter, WLAN_EN, pulls */
+static bool v8_second_bus;
+/* the controller told to stop its own log after the firmware (0xfc17 0x14 0), and whether it answers */
+static unsigned log_offs;
+static bool log_unanswered;
 static struct spmi_peripheral namesake;
 static unsigned namesake_reads;
 static uint32_t engine[0x1000], clocks[0x60000 / 4];
@@ -91,6 +96,8 @@ pmic_written(struct spmi_peripheral *p, uint8_t reg, uint8_t value)
 	CHECK(reg == 0x44 || reg == 0x40 || reg == 0x46, "only GPIO output/mode/enable written: %#x", reg);
 	CHECK(reg != 0x44 || value == 0 || value == 0x80, "valid output source");
 	CHECK(power_steps == 7, "six supplies then RF clock before enable (%u)", power_steps);
+	CHECK(in_return || reg != 0x44 || value != 0x80 || !b->bluetooth.has_wlan_en ||
+	    ((model.cfg[b->bluetooth.wlan_en] & 1u << 9) && (model.io[b->bluetooth.wlan_en] & 2)), "WLAN_EN high before BT_EN");
 	p->reg[reg] = value;
 }
 
@@ -151,6 +158,17 @@ peer(void)
 		engine[0x610 / 4] = 1;
 		return;
 	}
+	if (tx_size == 6 && tx[0] == 1 && tx[1] == 0x17 && tx[2] == 0xfc) {
+		static const uint8_t done[] = { 4, 0x0e, 5, 1, 0x17, 0xfc, 0, 0x14 };
+
+		CHECK(tx[3] == 2 && tx[4] == 0x14 && tx[5] == 0, "the log off: 0xfc17, 0x14 0");
+		log_offs++;
+		memcpy(rx, done, sizeof(done));
+		rx_size = log_unanswered ? 0 : sizeof(done);
+		rx_pos = 0;
+		engine[0x610 / 4] = 1;
+		return;
+	}
 	if (darwins_turn) {
 		/* (Darwin's packets: kept in tx for the scenario to look at; done once each byte has had a look's time to leave --
 		 * or never, stuck_tx) */
@@ -177,7 +195,9 @@ peer(void)
 	CHECK(!(engine[0x258 / 4] & 1) && !engine[0xe18 / 4] && engine[0x810 / 4] == ((engine[0xe28 / 4] >> 16) & 0x3f) - 3 &&
 	    engine[0x814 / 4] == ((engine[0xe28 / 4] >> 16) & 0x3f) - 2 && !engine[0x80c / 4], "FIFO mode/watermarks");
 	for (unsigned i = 0; i < 4; i++) {
-		CHECK(model.cfg[b->bluetooth.uart_pins[i]] == (uint32_t)b->bluetooth.uart_function << 2, "board UART pin function");
+		CHECK(model.cfg[b->bluetooth.uart_pins[i]] == ((uint32_t)b->bluetooth.uart_function << 2 |
+		    (b->bluetooth.has_pulls ? b->bluetooth.uart_pulls[i] : 0u) | (b->bluetooth.uart_egpio ? 1u << 12 : 0u)),
+		    "board UART pin function, pull and EGPIO bit: %#x", model.cfg[b->bluetooth.uart_pins[i]]);
 	}
 	if (loopback) {
 		/* Internal engine loopback works even when the external controller is silent. */
@@ -462,6 +482,28 @@ setup(void)
 {
 	board = "phone-video";
 	b = hakios_board();
+	if (v8_second_bus) {
+		/* the same phone on popsicle's kind of arbiter: version 8, BT_EN's PMIC on its SECOND bus (owners in a block of
+		 * their own, cnfg-bus1), WLAN_EN, the UART pins' pulls and their EGPIO bit -- 24 channels of the first bus
+		 * before the second's 40; a GPIO at the same address on the first bus, at the same channels within it */
+		static struct hakios_board copy;
+
+		copy = *b;
+		for (unsigned i = 0; i < hakios_board_count; i++) {
+			if (!strcmp(hakios_boards[i].name, "phone-scmi")) {
+				copy.spmi = hakios_boards[i].spmi;
+			}
+		}
+		CHECK(copy.spmi.channel_map != 0, "the arbiter of version 8");
+		copy.spmi.cnfg_bus1 = copy.spmi.cnfg + 0x1b000;
+		copy.bluetooth.enable_bus = 1;
+		copy.bluetooth.has_wlan_en = 1;
+		copy.bluetooth.wlan_en = 16;
+		copy.bluetooth.has_pulls = 1;
+		memcpy(copy.bluetooth.uart_pulls, (const uint8_t[]){ 1, 0, 3, 3 }, 4);
+		copy.bluetooth.uart_egpio = 1;
+		found = b = &copy;
+	}
 	if (on_second_bus) {
 		/* the same phone on a chip with the arbiter of workbench/devices/phone-buses: version 7, the second
 		 * bus, this system the arbiter's second */
@@ -481,12 +523,28 @@ setup(void)
 	spmi.channels = b->spmi.channels;
 	spmi.ee = b->spmi.ee;
 	spmi.observer = b->spmi.observer + 0x10000 * spmi.ee;
+	if (v8_second_bus) {
+		spmi.version = 0x80000001;
+		spmi.channel_map = b->spmi.channel_map;
+		spmi.cnfg1 = b->spmi.cnfg_bus1;
+		spmi.says_channels = 24 + 1;   /* (the first bus's 24) */
+		spmi.second = 40;
+	}
 	en.id = b->bluetooth.enable_ppid;
 	en.reg[5] = 0x10;
 	en.looked_at = pmic_looked;
 	en.written = pmic_written;
-	spmi_channel(3, &en, 3);          /* another system's alias first */
-	spmi_channel(7, &en, spmi.ee);
+	spmi_channel(v8_second_bus ? 24 + 3 : 3, &en, 3);          /* another system's alias first */
+	spmi_channel(v8_second_bus ? 24 + 7 : 7, &en, spmi.ee);
+	if (v8_second_bus) {
+		en.bus = 1;
+		namesake = en;
+		namesake.bus = 0;
+		namesake.looked_at = namesake_looked;
+		namesake.written = NULL;
+		spmi_channel(3, &namesake, 3);
+		spmi_channel(7, &namesake, spmi.ee);
+	}
 	if (on_second_bus) {
 		/* 24 channels of the first bus before the second's 40: the arbiter's channels 3 and 7 are the first
 		 * bus's, of a GPIO at the same address, the second of them this system's to write as well */
@@ -543,6 +601,8 @@ quiesce(void)
 		CHECK(!model.cfg[b->bluetooth.uart_pins[i]], "UART pin restored");
 	}
 	CHECK(!model.cfg[b->bluetooth.sw_ctrl], "sw-ctrl pin restored");
+	CHECK(!b->bluetooth.has_wlan_en || (!model.cfg[b->bluetooth.wlan_en] && !model.io[b->bluetooth.wlan_en]),
+	    "WLAN_EN as it was found: cfg %#x io %#x", model.cfg[b->bluetooth.wlan_en], model.io[b->bluetooth.wlan_en]);
 	if (!rcg_stuck) {
 		for (unsigned i = 0; i < 5; i++) {
 			CHECK(!clocks[b->bluetooth.clock_source / 4 + i], "RCG restored");
@@ -590,6 +650,8 @@ firmware_checks(const char *scenario)
 	CHECK(logged(fw[0].mode == 3 ? "a TLV patch, 1000 bytes in 5 segments (download mode 3" : "an ELF patch, 1000 bytes in 5 segments"),
 	    "what was sent, said: %s", log_text);
 	CHECK(logged("/fw-bt/msnv11.bin taken") && logged("identification complete; the firmware taken"), "then the reset: %s", log_text);
+	CHECK(log_offs == 1 && logged(log_unanswered ? "the controller's own log: no answer (left on)" :
+	    "the controller's own log off (status 0)"), "then its own log off, once (%u): %s", log_offs, log_text);
 	{
 		const char *reset = strstr(log_text, "sending HCI_Reset after the firmware");
 
@@ -687,7 +749,7 @@ main(int argc, char **argv)
 	    "not_an_event", "darwins", "not_darwins", "firmware", "firmware_elf", "firmware_refused", "firmware_missing", "firmware_rom",
 	    "firmware_junk", "firmware_no_reset",
 	    "fifo_narrow", "fifo_shallow", "fifo_four", "rx_shallow", "rx_four", "shortest_version", "short_complete", "other_first",
-	    "last_word_four", "no_mapping", "clocks_off", "look_clocks_off", "second_bus" };
+	    "last_word_four", "no_mapping", "clocks_off", "look_clocks_off", "second_bus", "v8_second_bus", "firmware_log_unanswered" };
 	if (argc < 2) {
 		for (unsigned i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++) {
 			puts(scenarios[i]);
@@ -724,6 +786,8 @@ main(int argc, char **argv)
 		odd_name = "nothing.lvl";       /* (the RF clock's name nowhere in the database) */
 	}
 	on_second_bus = !strcmp(scenario, "second_bus");
+	v8_second_bus = !strcmp(scenario, "v8_second_bus");
+	log_unanswered = !strcmp(scenario, "firmware_log_unanswered");
 	setup();
 	boot_args = "bt=1";
 	if (!strcmp(scenario, "enable_not_ours")) {
@@ -882,7 +946,11 @@ main(int argc, char **argv)
 		CHECK(logged("the serial engine's clocks are off") && logged("GENI_FW_REVISION_RO 0x200"), "looked at once voted: %s",
 		    log_text);
 	}
-	if (on_second_bus) {
+	if (v8_second_bus) {
+		CHECK(logged("enable GPIO PPID 0x38a: channel 31 of the arbiter (SPMI bus 1)") && logged("WLAN_EN (TLMM 16) high") &&
+		    logged("WLAN_EN (TLMM 16) as it was found"), "the second bus's channel, WLAN_EN up and back: %s", log_text);
+	}
+	if (on_second_bus || v8_second_bus) {
 		/* the controller answered (above), so the GPIO the driver inspected and drove is the second bus's; the first
 		 * bus's, through the arbiter's channels of the same numbers, was never asked and is as it was */
 		CHECK(logged("identification complete") && pmic_reads == 0x7f && en.writes == 5 && spmi.writes == 5,

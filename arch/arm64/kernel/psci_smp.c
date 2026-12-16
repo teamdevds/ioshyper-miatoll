@@ -69,6 +69,8 @@ psci_smp_boot_cpu_number(void)
 
 #if defined(GENERIC_PSCI_SMP)
 
+#define PSCI_CPU_SUSPEND        0xC4000001u
+#define PSCI_FEATURES           0x8400000Au
 #define PSCI_CPU_OFF            0x84000002u
 #define PSCI_CPU_ON             0xC4000003u
 #define PSCI_AFFINITY_INFO      0xC4000004u
@@ -128,6 +130,77 @@ psci_call(uint64_t function, uint64_t arg1, uint64_t arg2, uint64_t arg3)
 	return (int64_t)x0;
 }
 
+/*
+ * (2026-12-14, heat) An idle core here only ever waited in WFI, its power on; HyperOS spends most of its idle time in the
+ * cores' retention state instead (its device tree: cpus/idle-states/medium-cluster0-c4 and large-cluster1-c4,
+ * arm,psci-suspend-param 0x00000004, exit latency 130 us, minimum residency 560 us, no local-timer-stop; Linux names it
+ * "ret": 525 s of it against 254 s of WFI on the owner's phone). Its StateType is standby: the core keeps its context, and
+ * CPU_SUSPEND returns as WFI does, at an interrupt -- so this is a WFI the firmware may take deeper, nothing to restore.
+ * Taken only when the next timer is DEEP_IDLE_MIN_US away and the core's last wait was that long too: a core woken often
+ * (in use) waits in WFI as before, so nothing is slower. The firmware's first refusal turns it off for good.
+ * Boot-args: deep_idle=0 (WFI only), deep_idle_state=N (another power_state), deep_idle_us=N.
+ */
+#define DEEP_IDLE_MIN_US        2000
+static uint32_t psci_smp_deep_on = 1, psci_smp_deep_state = 0x00000004, psci_smp_deep_us = DEEP_IDLE_MIN_US;
+static uint64_t psci_smp_deep_min;              /* DEEP_IDLE_MIN_US as absolute time; 0: not yet known */
+static uint64_t psci_smp_idle_len[MAX_CPUS];    /* each core's last wait */
+uint64_t psci_smp_deep_idles[MAX_CPUS];         /* retention waits taken, by cpu number (cputop.c says them) */
+int64_t psci_smp_deep_status;                   /* the firmware's first refusal (0: none) */
+
+static int64_t psci_call(uint64_t function, uint64_t arg1, uint64_t arg2, uint64_t arg3);
+
+void
+psci_smp_idle(uint64_t next_pop)
+{
+	int cpu = cpu_number();
+	uint64_t now = mach_absolute_time(), t1;
+
+	if (psci_smp_deep_on && psci_smp_deep_min != 0 && cpu >= 0 && cpu < MAX_CPUS && next_pop > now &&
+	    next_pop - now >= psci_smp_deep_min && psci_smp_idle_len[cpu] >= psci_smp_deep_min) {
+		int64_t status = psci_call(PSCI_CPU_SUSPEND, psci_smp_deep_state, 0, 0);
+
+		if (status == 0) {
+			psci_smp_deep_idles[cpu]++;
+		} else {
+			psci_smp_deep_on = 0;
+			psci_smp_deep_status = status;
+			__builtin_arm_wfi();
+		}
+	} else {
+		__builtin_arm_wfi();
+	}
+	t1 = mach_absolute_time();
+	if (cpu >= 0 && cpu < MAX_CPUS) {
+		psci_smp_idle_len[cpu] = t1 - now;
+	}
+}
+
+/* at start-up: the boot-args, and whether the firmware has CPU_SUSPEND at all (PSCI_FEATURES) */
+static void
+psci_smp_deep_init(void)
+{
+	int64_t features;
+
+	(void)PE_parse_boot_argn("deep_idle", &psci_smp_deep_on, sizeof(psci_smp_deep_on));
+	(void)PE_parse_boot_argn("deep_idle_state", &psci_smp_deep_state, sizeof(psci_smp_deep_state));
+	(void)PE_parse_boot_argn("deep_idle_us", &psci_smp_deep_us, sizeof(psci_smp_deep_us));
+	features = psci_call(PSCI_FEATURES, PSCI_CPU_SUSPEND, 0, 0);
+	if (features < 0) {
+		psci_smp_deep_on = 0;
+	}
+	if (psci_smp_deep_on) {
+		nanoseconds_to_absolutetime((uint64_t)psci_smp_deep_us * NSEC_PER_USEC, &psci_smp_deep_min);
+	}
+	{
+		extern void loader_log_line(const char *line);
+		char line[120];
+
+		snprintf(line, sizeof(line), "hakios: deep idle %s: CPU_SUSPEND features %lld, power_state %#x, from %u us idle\n",
+		    psci_smp_deep_on ? "ON" : "off", features, psci_smp_deep_state, psci_smp_deep_us);
+		loader_log_line(line);
+	}
+}
+
 static const char *
 psci_error(int64_t status)
 {
@@ -164,6 +237,7 @@ psci_smp_init(void)
 		    found ? "found" : "not found", found ? size : 0, psci_smp_loader_entry);
 		loader_log_line(line);
 	}
+	psci_smp_deep_init();
 }
 
 /* A processor other than the boot processor says how far it has come. */

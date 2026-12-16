@@ -331,6 +331,24 @@ diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
  
  	exception_info_t info = {
  		/*
+diff --git a/osfmk/kern/ipc_tt.c b/osfmk/kern/ipc_tt.c
+--- a/osfmk/kern/ipc_tt.c
++++ b/osfmk/kern/ipc_tt.c
+@@ -125,7 +125,13 @@ extern boolean_t proc_is_simulated(const proc_t);
+ extern struct proc* current_proc(void);
+ 
+ /* bootarg to create lightweight corpse for thread identity lockdown */
+-TUNABLE(bool, thid_should_crash, "thid_should_crash", true);
++/*
++ * HakiOS (2026-11-28): false by default, as a development kernel's thid_should_crash=0 -- the owner's apps (X: its crash
++ * reporter's exception port, EXCEPTION_DEFAULT with Mach codes) were killed at launch with OS_REASON_GUARD 23, code
++ * 0x2000000680000001 (kGUARD_EXC_EXCEPTION_BEHAVIOR_ENFORCE), and the boot line has no room for the boot-arg.
++ * thid_should_crash=1 restores Apple's behaviour.
++ */
++TUNABLE(bool, thid_should_crash, "thid_should_crash", false);
+ 
+ /*
+  * Entitlement to disallow setting the exception port of task/thread unless you
 diff --git a/osfmk/kern/sched.h b/osfmk/kern/sched.h
 --- a/osfmk/kern/sched.h
 +++ b/osfmk/kern/sched.h
@@ -445,6 +463,118 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  				/* secondary can only run realtime thread */
  				if (select_outcome == IDLE_NONE) {
  					select_outcome = IDLE_SMT_PAIR_REALTIME;
+@@ -5097,6 +5135,61 @@ choose_processor_smt(
+  *	The thread must be locked.  The pset must be locked,
+  *	and the resulting pset is locked on return.
+  */
++/*
++ * hakios (popsicle, 2026-12-07): this kernel runs the SMP clutch scheduler (no Edge/AMP), so every core looks the same
++ * to it -- and the 2 prime cores (4.4 GHz) sat 12-15 % used while the interface ran on the main cores (1.67-3 GHz).
++ * The fast cores = those of the highest MPIDR cluster (Aff2) when not every core is in it. A thread at or over
++ * fast_pri (boot-arg; default BASEPRI_USER_INITIATED 37: user-initiated, user-interactive, the frontmost app, the
++ * interface daemons) takes an idle fast core first, even over its last core idle; a thread under it takes an idle
++ * other core first, so the fast ones stay free. Only idle cores are concerned: when none is idle the search below is
++ * as before. Realtime threads are left to rt_choose_processor. The thermal guard's parking (board/thermal.c) takes
++ * the prime cores out of recommended_bitmask, which every map here goes through. fast_pri=0: off.
++ */
++static TUNABLE(uint32_t, hakios_fast_pri, "fast_pri", BASEPRI_USER_INITIATED);
++static uint64_t hakios_fast_mask;               /* by cpu_id; 0: not looked yet or none */
++static uint64_t hakios_other_mask;              /* the kernel's other cores */
++static bool hakios_fast_looked;
++
++uint64_t hakios_fast_cores(void);              /* (also board/scmi_perf.c's start line) */
++uint32_t hakios_fast_cores_pri(void);
++uint32_t
++hakios_fast_cores_pri(void)
++{
++	return hakios_fast_pri;
++}
++
++uint64_t
++hakios_fast_cores(void)
++{
++	if (!hakios_fast_looked) {
++		const ml_topology_info_t *topology = ml_get_topology_info();
++		uint64_t mask = 0, all = 0;
++		uint32_t top = 0;
++
++		if (topology != NULL && topology->num_cpus > 1) {
++			for (unsigned i = 0; i < topology->num_cpus; i++) {
++				top = MAX(top, (topology->cpus[i].phys_id >> 16) & 0xff);
++			}
++			for (unsigned i = 0; i < topology->num_cpus; i++) {
++				if (topology->cpus[i].cpu_id >= 64) {
++					continue;
++				}
++				all |= 1ull << topology->cpus[i].cpu_id;
++				if (((topology->cpus[i].phys_id >> 16) & 0xff) == top) {
++					mask |= 1ull << topology->cpus[i].cpu_id;
++				}
++			}
++			if (mask == all) {
++				mask = 0;       /* one cluster: nothing is faster */
++			}
++		}
++		hakios_other_mask = mask != 0 ? all & ~mask : 0;
++		hakios_fast_mask = mask;
++		hakios_fast_looked = true;
++	}
++	return hakios_fast_mask;
++}
++
+ processor_t
+ choose_processor(
+ 	processor_set_t         starting_pset,
+@@ -5109,6 +5202,49 @@ choose_processor(
+ 
+ 	assert3u(thread->sched_pri, <=, MAXPRI);
+ 
++	/*
++	 * (12-07 perf3) Each MPIDR cluster is a pset of its own, and a thread's search starts in the pset it last ran in and
++	 * leaves it only when no core there is idle or running lower: the prime pset was reached only when the main one was
++	 * full. So the pset of the kind wanted is looked at (unlocked first, then locked), and the search goes on from the
++	 * starting pset, as before, when it has no idle core.
++	 */
++	if (hakios_fast_pri != 0 && thread->sched_pri < BASEPRI_RTQUEUES) {
++		uint64_t fast = hakios_fast_cores();
++
++		if (fast != 0) {
++			const bool high = (uint32_t)thread->sched_pri >= hakios_fast_pri;
++			const uint64_t kind = high ? fast : hakios_other_mask;
++			int first = lsb_first(kind);
++			processor_set_t want_pset = first >= 0 && processor_array[first] != PROCESSOR_NULL ?
++			    processor_array[first]->processor_set : PROCESSOR_SET_NULL;
++
++			if (want_pset != PROCESSOR_SET_NULL && (want_pset == pset ||
++			    (os_atomic_load(&want_pset->cpu_state_map[PROCESSOR_IDLE], relaxed) &
++			    os_atomic_load(&want_pset->recommended_bitmask, relaxed) & kind) != 0)) {
++				uint64_t idle;
++				int cpuid;
++
++				if (want_pset != pset) {
++					pset = change_locked_pset(pset, want_pset);
++				}
++				idle = pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask &
++				    ~pset->pending_AST_URGENT_cpu_mask & kind;
++				if (idle != 0) {
++					if (processor != PROCESSOR_NULL && processor->processor_set == pset && bit_test(idle, processor->cpu_id)) {
++						return processor;       /* its last core, idle and of the right kind */
++					}
++					cpuid = lsb_first(idle);
++					if (cpuid >= 0 && processor_array[cpuid] != PROCESSOR_NULL) {
++						return processor_array[cpuid];
++					}
++				}
++				if (pset != starting_pset) {
++					pset = change_locked_pset(pset, starting_pset);
++				}
++			}
++		}
++	}
++
+ 	/*
+ 	 * At this point, we may have a processor hint, and we may have
+ 	 * an initial starting pset. If the hint is not in the pset, or
 diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
 --- a/osfmk/kern/startup.c
 +++ b/osfmk/kern/startup.c
@@ -527,7 +657,24 @@ diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
 diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
 --- a/osfmk/kern/thread.c
 +++ b/osfmk/kern/thread.c
-@@ -3088,6 +3088,26 @@ thread_get_tag(thread_t th)
+@@ -1918,6 +1918,16 @@ kernel_thread_create(
+ 	if (debug_task & 1) {
+ 		kprintf("kernel_thread_create: thread = %p continuation = %p\n", thread, continuation);
+ 	}
++	{
++		/*
++		 * (hakios, 2026-12-07) a name until its maker gives it one: "k" and the function it starts in, unslid (`nm` of the
++		 * kernel names it). The CPU of kernel threads nobody named (5 s in 30 on a still screen) was one "(no name)".
++		 */
++		char name[24];
++
++		snprintf(name, sizeof(name), "k%llx", (unsigned long long)VM_KERNEL_UNSLIDE((vm_offset_t)continuation));
++		thread_set_thread_name(thread, name);
++	}
+ 	*new_thread = thread;
+ 
+ 	return result;
+@@ -3088,6 +3098,26 @@ thread_get_tag(thread_t th)
  	return thread_get_tag_internal(th);
  }
  
@@ -554,6 +701,30 @@ diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
  uint64_t
  thread_last_run_time(thread_t th)
  {
+diff --git a/osfmk/kern/thread_policy.c b/osfmk/kern/thread_policy.c
+--- a/osfmk/kern/thread_policy.c
++++ b/osfmk/kern/thread_policy.c
+@@ -404,6 +404,20 @@ thread_policy_set_internal(
+ 
+ 		info = (thread_time_constraint_with_priority_policy_t)policy_info;
+ 
++		/*
++		 * hakios (12-04): the audio server asks for computation = the whole IO cycle. Safari's video
++		 * playback sets an 85 ms cycle (4096 frames at 48 kHz), over the 50 ms max_rt_quantum: refused,
++		 * the IO thread never ran and every audio queue start failed with -66681 (no sound, video stuck).
++		 * Clamp to the maximum instead, as the computation < constraint/2 case below already does.
++		 */
++		if (info->computation > max_rt_quantum && info->constraint >= info->computation) {
++			static int hakios_rt_clamp_logged;
++			if (hakios_rt_clamp_logged++ < 4) {
++				printf("hakios: rt computation %u clamped to %u (constraint %u, period %u)\n",
++				    info->computation, max_rt_quantum, info->constraint, info->period);
++			}
++			info->computation = max_rt_quantum;
++		}
+ 
+ 		if (info->constraint < info->computation ||
+ 		    info->computation > max_rt_quantum ||
 diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
 --- a/osfmk/kern/work_interval.c
 +++ b/osfmk/kern/work_interval.c
@@ -588,3 +759,21 @@ diff --git a/osfmk/kern/work_interval.h b/osfmk/kern/work_interval.h
  extern kern_return_t
  kern_work_interval_set_workload_id(mach_port_name_t port_name,
      struct kern_work_interval_workload_id_args *workload_id_args);
+diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
+--- a/osfmk/kern/zalloc.c
++++ b/osfmk/kern/zalloc.c
+@@ -172,7 +172,13 @@ ZONE_DEFINE_TYPE(percpu_u64_zone, "percpu.64", uint64_t,
+ #define ZONE_MAP_VA_SIZE        (128ULL << 30)
+ #else
+ #define ZONE_MAP_MAX            (8ULL << 30)
+-#define ZONE_MAP_VA_SIZE        (24ULL << 30)
++/*
++ * hakios (popsicle, 2026-11-22): 12 GB, not 24. The rest of the kernel's address space is shared by the DATA
++ * ranges, where every ramfs page of /private/var and every GPU buffer lives: 553 MB each with 24 GB of zones, and
++ * ramfs's kmem_alloc was refused (KERN_NO_SPACE) with 200 MB of pages free -> SIGBUS on page-in, SpringBoard in a
++ * respring loop. The iOS 16.5 port had the same and the same fix (16 -> 10 GB).
++ */
++#define ZONE_MAP_VA_SIZE        (12ULL << 30)
+ #endif
+ 
+ __enum_closed_decl(zm_len_t, uint16_t, {

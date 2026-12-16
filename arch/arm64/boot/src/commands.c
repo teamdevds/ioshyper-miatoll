@@ -49,6 +49,21 @@ fb_command(char *cmd)
 			} else {
 				fb_reply("OKAY", "");
 			}
+		} else if (starts_with(cmd, "oem peek ") && !busy) {
+			/* (popsicle, 2026-11-23) "oem peek OFFSET COUNT" (hex): the UFS host controller's registers, read only */
+			const char *c = cmd + 9;
+			uint64_t off, n;
+
+			if (PLAT == NULL || PLAT->ufs == 0 || !number_given(&c, 16, &off) || !number_given(&c, 16, &n) || *c != 0 ||
+			    (off & 3) || n == 0 || n > 64 || off >= 0x3000 || off + 4 * n > 0x3000) {
+				fb_reply("FAIL", "oem peek OFFSET COUNT: hex, word-aligned, inside the UFS controller's 0x3000");
+				return;
+			}
+			for (uint64_t i = 0; i < n; i++) {
+				uint32_t v = *(volatile uint32_t *)(uintptr_t)(PLAT->ufs + off + 4 * i);
+				print("peek: ufs+%x = %x\n", off + 4 * i, (uint64_t)v);
+			}
+			fb_reply("OKAY", "");
 		} else if (starts_with(cmd, "oem read ") && !busy) {
 			/*
 			 * "oem read NAME OFFSET LENGTH" (hex; whole blocks, at most 2 MB): that part of a GPT
@@ -201,19 +216,26 @@ fb_command(char *cmd)
 				got += (uint64_t)r;
 				host_last_cmd = READ_SYSREG(CNTVCT_EL0);        /* (a host sending is a host there: the watchdog is petted) */
 			}
-			if (!to_ramdisk && (got != total || patch_data != NULL)) {
-				/* the payload's area holds no payload now -- part of one, or the patch's bytes: "oem run" says so */
+			if (!to_ramdisk && got != total) {
+				/* the payload's area holds no payload now -- part of one: "oem run" says so */
 				((struct payload_header *)PAYLOAD_BASE)->magic = 0;
 			}
 			if (got == total && patch_data != NULL) {
 				efi_block_io *data = patch_data;
+				int written = dsu_write(data, dsu_patch_offset, dest, total);
 
-				if (!dsu_write(data, dsu_patch_offset, dest, total)) {
+				if (written && resident_rd_size >= dsu_patch_offset + total) {
+					memcpy((uint8_t *)(win_base + RESIDENT_RD_OFFSET + dsu_patch_offset), dest, total);
+				}
+				/*
+				 * (popsicle 2026-11-27) the marker is cleared only after the write: the payload header's magic IS the
+				 * patch's first 4 bytes (dest = PAYLOAD_BASE), and clearing it before wrote them as zeros -- read back
+				 * "the same" -- into every patched piece.
+				 */
+				((struct payload_header *)PAYLOAD_BASE)->magic = 0;
+				if (!written) {
 					fb_reply("FAIL", "patch not written (oem log)");
 					return;
-				}
-				if (resident_rd_size >= dsu_patch_offset + total) {
-					memcpy((uint8_t *)(win_base + RESIDENT_RD_OFFSET + dsu_patch_offset), dest, total);
 				}
 				fb_reply("OKAY", "");
 				return;

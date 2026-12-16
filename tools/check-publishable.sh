@@ -51,6 +51,10 @@ tr '\0' '\n' < "$list" | grep -i "hac[k]ios" | while read -r f; do echo "old nam
 for f in $(scan -lIE "0x[0-9a-f]{2}, 0x[0-9a-f]{2}, 0x[0-9a-f]{2}, 0x[0-9a-f]{2}, 0x"); do
 	n=$(grep -cE "0x[0-9a-f]{2}, 0x[0-9a-f]{2}, 0x[0-9a-f]{2}, 0x[0-9a-f]{2}, 0x" "$f")
 	case "$f" in ./components/metal/plugin/tests/fixtures/*_bc.hpp) continue ;; esac
+	# (ios-hyper) not firmware: the cameras' sensor settings as HyperOS sends them when it opens each camera (I2C
+	# register writes, traced 2026-11-12), the IPA filter rules HyperOS sends the modem (QMI), and the camera's
+	# picture processor compiled from our own components/camera/src/gpu_isp_kernel.c
+	case "$f" in ./drivers/board/camera_sm8850_*.h|./drivers/board/ipa_filter_android.h|./components/camera/src/gisp_metallib.h) continue ;; esac
 	[ "$n" -gt 64 ] && say "byte array ($n rows): $f"
 done
 [ $bad = 0 ] && echo "nothing found"

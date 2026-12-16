@@ -27,6 +27,7 @@
  * path (the log says why); everything else goes on without it.
  */
 bool hakios_ipa_data_setup(void);
+bool hakios_ipa_data_setup55(void);       /* (popsicle) IPA v5.5, board/ipa.c */
 bool hakios_ipa_data_ready(void);
 /*
  * The data path no more (the modem driver's, before it votes the IPA's clock off): nothing is sent or polled after this,
@@ -42,6 +43,7 @@ bool hakios_ipa_transmit(uint8_t mux, const void *packet, size_t length);
 unsigned hakios_ipa_poll(void (*receive)(uint8_t mux, const uint8_t *packet, size_t length));
 /* What has gone through, for the log. */
 void hakios_ipa_status(char *to, size_t size);
+void hakios_ipa_rings(char *to, size_t size);   /* (12-04) the modem rings: ours + the GSI context words */
 /* The IPA endpoints of this processor's data path to and from the modem (for QMI DPM Open Port). */
 void hakios_ipa_modem_endpoints(uint32_t *to_modem, uint32_t *from_modem);
 

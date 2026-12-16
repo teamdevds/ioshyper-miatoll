@@ -51,6 +51,8 @@
 #include <miscfs/fifofs/fifo.h>          /* (after sys/vnode_internal.h: it needs vfs_context_t) */
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>
+#include <kern/clock.h>
+#include <pexpert/pexpert.h>
 
 #define RAMFS_MAX_NAME          255
 #define RAMFS_MAX_XATTR         (16u * 1024 * 1024)  /* of a node's extended attributes together, names and values */
@@ -121,6 +123,10 @@ struct ramfs_node {
 
 	TAILQ_HEAD(, ramfs_xattr) rn_xattrs;
 	size_t              rn_xattr_bytes;     /* their names and values: charged to the mount's pages */
+
+	/* (flash mounts) on rm_changed: changed since the last commit, so the next one writes its record */
+	TAILQ_ENTRY(ramfs_node) rn_clink;
+	bool                rn_changed;
 };
 #define RAMFS_N_CREATING        0x1         /* a thread is in vnode_create() for this node */
 #define RAMFS_N_WANTED          0x2         /* somebody sleeps on the node */
@@ -136,7 +142,20 @@ struct ramfs_mount {
 	uint64_t            rm_max_pages;
 	uint64_t            rm_alloc_failures;
 	struct ramfs_node **rm_hash;            /* every node by its number, for vfs_vget */
+	struct ramfs_flash *rm_flash;           /* (popsicle) kept on a block device: ramfs_flash.h; NULL in memory only */
+	bool                rm_dirty;           /* something changed since the last commit */
+	uint64_t            rm_fdirty;          /* file pages in memory, all newer than their blocks (flash mounts) */
+	TAILQ_HEAD(, ramfs_node) rm_changed;    /* the nodes changed since the last commit (ramfs_mark) */
+	uint64_t            rm_nchanged;
 };
+
+struct ramfs_flash;
+#define RAMFS_BLKS(node)        ((uint64_t *)((node)->rn_pages + (node)->rn_nslots))
+static inline uint64_t ramfs_slot_size(struct ramfs_mount *rm);
+static void **ramfs_slots_new(struct ramfs_mount *rm, uint64_t n, zalloc_flags_t flags);
+static void ramfs_slots_del(struct ramfs_mount *rm, void **slots, uint64_t n);
+static void ramfs_slots_copy(struct ramfs_mount *rm, void **to, uint64_t ton, struct ramfs_node *node, uint64_t count);
+static void rf_unref(struct ramfs_flash *f, uint64_t b);
 
 #define RAMFS_HASH_SIZE         4096u       /* chains, a power of two */
 
@@ -154,6 +173,35 @@ extern int(**ramfs_fifoop_p)(void *);
 
 /* ------------------------------------------------------------------------ */
 /* Nodes                                                                    */
+
+/*
+ * (2026-12-15) Something of the node that a commit writes has changed (its attributes, extended attributes,
+ * entries, size, pages or their blocks): on the mount's list, whose records the next commit writes. A commit
+ * that writes only these (ramfs_flash.h, "a delta") is what keeps a commit of a few changed files from writing
+ * every node there is. The mount lock is held.
+ */
+static void
+ramfs_mark(struct ramfs_node *node)
+{
+	struct ramfs_mount *rm = node->rn_mount;
+
+	rm->rm_dirty = true;
+	if (!node->rn_changed) {
+		TAILQ_INSERT_TAIL(&rm->rm_changed, node, rn_clink);
+		node->rn_changed = true;
+		rm->rm_nchanged++;
+	}
+}
+
+static void
+ramfs_unmark(struct ramfs_node *node)
+{
+	if (node->rn_changed) {
+		TAILQ_REMOVE(&node->rn_mount->rm_changed, node, rn_clink);
+		node->rn_changed = false;
+		node->rn_mount->rm_nchanged--;
+	}
+}
 
 static struct ramfs_node *
 ramfs_node_alloc(struct ramfs_mount *rm, enum vtype type, struct vnode_attr *vap)
@@ -176,6 +224,11 @@ ramfs_node_alloc(struct ramfs_mount *rm, enum vtype type, struct vnode_attr *vap
 	TAILQ_INIT(&node->rn_entries);
 	TAILQ_INIT(&node->rn_xattrs);
 	lck_rw_init(&node->rn_io_lock, &ramfs_lck_grp, LCK_ATTR_NULL);
+	/*
+	 * (not marked here: ramfs_make allocates before it takes the mount lock, and the changed list is the lock's --
+	 * marked there unlocked, two creations at once, or one during a commit, corrupted the list: "corrupt list around
+	 * element" in ramfs_free_pages, 2026-12-15. Whoever names the node marks it, under the lock.)
+	 */
 
 	if (vap != NULL) {
 		if (VATTR_IS_ACTIVE(vap, va_mode)) {
@@ -342,7 +395,7 @@ static bool
 ramfs_slots_fit(struct ramfs_mount *rm, uint64_t had, uint64_t slots)
 {
 	uint64_t now = ramfs_slot_pages(rm->rm_slot_bytes);
-	uint64_t then = ramfs_slot_pages(rm->rm_slot_bytes - had * sizeof(void *) + slots * sizeof(void *));
+	uint64_t then = ramfs_slot_pages(rm->rm_slot_bytes - had * ramfs_slot_size(rm) + slots * ramfs_slot_size(rm));
 
 	return then <= now || rm->rm_pages + (then - now) <= rm->rm_max_pages;
 }
@@ -352,7 +405,7 @@ ramfs_slots_charge(struct ramfs_mount *rm, uint64_t had, uint64_t slots)
 {
 	uint64_t now = ramfs_slot_pages(rm->rm_slot_bytes);
 
-	rm->rm_slot_bytes = rm->rm_slot_bytes - had * sizeof(void *) + slots * sizeof(void *);
+	rm->rm_slot_bytes = rm->rm_slot_bytes - had * ramfs_slot_size(rm) + slots * ramfs_slot_size(rm);
 	rm->rm_pages = rm->rm_pages - now + ramfs_slot_pages(rm->rm_slot_bytes);
 }
 
@@ -376,7 +429,7 @@ ramfs_reserve_slots(struct ramfs_mount *rm, struct ramfs_node *node, uint64_t in
 		}
 		for (want = have ? have : 4; want <= index; want *= 2) {
 		}
-		slots = kalloc_type(void *, want, Z_WAITOK | Z_ZERO);
+		slots = ramfs_slots_new(rm, want, Z_WAITOK);
 		if (slots == NULL) {
 			return;
 		}
@@ -384,14 +437,14 @@ ramfs_reserve_slots(struct ramfs_mount *rm, struct ramfs_node *node, uint64_t in
 		if (node->rn_nslots == have && !ramfs_slots_fit(rm, have, want)) {
 			/* (no room for it: ramfs_store finds the same and says ENOSPC) */
 			lck_mtx_unlock(&rm->rm_lock);
-			kfree_type(void *, want, slots);
+			ramfs_slots_del(rm, slots, want);
 			return;
 		}
 		if (node->rn_nslots == have) {
 			ramfs_slots_charge(rm, have, want);
 			if (node->rn_pages != NULL) {
-				memcpy(slots, node->rn_pages, have * sizeof(void *));
-				kfree_type(void *, have, node->rn_pages);
+				ramfs_slots_copy(rm, slots, want, node, have);
+				ramfs_slots_del(rm, node->rn_pages, have);
 			}
 			node->rn_pages = slots;
 			node->rn_nslots = want;
@@ -401,7 +454,7 @@ ramfs_reserve_slots(struct ramfs_mount *rm, struct ramfs_node *node, uint64_t in
 		if (slots == NULL) {
 			return;
 		}
-		kfree_type(void *, want, slots);        /* it grew meanwhile: look again */
+		ramfs_slots_del(rm, slots, want);       /* it grew meanwhile: look again */
 	}
 }
 
@@ -409,13 +462,25 @@ ramfs_reserve_slots(struct ramfs_mount *rm, struct ramfs_node *node, uint64_t in
 static void
 ramfs_free_pages(struct ramfs_node *node, uint64_t from)
 {
+	struct ramfs_mount *rm = node->rn_mount;
+
+	if (from < node->rn_nslots) {
+		ramfs_mark(node);
+	}
 	for (uint64_t i = from; i < node->rn_nslots; i++) {
 		if (node->rn_pages[i] != NULL) {
 			ramfs_page_free(node->rn_pages[i]);
 			node->rn_pages[i] = NULL;
 			node->rn_nalloc--;
-			node->rn_mount->rm_pages--;
+			rm->rm_pages--;
+			if (rm->rm_flash != NULL) {
+				rm->rm_fdirty--;
+			}
 			os_atomic_dec(&ramfs_pages_in_use, relaxed);
+		}
+		if (rm->rm_flash != NULL && RAMFS_BLKS(node)[i] != 0) {
+			rf_unref(rm->rm_flash, RAMFS_BLKS(node)[i]);   /* (free once the next commit is down) */
+			RAMFS_BLKS(node)[i] = 0;
 		}
 	}
 }
@@ -489,13 +554,14 @@ ramfs_node_free(struct ramfs_node *node)
 	node->rn_mount->rm_pages -= ramfs_xattr_pages(node->rn_xattr_bytes);
 	ramfs_free_pages(node, 0);
 	if (node->rn_pages != NULL) {
-		kfree_type(void *, node->rn_nslots, node->rn_pages);
+		ramfs_slots_del(node->rn_mount, node->rn_pages, node->rn_nslots);
 		ramfs_slots_charge(node->rn_mount, node->rn_nslots, 0);
 	}
 	if (node->rn_target != NULL) {
 		kfree_data(node->rn_target, node->rn_size + 1);
 	}
 	node->rn_mount->rm_nodes--;
+	ramfs_unmark(node);                     /* (last: freeing its pages above marked it) */
 	lck_rw_destroy(&node->rn_io_lock, &ramfs_lck_grp);
 	kfree_type(struct ramfs_node, node);
 }
@@ -507,6 +573,7 @@ ramfs_touch(struct ramfs_node *node, bool modified)
 
 	nanotime(&now);
 	node->rn_ctime = now;
+	ramfs_mark(node);                       /* (a flash mount commits it) */
 	if (modified) {
 		node->rn_mtime = now;
 	}
@@ -562,6 +629,8 @@ ramfs_dir_remove(struct ramfs_node *dir, struct ramfs_dirent *de)
 	ramfs_touch(dir, true);
 	ramfs_dirent_free(de);
 }
+
+#include "ramfs_flash.h"                 /* (popsicle) ramfs kept on a block device */
 
 /*
  * Get the vnode of a node that is known to exist (it was just found in a
@@ -668,7 +737,7 @@ ramfs_grow_slots(struct ramfs_node *node, uint64_t index, bool can_wait)
 	if (can_wait) {
 		lck_mtx_unlock(&rm->rm_lock);
 	}
-	slots = kalloc_type(void *, want, (can_wait ? Z_WAITOK : Z_NOWAIT) | Z_ZERO);
+	slots = ramfs_slots_new(rm, want, can_wait ? Z_WAITOK : Z_NOWAIT);
 	if (can_wait) {
 		lck_mtx_lock(&rm->rm_lock);
 	}
@@ -680,17 +749,17 @@ ramfs_grow_slots(struct ramfs_node *node, uint64_t index, bool can_wait)
 	/* Another writer may have grown the table while the lock was dropped.
 	 * The vnode keeps the node alive; copy the current table, never a snapshot. */
 	if (index < node->rn_nslots) {
-		kfree_type(void *, want, slots);
+		ramfs_slots_del(rm, slots, want);
 		return 0;
 	}
 	if (!ramfs_slots_fit(rm, node->rn_nslots, want)) {
-		kfree_type(void *, want, slots);        /* (the room was taken meanwhile) */
+		ramfs_slots_del(rm, slots, want);       /* (the room was taken meanwhile) */
 		return ENOSPC;
 	}
 	ramfs_slots_charge(rm, node->rn_nslots, want);
 	if (node->rn_pages != NULL) {
-		memcpy(slots, node->rn_pages, node->rn_nslots * sizeof(void *));
-		kfree_type(void *, node->rn_nslots, node->rn_pages);
+		ramfs_slots_copy(rm, slots, want, node, node->rn_nslots);
+		ramfs_slots_del(rm, node->rn_pages, node->rn_nslots);
 	}
 	node->rn_pages = slots;
 	node->rn_nslots = want;
@@ -721,21 +790,21 @@ ramfs_shrink_slots(struct ramfs_node *node)
 			return;
 		}
 		lck_mtx_unlock(&rm->rm_lock);
-		slots = kalloc_type(void *, want, Z_WAITOK | Z_ZERO);
+		slots = ramfs_slots_new(rm, want, Z_WAITOK);
 		lck_mtx_lock(&rm->rm_lock);
 		if (slots == NULL || node->rn_nslots != have) {
 			/* (no memory for the smaller one: the big one stays, still charged) */
 			if (slots != NULL) {
-				kfree_type(void *, want, slots);
+				ramfs_slots_del(rm, slots, want);
 			}
 			return;
 		}
-		/* (the slots past `need` are empty: ramfs_resize freed their pages) */
-		memcpy(slots, node->rn_pages, want * sizeof(void *));
+		/* (the slots past `need` are empty: ramfs_resize freed their pages and blocks) */
+		ramfs_slots_copy(rm, slots, want, node, want);
 	} else {
 		want = 0;
 	}
-	kfree_type(void *, have, node->rn_pages);
+	ramfs_slots_del(rm, node->rn_pages, have);
 	node->rn_pages = slots;
 	node->rn_nslots = want;
 	ramfs_slots_charge(rm, have, want);
@@ -757,6 +826,9 @@ ramfs_store(struct ramfs_node *node, uint64_t off, const void *src, size_t len, 
 		return error;
 	}
 	if (node->rn_pages[index] == NULL) {
+		if (rm->rm_flash != NULL && *spare != NULL && !ramfs_flash_room(rm, 1)) {
+			return ENOSPC;                  /* (the device is full: no block for the page at the next commit) */
+		}
 		if (*spare == NULL || rm->rm_pages >= rm->rm_max_pages) {
 			/* Count every failure without flooding the console under pressure. */
 			uint64_t failures = ++rm->rm_alloc_failures;
@@ -766,16 +838,26 @@ ramfs_store(struct ramfs_node *node, uint64_t off, const void *src, size_t len, 
 			}
 			return ENOSPC;
 		}
+		if (rm->rm_flash != NULL && RAMFS_BLKS(node)[index] != 0 && len < PAGE_SIZE) {
+			/* part of a page that is on the device: the rest of it from there first */
+			if (rf_io(rm->rm_flash, RAMFS_BLKS(node)[index], *spare, false) != 0) {
+				return EIO;
+			}
+		}
 		node->rn_pages[index] = *spare;
 		*spare = NULL;
 		node->rn_nalloc++;
 		rm->rm_pages++;
+		if (rm->rm_flash != NULL) {
+			rm->rm_fdirty++;
+		}
 		os_atomic_inc(&ramfs_pages_in_use, relaxed);
 	}
 	memcpy((char *)node->rn_pages[index] + (off & PAGE_MASK), src, len);
 	if (off + len > node->rn_size) {
 		node->rn_size = off + len;
 	}
+	ramfs_mark(node);
 	return 0;
 }
 
@@ -787,6 +869,8 @@ ramfs_fetch(struct ramfs_node *node, uint64_t off, void *dst, size_t len)
 
 	if (index < node->rn_nslots && node->rn_pages[index] != NULL) {
 		memcpy(dst, (char *)node->rn_pages[index] + (off & PAGE_MASK), len);
+	} else if (index < node->rn_nslots && node->rn_mount->rm_flash != NULL && RAMFS_BLKS(node)[index] != 0) {
+		ramfs_flash_fetch(node->rn_mount, RAMFS_BLKS(node)[index], off, dst, len);
 	} else {
 		bzero(dst, len);
 	}
@@ -802,6 +886,9 @@ ramfs_resize(struct ramfs_node *node, uint64_t size)
 		ramfs_free_pages(node, keep);
 		if ((size & PAGE_MASK) != 0 && keep - 1 < node->rn_nslots && node->rn_pages[keep - 1] != NULL) {
 			bzero((char *)node->rn_pages[keep - 1] + (size & PAGE_MASK), PAGE_SIZE - (size & PAGE_MASK));
+		} else if ((size & PAGE_MASK) != 0 && keep - 1 < node->rn_nslots && node->rn_mount->rm_flash != NULL &&
+		    RAMFS_BLKS(node)[keep - 1] != 0) {
+			ramfs_flash_cut(node->rn_mount, node, keep - 1, (size_t)(size & PAGE_MASK));
 		}
 	}
 	node->rn_size = size;
@@ -955,6 +1042,7 @@ ramfs_make(vnode_t dvp, vnode_t *vpp, struct componentname *cnp, struct vnode_at
 	}
 	node->rn_ino = rm->rm_next_ino++;
 	ramfs_hash_insert(rm, node);
+	ramfs_mark(node);                       /* (new: its record is the next commit's; the lock is held) */
 	if (type == VDIR) {
 		node->rn_nlink = 2;
 		node->rn_parent = dir;
@@ -1458,6 +1546,7 @@ ramfs_setattr(struct vnop_setattr_args *ap)
 	if (VATTR_IS_ACTIVE(vap, va_change_time)) {
 		node->rn_ctime = vap->va_change_time;
 		VATTR_SET_SUPPORTED(vap, va_change_time);
+		ramfs_mark(node);
 	} else {
 		ramfs_touch(node, false);
 	}
@@ -1556,6 +1645,9 @@ ramfs_write(struct vnop_write_args *ap)
 		error = uiomove(bounce, (int)len, uio);
 		if (error) {
 			break;
+		}
+		if (rm->rm_flash != NULL && rm->rm_fdirty >= rm->rm_flash->dirty_max) {
+			(void)ramfs_flash_commit(rm, "dirty pages");   /* (the node's I/O lock is taken before the mount lock) */
 		}
 		uint64_t index = off / PAGE_SIZE;
 		lck_mtx_lock(&rm->rm_lock);
@@ -2215,10 +2307,11 @@ const struct vnodeopv_desc ramfs_fifoop_opv_desc = {
 
 /* mount(2) with no arguments: an empty filesystem appears. */
 static int
-ramfs_mount(mount_t mp, __unused vnode_t devvp, __unused user_addr_t data, __unused vfs_context_t ctx)
+ramfs_mount(mount_t mp, __unused vnode_t devvp, user_addr_t data, __unused vfs_context_t ctx)
 {
 	struct ramfs_mount *rm;
 	struct vfsstatfs *sp;
+	char opt[32] = "", *flash = NULL;
 
 	if (vfs_isupdate(mp)) {
 		return 0;
@@ -2236,12 +2329,43 @@ ramfs_mount(mount_t mp, __unused vnode_t devvp, __unused user_addr_t data, __unu
 	rm->rm_max_pages = (max_mem / 2) / PAGE_SIZE;
 
 	rm->rm_hash = kalloc_type(struct ramfs_node *, RAMFS_HASH_SIZE, Z_WAITOK | Z_ZERO | Z_NOFAIL);
+	TAILQ_INIT(&rm->rm_changed);
 	rm->rm_root = ramfs_node_alloc(rm, VDIR, NULL);
 	rm->rm_root->rn_ino = RAMFS_ROOT_INO;
 	ramfs_hash_insert(rm, rm->rm_root);
+	ramfs_mark(rm->rm_root);                /* (nothing else runs on the mount yet) */
 	rm->rm_root->rn_nlink = 2;
 	rm->rm_root->rn_parent = rm->rm_root;
 	rm->rm_nodes = 1;
+
+	/*
+	 * (popsicle) on a block device: mount(2) data "flash=DEVICE", or boot-arg var_flash=DEVICE for /private/var
+	 * (ramfs_flash.h). Its pages in memory are only the dirty ones, so a quarter of memory for them at most.
+	 */
+	if (data != USER_ADDR_NULL) {
+		size_t got = 0;
+
+		if (copyinstr(data, opt, sizeof(opt), &got) == 0 && strncmp(opt, "flash=", 6) == 0) {
+			flash = opt + 6;
+		}
+	}
+	if (flash == NULL && strcmp(vfs_statfs(mp)->f_mntonname, "/private/var") == 0 &&
+	    PE_parse_boot_arg_str("var_flash", opt, sizeof(opt)) && opt[0] != '\0' && strcmp(opt, "0") != 0) {
+		flash = opt;
+	}
+	if (flash != NULL) {
+		int error;
+
+		rm->rm_max_pages = (max_mem / 4) / PAGE_SIZE;
+		error = ramfs_flash_open(rm, flash);
+		if (error) {
+			ramfs_node_free(rm->rm_root);
+			lck_mtx_destroy(&rm->rm_lock, &ramfs_lck_grp);
+			kfree_type(struct ramfs_node *, RAMFS_HASH_SIZE, rm->rm_hash);
+			kfree_type(struct ramfs_mount, rm);
+			return error;
+		}
+	}
 
 	vfs_setfsprivate(mp, rm);
 	vfs_setlocklocal(mp);
@@ -2259,6 +2383,13 @@ ramfs_mount(mount_t mp, __unused vnode_t devvp, __unused user_addr_t data, __unu
 	sp->f_files = rm->rm_max_pages;
 	sp->f_ffree = rm->rm_max_pages - 1;
 	strlcpy(sp->f_mntfromname, "ramfs", sizeof(sp->f_mntfromname));
+	if (rm->rm_flash != NULL) {
+		sp->f_blocks = rm->rm_flash->nblocks + rm->rm_flash->shown_extra;
+		sp->f_bused = rm->rm_flash->used + rm->rm_flash->shown_extra;
+		sp->f_bfree = sp->f_bavail = sp->f_blocks - sp->f_bused;
+		sp->f_files = rm->rm_flash->nblocks;
+		sp->f_ffree = rm->rm_flash->nblocks - rm->rm_nodes;
+	}
 	return 0;
 }
 
@@ -2291,10 +2422,16 @@ ramfs_unmount(mount_t mp, int mntflags, __unused vfs_context_t ctx)
 	if (error) {
 		return error;
 	}
+	if (rm->rm_flash != NULL) {
+		ramfs_flash_close(rm);          /* (a last commit) */
+	}
 	lck_mtx_lock(&rm->rm_lock);
 	ramfs_free_tree(rm->rm_root);
 	ramfs_node_free(rm->rm_root);
 	lck_mtx_unlock(&rm->rm_lock);
+	if (rm->rm_flash != NULL) {
+		ramfs_flash_free(rm);
+	}
 
 	vfs_setfsprivate(mp, NULL);
 	lck_mtx_destroy(&rm->rm_lock, &ramfs_lck_grp);
@@ -2345,20 +2482,27 @@ ramfs_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ctx)
 	struct ramfs_mount *rm = RAMFS_MP(mp);
 	uint64_t used, nodes;
 
+	uint64_t total = rm->rm_max_pages;
+
 	lck_mtx_lock(&rm->rm_lock);
 	used = rm->rm_pages;
 	nodes = rm->rm_nodes;
+	if (rm->rm_flash != NULL) {
+		/* (popsicle) the device's blocks: in use, and the dirty pages a commit gives blocks to */
+		total = rm->rm_flash->nblocks + rm->rm_flash->shown_extra;
+		used = MIN(rm->rm_flash->used + rm->rm_fdirty + rm->rm_flash->shown_extra, total);
+	}
 	lck_mtx_unlock(&rm->rm_lock);
 
 	VFSATTR_RETURN(fsap, f_objcount, nodes);
 	VFSATTR_RETURN(fsap, f_bsize, PAGE_SIZE);
 	VFSATTR_RETURN(fsap, f_iosize, PAGE_SIZE);
-	VFSATTR_RETURN(fsap, f_blocks, rm->rm_max_pages);
-	VFSATTR_RETURN(fsap, f_bfree, rm->rm_max_pages - MIN(used, rm->rm_max_pages));
-	VFSATTR_RETURN(fsap, f_bavail, rm->rm_max_pages - MIN(used, rm->rm_max_pages));
+	VFSATTR_RETURN(fsap, f_blocks, total);
+	VFSATTR_RETURN(fsap, f_bfree, total - MIN(used, total));
+	VFSATTR_RETURN(fsap, f_bavail, total - MIN(used, total));
 	VFSATTR_RETURN(fsap, f_bused, used);
-	VFSATTR_RETURN(fsap, f_files, rm->rm_max_pages);
-	VFSATTR_RETURN(fsap, f_ffree, rm->rm_max_pages - MIN(nodes, rm->rm_max_pages));
+	VFSATTR_RETURN(fsap, f_files, total);
+	VFSATTR_RETURN(fsap, f_ffree, total - MIN(nodes, total));
 
 	if (VFSATTR_IS_ACTIVE(fsap, f_capabilities)) {
 		vol_capabilities_attr_t *cap = &fsap->f_capabilities;
@@ -2431,7 +2575,7 @@ ramfs_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ctx)
 	 */
 	VFSATTR_RETURN(fsap, f_filecount, nodes);
 	VFSATTR_RETURN(fsap, f_dircount, 0);
-	VFSATTR_RETURN(fsap, f_maxobjcount, rm->rm_max_pages);
+	VFSATTR_RETURN(fsap, f_maxobjcount, total);
 	VFSATTR_RETURN(fsap, f_owner, 0);
 	VFSATTR_RETURN(fsap, f_fssubtype, 0);
 	VFSATTR_RETURN(fsap, f_signature, 0x4244);              /* 'BD', what the VFS layer defaults to */
@@ -2525,8 +2669,13 @@ ramfs_fstypename_shown(mount_t mp, char *name)
 }
 
 static int
-ramfs_sync(__unused mount_t mp, __unused int waitfor, __unused vfs_context_t ctx)
+ramfs_sync(mount_t mp, __unused int waitfor, __unused vfs_context_t ctx)
 {
+	struct ramfs_mount *rm = RAMFS_MP(mp);
+
+	if (rm != NULL && rm->rm_flash != NULL) {
+		return ramfs_flash_commit(rm, "sync");
+	}
 	return 0;
 }
 

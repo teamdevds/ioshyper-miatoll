@@ -69,6 +69,17 @@ for header in debug.h mach_assert.h mach_ldebug.h mach/clock.h mach/clock_priv.h
 done
 [ -z "$driverkit" ] || ln -s "$(cd "$driverkit" && pwd)" "$gen/DriverKit"
 focaltech_stub > "$gen/focaltech_fw.h"  # (found only where the tree has none: kernel/build.sh makes the same)
+# (ios-hyper) the audio DSP's graphs, made from the user's own phone at build time (tools/ios-hyper/phone/
+# arrange-phone-files.py) and never in the repository: stand-ins with their names and types, no data (found
+# only where the tree has none, as above)
+for graph in "sm8850_adsp_graph.h spk" "sm8850_adsp_graph_rec.h rec" "sm8850_adsp_voice.h vrx vtx"; do
+	read -r header names <<< "$graph"
+	for g in $names; do
+		printf 'static const uint32_t adsp_%s_graph_open[1] = { 0 };\n' "$g"
+		printf 'static const uint32_t adsp_%s_graph_cfg[1] = { 0 };\n' "$g"
+		printf 'static const struct { uint32_t subgraph, to, at, words; } adsp_%s_graph_parts[1] = { { 0, 0, 0, 0 } };\n' "$g"
+	done > "$gen/$header"
+done
 # ... and the board table and the kernel's configuration (tools/gen_headers.py), for the device packages that are there (a kernel directory without the
 # repository's tools around it, as the tests make one, has no boards to compile)
 if [ -x "$KERNEL_DIR/../tools/gen_headers.py" ]; then

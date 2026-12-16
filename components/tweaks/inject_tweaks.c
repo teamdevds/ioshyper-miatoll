@@ -389,10 +389,41 @@ load_the_tweaks(void)
 			if (!wanted_here(plist, name, who)) {
 				continue;
 			}
+			/*
+			 * (12-11, owner) never opened, even when installed again: PanoramicView (+ its Keyboard part) made SpringBoard
+			 * recurse forever in the app switcher (the respring), Speedster made the Dynamic Island bounce at every lock
+			 * screen. tweaks-install.sh also purges their packages at boot (/hakios/share/tweaks/removed).
+			 */
+			static const char *const refused[] = { "Speedster.plist", "PanoramicView.plist", "PanoramicViewKeyboard.plist" };
+			bool no = false;
+			for (unsigned r = 0; r < sizeof(refused) / sizeof(refused[0]); r++) {
+				no = no || strcmp(entry->d_name, refused[r]) == 0;
+			}
+			if (no) {
+				say("hakios: tweaks: %s: not opened (removed by the owner)\n", dylib);
+				continue;
+			}
 			tried++;
 			if (dlopen(dylib, RTLD_NOW | RTLD_GLOBAL) != NULL) {
+				/*
+				 * (12-11: SpringBoard's respring in the app switcher = endless recursion at 0x1004d77e8 <-> 0x1004d7d08,
+				 * in an image the kernel does not name -- a tweak's) where it was loaded, to name a crash's frames:
+				 * "hakios: tweaks: PATH at 0xBASE"
+				 */
+				const char *base_name = strrchr(dylib, '/');
+				const struct mach_header *at = NULL;
+
+				base_name = base_name != NULL ? base_name + 1 : dylib;
+				for (uint32_t i = _dyld_image_count(); i > 0 && at == NULL; i--) {
+					const char *image = _dyld_get_image_name(i - 1);
+					const char *tail = image != NULL ? strrchr(image, '/') : NULL;
+
+					if (tail != NULL && strcmp(tail + 1, base_name) == 0) {
+						at = _dyld_get_image_header(i - 1);
+					}
+				}
 				opened++;
-				say("hakios: tweaks: %s\n", dylib);
+				say("hakios: tweaks: %s at %p\n", dylib, (const void *)at);
 			} else {
 				say("hakios: tweaks: %s: %s\n", dylib, dlerror());
 			}

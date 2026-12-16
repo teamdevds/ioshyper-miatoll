@@ -45,11 +45,20 @@ void hakios_input_init(void);          /* /dev/hakios-touch */
 void hakios_virtio_input_init(void);   /* boot-arg virtio_input=1: QEMU's virtio pointer and keyboard */
 void hakios_rpmh_lock(void);          /* APPS DRV2/TCS0 transaction; thread context only */
 void hakios_rpmh_unlock(void);
+void hakios_sm8850_adsp_init(void);          /* adsp=1: the SM8850 audio DSP (popsicle) */
+void hakios_sm8850_adsp_mpss_start(void);   /* mpss=1 / cell=1: the modem (feature modem-sm8850, popsicle) */
+void hakios_gen8_init(void);            /* gpu=1 / gpu8=N: the Adreno 840v2 (feature gpu-gen8, popsicle) */
+void hakios_synaptics_init(void);       /* syna=N or touchscreen=1: Synaptics S3910P (feature touch-s3910, popsicle) */
+#include <stdbool.h>
+bool hakios_touch_smmu_share(uint64_t iova, uint64_t l3, uint32_t *bank);   /* (board/synaptics.c) */
 void hakios_fts_init(void);             /* touchscreen=1: FocalTech FT3658U (feature touch-ft3658u) */
 void hakios_ft5x06_init(void);          /* touchscreen=1: a FocalTech FT5x06-family controller on I2C (feature touch-ft5x06) */
 void hakios_ft5x06_quiesce(void);       /* its polling stopped, the chip powered off: at the run's end and on a panic's way out */
 void hakios_goodix_init(void);         /* boot-arg touchscreen=1: the phone's Goodix or FocalTech touch screen */
 void hakios_goodix_quiesce(void);      /* its polling stopped, the chip powered down: at the run's end and on a panic's way out */
+void hakios_goodix_rear_init(void);    /* (2026-12-06) popsicle's rear screen's GT9615, same driver: on by default, rear_touch=0 off */
+void hakios_rear_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y);  /* -> /dev/hakios-rear-touch (reard) */
+void hakios_rear_touch_device(void);   /* ... which this makes (board/input.c) */
 void hakios_buttons_init(void);        /* boot-arg buttons=1: the phone's power and volume keys */
 void hakios_ufs_init(void);           /* ufs=2 to xnuloader: the phone's storage, read only, through the loader (ufs_shared_pa=) */
 void hakios_ufs_report(const char *when); /* where reading the storage has spent its time so far */
@@ -87,6 +96,7 @@ struct hakios_battery_state {
 	int32_t minutes_to_empty, minutes_to_full;
 };
 void hakios_battery_report(const struct hakios_battery_state *state);
+void hakios_vbat_init(void);           /* boot-arg vbat=1: popsicle's battery level from its voltage (bsd/dev/board/vbat.c) */
 void hakios_net_init(void);            /* en0, if there is something to carry its frames: sys/board/net.h */
 void hakios_cpufreq_init(void);        /* boot-arg cpufreq=1: the phone's processor at full speed */
 void hakios_ddr_init(bool with_cpufreq); /* boot-arg ddr=: the memory's bandwidth, asked of RPMh (bsd/dev/board/ddr.c) */

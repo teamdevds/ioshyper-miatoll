@@ -36,6 +36,7 @@
  *   cnfg        4n which system may write through channel n
  *   observer    0x20 per channel, the same registers as above (one system's block: EE 0 only)
  *   channels    0x200 per channel, the same registers as above
+ * and a second bus (hakios_spmi_map_bus1(): the SoC file's cnfg-bus1), numbered after the first in all but its owners.
  *
  * The file that includes this one defines rd(address) and wr(address, value) first, as functions or
  * as macros: a driver's test puts a model of the arbiter behind them (workbench/spmi_model.h).
@@ -70,6 +71,7 @@
 #define ARB_V8_TABLE_SIZE       0x8000UL        /* channel-map and cnfg: 4 bytes a channel */
 #define ARB_V8_OBSERVER_CHANNEL 0x20UL
 #define ARB_V8_WRITE_CHANNEL    0x200UL
+#define ARB_V8_FEATURES1        0x008           /* [12:0] the number of channels of the second bus */
 
 /* a channel's registers, in the observer block (reads) and in the channels block (writes) alike */
 #define CHANNEL_COMMAND         0x00
@@ -98,7 +100,7 @@ struct hakios_spmi {
 	uint32_t        system;         /* who we are to the arbiter: the device tree's "qcom,ee" */
 	uint32_t        version;
 	uint32_t        channels;       /* how many to look through: the bus's own, counted from 0 */
-	uint32_t        first;          /* version 7: the arbiter's number of the bus's channel 0; 0 otherwise */
+	uint32_t        first;          /* versions 7 and 8: the arbiter's number of the bus's channel 0; 0 for the first bus */
 };
 
 /* an arbiter mapped as version 7's (no table of channels apart, and the version says so) */
@@ -178,12 +180,41 @@ hakios_spmi_map(struct hakios_spmi *arb)
 	return arb->version >= ARB_VERSION_5 && arb->version < ARB_VERSION_7 && board->spmi.bus == 0;
 }
 
+/*
+ * Version 8, the arbiter's SECOND bus (the SoC file's cnfg-bus1; Linux spmi-pmic-arb.c pmic_arb_init_apid_v8, and the iOS
+ * 16.5 port's popsicle BT_EN, channel 2234): the arbiter numbers the channels of both buses in one row, the first bus's
+ * first (the count of each at 0x004 and 0x008 of its core); the table of channels, the observer and the write channels
+ * are indexed by that number, the bus's table of owners (its own block) by the number within the bus. A driver counts
+ * the bus's channels from 0, as on the first; `first' is what is before them. False as hakios_spmi_map(), or when the
+ * arbiter is not of version 8, the SoC file gives no cnfg-bus1, or the arbiter says the bus has no channels.
+ */
+static inline bool
+hakios_spmi_map_bus1(struct hakios_spmi *arb)
+{
+	const struct hakios_board *board = hakios_board();
+	uint32_t first, count;
+
+	if (!hakios_spmi_map(arb) || arb->map == 0 || board->spmi.cnfg_bus1 == 0) {
+		return false;
+	}
+	first = arb->channels;
+	count = rd(arb->core + ARB_V8_FEATURES1) & 0x1fff;
+	if (count == 0 || first + count > ARB_V8_TABLE_SIZE / 4) {
+		return false;
+	}
+	arb->first = first;
+	arb->channels = count;
+	arb->cnfg = ml_io_map(board->spmi.cnfg_bus1, 4 * count);
+	arb->observer = ml_io_map(board->spmi.observer, (first + count) * ARB_V8_OBSERVER_CHANNEL);
+	return arb->cnfg != 0 && arb->observer != 0;
+}
+
 /* which peripheral the bus's channel n is (slave << 8 | peripheral), or 0 for a channel that is nobody's */
 static inline uint32_t
 hakios_spmi_channel_map(const struct hakios_spmi *arb, uint32_t n)
 {
 	if (arb->map != 0) {
-		return (rd(arb->map + 4 * n) & 0x1fff) << 8;   /* (in version 5's place, for SPMI_ID_OF) */
+		return (rd(arb->map + 4 * (arb->first + n)) & 0x1fff) << 8;  /* (in version 5's place, for SPMI_ID_OF) */
 	}
 	if (hakios_spmi_is_v7(arb)) {
 		return rd(arb->core + ARB_V7_CHANNEL(arb->first + n));
@@ -207,7 +238,7 @@ hakios_spmi_observer(const struct hakios_spmi *arb, uint32_t n)
 	if (hakios_spmi_is_v7(arb)) {
 		return arb->observer + ARB_V7_OBSERVER_CHANNEL * (arb->first + n);
 	}
-	return arb->observer + (arb->map != 0 ? ARB_V8_OBSERVER_CHANNEL : ARB_OBSERVER_CHANNEL) * n;
+	return arb->observer + (arb->map != 0 ? ARB_V8_OBSERVER_CHANNEL * (arb->first + n) : ARB_OBSERVER_CHANNEL * n);
 }
 
 /* map channel n's registers for writing (of the arbiter hakios_spmi_map() took); 0 for a board whose SoC
@@ -221,7 +252,7 @@ hakios_spmi_map_write(const struct hakios_spmi *arb, uint32_t n)
 		return 0;
 	}
 	if (board->spmi.channel_map != 0) {
-		return ml_io_map(board->spmi.channels + ARB_V8_WRITE_CHANNEL * n, ARB_V8_WRITE_CHANNEL);
+		return ml_io_map(board->spmi.channels + ARB_V8_WRITE_CHANNEL * (arb->first + n), ARB_V8_WRITE_CHANNEL);
 	}
 	if (hakios_spmi_is_v7(arb)) {
 		return ml_io_map(board->spmi.channels + ARB_V7_WRITE_CHANNEL * (arb->first + n), ARB_V7_WRITE_CHANNEL);

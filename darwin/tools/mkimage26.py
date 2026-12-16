@@ -10,7 +10,7 @@ usage: [IOS=DIR] [WALLPAPER=COLOUR] [METAL=1] mkimage26.py [--min | --prune] [--
           and /usr/bin; the rest of the system is left out
   (default) the files select-system.py chooses (the rules of 16.5's image), applied to iOS 26/27
   --prune the same, smaller for 6 GB of RAM (Documentation/ram-budget.md, scenario B): .loctable string
-          tables cut to English and Base, the heavy apps nothing at boot needs and the poster apps
+          tables cut to the languages kept (LANGUAGES, select-system.py: English and Chinese by default), the heavy apps nothing at boot needs and the poster apps
           left out, and Fonts/AppFonts
   --metal with the system's Metal libraries (.metallib), which select-system.py leaves out, for a boot
           with metal=1: CoreAnimation, Core Image and Metal Performance Shaders read their shaders from
@@ -29,6 +29,7 @@ as on 16.5 (enough for the restore-mode boot of the first probes, not for a norm
 PACSTRIP=FILE: the pacstrip the arm64e files go through, by default arch/arm64/tools/pacstrip (darwin/userland/env.sh builds it).
 """
 import importlib.util
+import json
 import os
 import plistlib
 import re
@@ -69,9 +70,9 @@ MIN_FILES = ['usr/lib/dyld', 'sbin/launchd', 'bin/ps', 'bin/df', 'usr/bin/uname'
              'System/Library/CoreServices/SystemVersion.plist']
 
 
-PRUNED_APPS = ('Podcasts', 'Maps', 'Freeform', 'Music', 'Books', 'Setup', 'Journal', 'Bridge', 'Fitness',
-               'SOSBuddy', 'Diagnostics', 'DiagnosticsService', 'SequoiaTranslator', 'Games', 'AppleTV', 'News',
-               'ContinuityCaptureShieldUI')
+# (popsicle, 2026-11-23) the apps of Apple's default layout are kept (Maps, Music, Podcasts, Books, News, TV, Fitness,
+# Journal, Games, Watch, Translate, Freeform): the loader takes an image in pieces, so 4 GiB no longer bounds it
+PRUNED_APPS = ('Setup', 'SOSBuddy', 'Diagnostics', 'DiagnosticsService', 'ContinuityCaptureShieldUI')
 # What cannot work on this phone and is big (Darwin 27's image is 4.59 GB with the rules above, over the
 # 4 GiB - 1 that fastboot can send in one download): the RAW camera's neural networks, Metal portrait
 # filters, the A13 camera ISP's firmware, DriverKit
@@ -92,8 +93,13 @@ EMOJI = 'System/Library/Fonts/CoreAddition/AppleColorEmoji-160px.ttc'
 # Database.swift:80: Fatal error: Failed to open database connection: databaseFileMissing"); and
 # QuartzCore's shader resource stays beside its bundle, even with hardware graphics disabled.
 KEPT_FILES = ('System/Library/PrivateFrameworks/AppIntentSchemas.framework/AppIntentSchemas.sqlite',
-              'System/Library/Frameworks/QuartzCore.framework/default.metallib')
-LOCTABLE_KEEP = ('en', 'Base', 'English', 'en_US', 'en_GB')
+              'System/Library/Frameworks/QuartzCore.framework/default.metallib',
+              # (popsicle 2026-11-30) the BlackPearl CoreML model weights: MCCKitCategorization compiles these during the
+              # App Store's first-launch onboarding; the size trimmer dropped the big weight.bin and the compile fatal-errors
+              # ("Item does not exist for identifier ..."), aborting asd and crashing the App Store. ~6.3 MB, all three models.
+              'System/Library/PrivateFrameworks/MCCKitCategorization.framework/BlackPearlAssets/assets_BLACKPEARL_SPARROW/BlackPearlModelPackage/BlackPearl.mlpackage/Data/com.apple.CoreML/weights/weight.bin',
+              'System/Library/PrivateFrameworks/MCCKitCategorization.framework/BlackPearlAssets/assets_BLACKPEARL_SPARROW/BlackPearlTSModelPackage/BlackPearlTS.mlpackage/Data/com.apple.CoreML/weights/weight.bin',
+              'System/Library/PrivateFrameworks/MCCKitCategorization.framework/BlackPearlAssets/assets_BLACKPEARL_SPARROW/BlackPearlSenderModelPackage/BlackPearlSender.mlpackage/Data/com.apple.CoreML/weights/weight.bin')
 # METAL=1: what the Metal driver (components/metal/src/metal_driver.m) needs that the rules above leave out. SpringBoard
 # makes an MPSImageGaussianBlur (Siri's orb) as soon as Metal has a device, and MetalPerformanceShaders asserts
 # without its kernels' libraries ("metallib not found: default.metallib for identifier
@@ -123,7 +129,9 @@ def pruned(rel):
         return True
     if rel.startswith(PRUNED_FRAMEWORK_RESOURCES) and not rel.endswith('/Info.plist'):
         return True
-    return rel.startswith('System/Library/Fonts/AppFonts/')
+    # (ios-hyper, 2026-12-08) but the two Chinese/Japanese/Korean faces applications ask for (select-system.py CJK_FONTS)
+    return rel.startswith('System/Library/Fonts/AppFonts/') and rel not in (
+        'System/Library/Fonts/AppFonts/HiraginoMincho.ttc', 'System/Library/Fonts/AppFonts/AppleGothic.otf')
 
 
 def trim_emoji():
@@ -136,8 +144,21 @@ def trim_emoji():
     os.replace(tmp, path)       # the file in WORK is a hard link to the rootfs: replaced, not written through
 
 
+_sel = []
+
+
+def sel():
+    """select-system.py, the rules of what goes in (wanted_file, language_kept)"""
+    if not _sel:
+        spec = importlib.util.spec_from_file_location('sel', HERE + '/select-system.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _sel.append(module)
+    return _sel[0]
+
+
 def trim_loctable(src, dst):
-    """a .loctable with only the English and Base localizations (and its Loc* keys); False if it is not one"""
+    """a .loctable with only the kept languages and Base (and its Loc* keys); False if it is not one"""
     import plistlib
     try:
         with open(src, 'rb') as f:
@@ -146,7 +167,13 @@ def trim_loctable(src, dst):
         return False
     if not isinstance(table, dict):
         return False
-    kept = {k: v for k, v in table.items() if k in LOCTABLE_KEEP or k.startswith('Loc')}
+    # (2026-11-23) a language may carry a device suffix ("en~iphone", "Base~iphone"): 26 of iOS 27's tables (Settings' Cellular
+    # pane, Carrier, Keyboard, ...) have English ONLY so, and kept by its exact name they came out empty (raw KEY_NAMES shown)
+    # (2026-11-26) ... or a platform suffix ("en-iphoneos", "en_GB-iphoneos", beside "-macos", "-visionos"): Files' iCloud Drive
+    # (CloudDocs' file provider) has its English CFBundleDisplayName ONLY in "en-iphoneos" -- dropped, Files showed the
+    # Info.plist's raw "iCloudDrive" (3 of iOS 27.0's 7003 tables, 147 strings). The phone's platform kept, the others left out.
+    # (2026-12-14) which languages: select-system.py language_kept (LANGUAGES)
+    kept = {k: v for k, v in table.items() if k.startswith('Loc') or sel().language_kept(k)}
     with open(dst, 'wb') as f:
         plistlib.dump(kept, f, fmt=plistlib.FMT_BINARY)
     shutil.copystat(src, dst)
@@ -189,9 +216,7 @@ def selection(minimal):
                 if os.path.isfile(full) and not os.path.islink(full):
                     chosen.append((full[len(ROOT) + 1:], full))
         return chosen
-    spec = importlib.util.spec_from_file_location('sel', HERE + '/select-system.py')
-    sel = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(sel)
+    rules = sel()
     # A launchd job is not usable without its executable. Framework-hosted daemons and large
     # /usr programs otherwise fall through the 16.5 resource-size limits and leave clients waiting.
     kept_files = set(KEPT_FILES)
@@ -214,11 +239,11 @@ def selection(minimal):
             if os.path.islink(full) or not os.path.isfile(full):
                 continue
             rel = full[len(ROOT) + 1:]
-            if rel.startswith(sel.STAGED_APPS):
-                rel = 'Applications/' + rel[len(sel.STAGED_APPS):]
+            if rel.startswith(rules.STAGED_APPS):
+                rel = 'Applications/' + rel[len(rules.STAGED_APPS):]
             elif rel.startswith('private/var/'):
                 continue
-            if sel.wanted_file(rel, os.path.getsize(full)) or rel in kept_files or \
+            if rules.wanted_file(rel, os.path.getsize(full)) or rel in kept_files or \
                     (METAL and rel.endswith('.metallib') and not rel.startswith(METAL_LEFT_OUT)):
                 chosen.append((rel, full))
     for sub, prefix, skip in (('os', 'System/Cryptexes/OS/', ('System/Library/Caches/com.apple.dyld/', 'System/DriverKit/')),
@@ -235,20 +260,20 @@ def selection(minimal):
     return chosen
 
 
-def english_lprojs():
+def kept_lprojs():
     """
-    The English LANGUAGE.lproj directories of the bundles that went in, made where they are missing. Since iOS
+    The LANGUAGE.lproj directories of the kept languages (English and Chinese by default: LANGUAGES) of the bundles that went in, made where they are missing. Since iOS
     16 most bundles keep every language's strings in one .loctable file, and the .lproj directories beside it are
     empty: they are only how CoreFoundation knows which languages the bundle has. A walk of files never meets
     an empty directory, so they were not in the image, and every string of such a bundle came out as its key --
     SpringBoard's low battery alert said LOW_BATT_TITLE, ENABLE_LOW_POWER and CLOSE (select-system.py made
-    them for 16.5's image: KEEP_LANG).
+    them for 16.5's image: KEEP_LANG). The same directories of the other kept languages are how Settings
+    knows it can offer them.
     """
-    keep = ('en', 'Base', 'English', 'en_US', 'en_GB')
     made = 0
     for dp, dn, fns in os.walk(ROOT):
         for name in dn:
-            if not name.endswith('.lproj') or name[:-len('.lproj')] not in keep:
+            if not name.endswith('.lproj') or not sel().language_kept(name[:-len('.lproj')]):
                 continue
             full = os.path.join(dp, name)
             if os.path.islink(full):
@@ -269,6 +294,13 @@ def english_lprojs():
 def links(minimal):
     """the symbolic links of the root filesystem (all of them: they cost nothing)"""
     out = []
+    # (2026-11-25) The unpacking wrote iOS's absolute links (/System/Library/...) as links into the unpacked tree on
+    # this PC (/home/.../ios27/rootfs/System/Library/...): 190 of them, copied as they were, led nowhere on the phone.
+    # Eleven are in /System/Library/LocationBundles (Weather.framework, FindMyDevice.framework, CoreTelephony.framework,
+    # WirelessDiagnostics.bundle, ...): a daemon that names one as its bundle made locationd crash (strlen of a nil
+    # bundlePath: a link that leads nowhere is "reachable" to NSURL, no bundle to NSBundle). The path inside the
+    # image is iOS's own target.
+    hosts = tuple(sorted({ROOT.rstrip('/') + '/', os.path.realpath(ROOT) + '/'}))
     for dp, dn, fns in os.walk(ROOT):
         for name in dn + fns:
             full = os.path.join(dp, name)
@@ -276,7 +308,12 @@ def links(minimal):
                 rel = full[len(ROOT) + 1:]
                 if minimal and '/' in rel and not rel.startswith(('usr/lib/', 'System/Library/Frameworks/')):
                     continue
-                out.append((rel, os.readlink(full)))
+                target = os.readlink(full)
+                for host in hosts:
+                    if target.startswith(host):
+                        target = target[len(host) - 1:]
+                        break
+                out.append((rel, target))
     return out
 
 
@@ -387,6 +424,15 @@ def modem_firmware():
     src = os.environ.get('MODEM_FW')
     if not src:
         return
+    # (popsicle, 2026-11-23) our 16.5 layout (Desktop/XiaomiOS/work/mk-fw-cell.sh -> ~/port/hakios-xnu-kernel/fw-cell): the
+    # modem's image AND what drivers/board/sm8850_dsp.c and mpss.c read beside it (modem_dtb.*, ipa_fws.*, the rmtfs
+    # partitions modemst1/2, fsg, fsc) at the top, image/ for TFTP: /fw as it is
+    if os.path.isfile(os.path.join(src, 'modem.mdt')):
+        dst = os.path.join(WORK, 'fw')
+        shutil.copytree(src, dst)
+        size = sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(dst) for f in fs)
+        print(f'mkimage26: the modem\'s firmware as /fw, popsicle\'s layout ({size / 1e6:.0f} MB)')
+        return
     image = os.path.join(src, 'image')
     if not os.path.isfile(os.path.join(image, 'modem.mdt')):
         raise SystemExit(f'mkimage26: MODEM_FW={src} has no image/modem.mdt (the phone\'s /vendor/firmware_mnt/image)')
@@ -397,6 +443,48 @@ def modem_firmware():
             shutil.copy2(os.path.join(image, name), os.path.join(dst, name))
     size = sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(dst) for f in fs)
     print(f'mkimage26: the modem\'s firmware as /fw ({size / 1e6:.0f} MB)')
+
+
+def seed_ipas():
+    """
+    (2026-11-26) SEED_IPAS=DIR: the .ipa files of DIR as /hakios-seed of the image, for components/installer/seed-ipas.sh
+    (rc.jobs) to copy once into Files' On My iPhone > Downloads, where the Home Screen's Install IPA lists them. For one
+    boot only: /private/var keeps them after it (var_flash=ufs), and the next image is built without SEED_IPAS.
+    """
+    src = os.environ.get('SEED_IPAS')
+    if not src:
+        return
+    dst = os.path.join(WORK, 'hakios-seed')
+    os.makedirs(dst, exist_ok=True)
+    names = sorted(n for n in os.listdir(src) if n.lower().endswith('.ipa'))
+    for name in names:
+        shutil.copyfile(os.path.join(src, name), os.path.join(dst, name))
+        os.chmod(os.path.join(dst, name), 0o644)
+    size = sum(os.path.getsize(os.path.join(dst, n)) for n in names)
+    print(f'mkimage26: {len(names)} IPA(s) as /hakios-seed ({size / 1e6:.0f} MB), copied into Downloads at boot')
+
+
+def system_extra():
+    """
+    (ios-hyper) SYSTEM_EXTRA=DIR: a tree copied over the image's root, files with their modes -- what the recipes in
+    external/ make for the system image ($OBJ/system-extra): the App Store's tools /usr/local/bin/{ipatool,unfairplay}
+    and sapd with Apple's SAP files (/usr/local/sapd, /usr/local/sapd-home). Default: $OBJ/system-extra when it is there.
+    """
+    src = os.environ.get('SYSTEM_EXTRA') or os.path.join(OBJ, 'system-extra')
+    if not os.path.isdir(src):
+        return
+    files = 0
+    for d, dirs, names in os.walk(src):
+        dirs.sort()
+        rel = os.path.relpath(d, src)
+        os.makedirs(os.path.join(WORK, rel), exist_ok=True)
+        for name in sorted(names):
+            dst = os.path.join(WORK, rel, name)
+            if os.path.lexists(dst):
+                os.unlink(dst)        # (a new file: never written through a hard link to rootfs)
+            shutil.copy2(os.path.join(d, name), dst)
+            files += 1
+    print(f'mkimage26: {files} files of {src} over the image (SYSTEM_EXTRA)')
 
 
 def angels_placed():
@@ -449,7 +537,9 @@ def main():
     out = [a for a in sys.argv[1:] if not a.startswith('--')]
     if len(out) != 1:
         sys.exit(__doc__)
-    wallpaper_identifier(os.environ.get('WALLPAPER', 'yellow'))     # (a wrong name stops the build here, not after it)
+    if os.environ.get('WALLPAPER', 'personal') != 'personal':
+        wallpaper_identifier(os.environ['WALLPAPER'])               # (a wrong name stops the build here, not after it)
+    sel().kept_languages()                                          # (and so does a wrong LANGUAGES)
     if not os.access(PACSTRIP, os.X_OK):                            # (and so does a missing pacstrip)
         sys.exit(f'mkimage26: no pacstrip at {PACSTRIP} (darwin/userland/env.sh builds it; or PACSTRIP=FILE)')
     if os.path.exists(WORK):
@@ -466,7 +556,7 @@ def main():
         chosen = [(rel, src) for rel, src in chosen if not pruned(rel)]
     with ThreadPoolExecutor(os.cpu_count()) as pool:
         stripped = sum(pool.map(place, chosen))
-    lprojs = english_lprojs()
+    lprojs = kept_lprojs()
     # launchd: ours first (stage0), Apple's as launchd.darwin
     os.replace(os.path.join(WORK, 'sbin/launchd'), os.path.join(WORK, 'sbin/launchd.darwin'))
     shutil.copy2(STAGE0, os.path.join(WORK, 'sbin/launchd'))
@@ -516,18 +606,88 @@ def main():
     elif not os.path.lexists(ld):
         os.symlink('/hakios/LaunchDaemons', ld)
     if not minimal:
-        default_wallpaper()
+        # (2026-11-24) the user's own picture (WALLPAPER_IMAGE; the iOS 27 default from their iPhone) as the default
+        # wallpaper, a LayeredStill of screen class "any" in a collection of its own (darwin/tools/wallpaper27.py);
+        # WALLPAPER=COLOUR still takes a Stripe one
+        image = os.environ.get('WALLPAPER_IMAGE', os.path.join(I, 'wallpaper/wallpaper.png'))
+        if os.environ.get('WALLPAPER', 'personal') == 'personal' and os.path.isfile(image):
+            subprocess.run([sys.executable, os.path.join(HERE, 'wallpaper27.py'), WORK, image], check=True)
+        else:
+            # (ios-hyper) no picture of one's own (WALLPAPER_IMAGE=FILE, or $IOS/wallpaper/wallpaper.png): the Stripe one
+            if os.environ.get('WALLPAPER', 'personal') == 'personal':
+                print(f'mkimage26: no {image}: the default wallpaper (WALLPAPER_IMAGE=FILE for a picture of your own)')
+            default_wallpaper()
+    if not minimal:
+        # (popsicle) Control Center's Rear Display button (root26-darwin.sh builds it): its bundle among Apple's -- a
+        # copy, not a link to /hakios (Control Center may pass over a bundle on another volume) -- and its id allowed
+        src = os.path.join(I, 'root26-darwin-tree/lib/RearDisplayModule.bundle')
+        cc = os.path.join(WORK, 'System/Library/ControlCenter/Bundles/RearDisplayModule.bundle')
+        if os.path.isdir(src) and not os.path.lexists(cc):
+            shutil.copytree(src, cc)
+            allowed = os.path.join(WORK, 'System/Library/PrivateFrameworks/ControlCenterServices.framework/ModuleAllowedList.plist')
+            if os.path.exists(allowed):
+                with open(allowed, 'rb') as f:
+                    ids = plistlib.load(f)
+                if 'com.ioshyper.controlcenter.rear' not in ids:
+                    ids.append('com.ioshyper.controlcenter.rear')
+                    with open(allowed + '.new', 'wb') as f:
+                        plistlib.dump(ids, f, fmt=plistlib.FMT_BINARY)
+                    os.chmod(allowed + '.new', 0o644)
+                    os.replace(allowed + '.new', allowed)     # (a new file: never written through a hard link to rootfs)
+            print('mkimage26: Control Center\'s Rear Display button in place')
+    if not minimal:
+        # (2026-11-26, Face ID's engine, components/faceid) Vision's CPU face models whose weights the iPhone12,1 IPSW leaves
+        # out (it carries the Neural Engine's only): each face model's .espresso.net names its weights ("storage"); a missing
+        # one is taken from 16.5's rootfs, under the name 27's net asks for (the same networks: 27's nets differ from 16.5's
+        # only in an "mldb_token"): the faceprint facerec_fp3.1.3b_fa1.3, facerec_fa1.3_lightweight, landmarksflow,
+        # faceSemantics, 18 MB. FACEID_V165=DIR: 16.5's Vision.framework (or just those weights: external/faceid/build.sh
+        # makes $XNUDEPS/external/faceid/Vision.framework). (ios-hyper) Face ID is part of the build: without them the
+        # build stops (FACEID_V165=none builds without Face ID's models).
+        v165 = os.environ.get('FACEID_V165') or next(
+            (d for d in (os.path.join(os.environ.get('EXT') or os.path.join(os.environ.get('XNUDEPS', '/nonexistent'), 'external'),
+                                      'faceid/Vision.framework'),
+                         os.path.join(os.path.dirname(REPO),
+                                      'hakios-xnu-kernel/sysimage/rootfs/System/Library/Frameworks/Vision.framework'))
+             if os.path.isdir(d)), '')
+        if v165 != 'none' and not os.path.isdir(v165):
+            raise SystemExit('mkimage26: no face models for Face ID: run external/faceid/build.sh first '
+                             '(or FACEID_V165=DIR; FACEID_V165=none builds without Face ID)')
+        vision = os.path.join(WORK, 'System/Library/Frameworks/Vision.framework')
+        added = 0
+        for name in sorted(os.listdir(vision)) if os.path.isdir(v165) and os.path.isdir(vision) else []:
+            if not (name.endswith('.espresso.net') and re.match(r'(anod|face|landmark)', name, re.I)):
+                continue
+            try:
+                with open(os.path.join(vision, name)) as f:
+                    storage = json.load(f).get('storage') or ''
+            except (OSError, ValueError):
+                continue
+            if not storage or '/' in storage or os.path.exists(os.path.join(vision, storage)):
+                continue
+            stem = storage.split('.espresso.')[0]
+            for suffix in ('.espresso.weights_nonane', '.espresso.weights'):
+                if os.path.isfile(os.path.join(v165, stem + suffix)):
+                    shutil.copyfile(os.path.join(v165, stem + suffix), os.path.join(vision, storage))
+                    os.chmod(os.path.join(vision, storage), 0o644)
+                    added += 1
+                    break
+        print(f'mkimage26: {added} face model weights of 16.5 in Vision.framework (Face ID)')
+        if v165 != 'none' and added != 4:
+            raise SystemExit(f'mkimage26: {added} of the 4 face models for Face ID found in {v165}: '
+                             'external/faceid/build.sh makes them')
     if PRUNE:
         trim_emoji()
     if not minimal:
         package_prefix()
         modem_firmware()
+        seed_ipas()
     for name in sorted(os.listdir(CACHE)):
         if name.endswith(('.symbols', '.atlas')):
             continue
         os.link(os.path.join(CACHE, name), os.path.join(WORK, CACHE_DIR, name))
-    print(f'mkimage26: {len(chosen)} files ({stripped} arm64e Mach-Os rewritten by pacstrip), {lprojs} empty English '
-          f'.lproj directories, cache from {CACHE}')
+    system_extra()
+    print(f'mkimage26: {len(chosen)} files ({stripped} arm64e Mach-Os rewritten by pacstrip), {lprojs} empty .lproj directories '
+          f'(languages: {" ".join(sorted(sel().kept_languages() or ["all"]))}), cache from {CACHE}')
     subprocess.run([sys.executable, APFS, '-z', '-o', out[0], 'System=' + WORK], check=True)
     if os.path.getsize(out[0]) > 0xffffffff:
         if not METAL:

@@ -4,7 +4,12 @@ static int
 dsu_find(efi_block_io **userdata_out)
 {
 	efi_block_io *meta = partition_named("metadata"), *data = partition_named("userdata");
-	uint64_t bs, meta_bytes, chunk = sizeof(ufs_buffer), found = 0;
+	/*
+	 * (ios-hyper 12-14) read in windows of the buffer's size, each one STEP after the last: a copy starting in a window's
+	 * first STEP bytes is parsed there with the rest of the window after it, so a metadata of up to (window - STEP) bytes
+	 * is always whole (64 KB of overlap before: a 214 KB one starting late in a window was refused, and seen in no other)
+	 */
+	uint64_t bs, meta_bytes, chunk = sizeof(ufs_buffer), step = chunk / 4, found = 0, seen = 0;
 	uint64_t first_bytes = 0, first_extents = 0;
 	static uint8_t first_table[sizeof(dsu_extent)];         /* (the first copy's extents, each later one compared with them) */
 
@@ -14,18 +19,23 @@ dsu_find(efi_block_io **userdata_out)
 	}
 	bs = meta->media->block_size;
 	meta_bytes = (meta->media->last_block + 1) * bs;
-	for (uint64_t at = 0; at < meta_bytes; at += chunk - 64 * 1024) {
+	dsu_refused = NULL;
+	for (uint64_t at = 0, last = 0; at < meta_bytes && !last; at += step) {
 		uint64_t n = meta_bytes - at < chunk ? meta_bytes - at : chunk;
 
 		n -= n % bs;
+		last = at + n == meta_bytes;      /* (this window reaches the end: every copy in it is parsed here, and no more windows) */
 		if (EFI_ERROR(meta->read_blocks(meta, meta->media->media_id, at / bs, n, ufs_buffer))) {
 			print("dsu: metadata read failed at %x\n", at);
 			return 0;
 		}
-		/* only blocks in the first part of the window start a copy: the last 64 KB are read again next time */
-		for (uint64_t b = 0; b + 4096 <= n && (b < chunk - 64 * 1024 || at + n == meta_bytes); b += 4096) {
-			if (*(const uint32_t *)(ufs_buffer + b) != LP_GEOMETRY_MAGIC ||
-			    !dsu_parse(ufs_buffer + b, n - b, (data->media->last_block + 1) * data->media->block_size / 512)) {
+		/* only blocks in the window's first STEP bytes start a copy: the rest is read again by the next windows */
+		for (uint64_t b = 0; b + 4096 <= n && (b < step || last); b += 4096) {
+			if (*(const uint32_t *)(ufs_buffer + b) != LP_GEOMETRY_MAGIC) {
+				continue;
+			}
+			seen++;
+			if (!dsu_parse(ufs_buffer + b, n - b, (data->media->last_block + 1) * data->media->block_size / 512)) {
 				continue;
 			}
 			print("dsu: lp_metadata at %x of metadata: system_gsi %d bytes in %d extents, the first at sector %x\n",
@@ -41,7 +51,10 @@ dsu_find(efi_block_io **userdata_out)
 		}
 	}
 	if (found == 0) {
-		print("dsu: no lp_metadata with a system_gsi in the metadata partition\n");
+		if (dsu_refused != NULL) {
+			print("dsu: an lp_metadata with a system_gsi was refused: %s (%d)\n", dsu_refused, dsu_refused_n);
+		}
+		print("dsu: no lp_metadata with a system_gsi in the metadata partition (%d geometry blocks seen)\n", seen);
 		return 0;
 	}
 	*userdata_out = data;

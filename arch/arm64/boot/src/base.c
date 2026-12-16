@@ -8,6 +8,10 @@ static efi_handle IMAGE;
 
 static char log_buf[32768];
 static uint32_t log_len;
+/* boot-arg untethered=1: feed the watchdog while the KERNEL is alive (its heartbeat), not while the host is present,
+ * so iOS keeps running with the PC unplugged. A kernel that hangs still stops the pets (othercore_start.c) -> reset. */
+static int loader_untethered;
+static int loader_doze = 1;     /* (2026-12-14) core0_doze=0: this core never dozes while the kernel runs (othercore_start.c) */
 
 void *
 memset(void *dst, int c, size_t n)

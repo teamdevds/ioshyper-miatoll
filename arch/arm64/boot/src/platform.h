@@ -13,8 +13,11 @@ struct platform {
 	int psci_hvc;                    /* the firmware's power interface is called with HVC, not SMC */
 	int log_other_cpu;               /* keep notes in the log partition while a kernel starts on another core */
 	int uefi_charger;                /* the firmware has Qualcomm's charger protocols: the battery is read through them */
+	int no_watchdog;                 /* loader { no-watchdog; }: the hypervisor's watchdog is left alone (src/watchdog.c) */
+	uint64_t dsu_darwin;             /* loader { dsu-darwin = <N>; }: the DSU image is darwin, writable from its block N (ufs_write=1) */
 	int cores;                       /* at most this many processor cores, numbered from 0 ... */
 	int core_shift;                  /* ... in this bit of MPIDR: the phone numbers them in the second affinity field */
+	const uint64_t *mpidr;           /* or each core's MPIDR, where they are not n << core_shift (platform { mpidr }) */
 	uint32_t timeout_scale;          /* a kernel on several cores gets this much longer to wait for a lock, 0: as it is */
 	uint32_t small_cores;            /* a bit for each of the slower cores, by number: "small-core" in the device tree */
 	uint64_t fb_base;                /* the framebuffer the firmware reports (GOP): it tells this device apart */
@@ -39,3 +42,21 @@ struct platform {
  * (bsd/dev/board/board.c).
  */
 #include "platforms.h"
+
+/* Core `core`'s MPIDR on platform p, and back: which core an MPIDR is (-1: none of p's). */
+static uint64_t __attribute__((unused))
+plat_core_mpidr(const struct platform *p, int core)
+{
+	return p->mpidr ? p->mpidr[core] : (uint64_t)core << p->core_shift;
+}
+
+static int __attribute__((unused))
+plat_core_of(const struct platform *p, uint64_t mpidr)
+{
+	for (int core = 0; core < p->cores; core++) {
+		if (plat_core_mpidr(p, core) == mpidr) {
+			return core;
+		}
+	}
+	return -1;
+}

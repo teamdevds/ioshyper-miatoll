@@ -386,6 +386,34 @@ class Check(Sandbox):
         path.write_text(original.replace('"cpufreq-epss"', '"bluetooth-wcn-uart"'))
         self.assertIn('feature "bluetooth-wcn-uart" needs bluetooth { }', self.problems())
 
+    def test_bluetooth_on_a_second_bus_with_wlan_en_and_pulls(self):
+        # popsicle's wiring: the enable GPIO on a version 8 arbiter's second bus, WLAN_EN, the UART pins' pulls
+        fixture = boards.boardfile.parse((ROOT / 'workbench/devices/phone-video/board.dts').read_text(), boards.BOARD_SCHEMA)['bluetooth']
+        wired = dict(fixture, wlan_en=16, uart_pulls=[1, 0, 3, 3], uart_egpio=True, clocks=[0x233f0, 0x233f4, 0xa8630],
+                     clock_source=0xa8640)
+        problems = boards.Problems()
+        boards.bluetooth_problems('bluetooth', wired, problems)
+        self.assertFalse(problems)
+        for key, value in (('enable_bus', 2), ('wlan_en', 24), ('wlan_en', 18), ('uart_pulls', [1, 0, 3]),
+                           ('uart_pulls', [1, 0, 3, 4]), ('clock_source', 0xb0000)):
+            bad = dict(wired, **{key: value})
+            problems = boards.Problems()
+            boards.bluetooth_problems('bluetooth', bad, problems)
+            self.assertTrue(problems, key)
+        path = self.dir / 'devices/phone/board.dts'
+        original = path.read_text()
+        path.write_text(original + '/ {\n' + boards.show_text({'bluetooth': wired}) + '};\n')
+        self.assertEqual(self.problems(), '')
+        table = boards.table_text(*boards.load())
+        self.assertIn('.has_wlan_en = 1, .wlan_en = 16,', table)
+        self.assertIn('.has_pulls = 1, .uart_pulls = { 1, 0, 3, 3 },', table)
+        self.assertIn('.uart_egpio = 1,', table)
+        self.assertNotIn('.enable_bus =', table)
+        # the second bus asks the SoC file for the version 8 arbiter's second table of owners
+        path.write_text(original + '/ {\n' + boards.show_text({'bluetooth': dict(wired, enable_bus=1)}) + '};\n')
+        self.assertIn('= 1 is a version 8 arbiter\'s second bus: soc.dtsi spmi { } needs channel-map and cnfg-bus1',
+                      self.problems())
+
     def test_numbers_read_as_dtc_reads_them(self):
         self.assertEqual(boards.boardfile.numbers('<010 0x10 16 0 0X1f>', 1), [8, 16, 16, 0, 31])
         for bad in ('<08>', '<0x>', '<1a>'):

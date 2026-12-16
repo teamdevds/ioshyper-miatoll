@@ -14,6 +14,10 @@ struct hakios_nas_state {
 	uint8_t bars;           /* 0 until registration and a valid signal reading */
 	uint16_t mcc, mnc;      /* the current PLMN (serving system TLV 0x10); 0: none told */
 	char operator_name[32]; /* its description, as the network gives it; "" when none */
+	/* (2026-11-24) the operator's name as the MODEM knows it for plmn_mcc/plmn_mnc (NAS Get PLMN Name 0x44: the SIM's
+	 * service provider name, else the network's long / short name); "" until it has answered */
+	char plmn_name[32];
+	uint16_t plmn_mcc, plmn_mnc;
 };
 
 /* Apply one complete QMI NAS frame. 1: state changed; 0: ignored; -1: malformed. */
@@ -34,6 +38,8 @@ struct hakios_nas_client {
 	uint16_t transaction;
 	uint32_t answers;       /* NAS frames received, changed or not */
 	bool connected;
+	uint16_t name_asked_mcc, name_asked_mnc;        /* (Get PLMN Name: for which network, and how often) */
+	uint8_t name_tries;
 };
 
 int hakios_nas_client_open(struct hakios_nas_client *client, const struct hakios_qrtr_ops *transport,

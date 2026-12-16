@@ -10,11 +10,15 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include "camera_isp.h"
+#include "gpu_isp.h"
 
-#define WHITE           959             /* 1023 less the black level of 64 */
+_Static_assert(GISP_LSC_W == LSC_W && GISP_LSC_H == LSC_H, "the GPU's lens shading grid is the processor's");
+
+#define WHITE          959             /* 1023 less the black level of 64 */
 #define LUT_WHITE       3836            /* WHITE in the gamma table's steps */
 
 void
@@ -231,15 +235,16 @@ bool
 isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *s, struct hakios_camera_command *c)
 {
 	double now = (double)f->exposure_lines * f->gain / f->gain_unity * isp->digital, ratio, want;
-	double target = 0.15 * WHITE, mean = s->mean[1] * isp->digital > 0.5 ? s->mean[1] * isp->digital : 0.5;
+	double target = 0.11 * WHITE /* (popsicle: 0.15 looked "flooded with sunlight") */, mean = s->mean[1] * isp->digital > 0.5 ? s->mean[1] * isp->digital : 0.5;
 	double bright = s->bright * isp->digital;
 	uint32_t fast = f->frame_lines_min - f->margin, longest = isp->max_frame_lines ? isp->max_frame_lines : 2 * f->frame_lines_min;
 	uint32_t lines, gain, frame_lines = 0;
 	double digital = 1;
 
-	if (isp->asked && (f->exposure_lines != isp->asked_lines || f->gain != isp->asked_gain)) {
-		return false;                   /* (the last change not in the frames yet) */
+	if (isp->asked && (f->exposure_lines != isp->asked_lines || f->gain != isp->asked_gain) && ++isp->asked_wait < 15) {
+		return false;                   /* (the last change not in the frames yet; after 15 frames: changed by the kernel, AE on) */
 	}
+	isp->asked_wait = 0;
 	/* (the measured levels are the sensor's: digital gain is applied to the picture only) */
 	ratio = target / mean;
 	if (bright * ratio > 0.9 * WHITE && bright > 0) {
@@ -251,7 +256,11 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 	}
 	want = now * pow(ratio, 0.7);
 	if (want <= fast) {
-		lines = want < 4 ? 4 : (uint32_t)want;
+		/*
+		 * (12-03: at least 8, the kernel's own least -- asked fewer, the frames came with 8, never what was asked, and the
+		 * exposure stopped for good above: the wide stayed overexposed in daylight)
+		 */
+		lines = want < 8 ? 8 : (uint32_t)want;
 		gain = f->gain_unity;
 	} else if (want <= (double)fast * 16) {
 		lines = fast;
@@ -260,7 +269,12 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 		 * (held to the sensor's most: a sensor whose most is under 16x -- 15.5x on two of them -- is held there by the
 		 * kernel, and the frames' gain would never again be what was asked: the exposure would stop for good)
 		 */
-		gain = gain > f->gain_max ? f->gain_max : gain;
+		if (gain > f->gain_max) {
+			/* (popsicle: the wide's gain is fixed -- the rest is the picture's own, digital) */
+			digital = want / ((double)lines * f->gain_max / f->gain_unity);
+			digital = digital > 4 ? 4 : digital;
+			gain = f->gain_max;
+		}
 	} else {
 		lines = (uint32_t)(want / 16);
 		lines = lines > longest - f->margin ? longest - f->margin : lines < fast ? fast : lines;
@@ -327,21 +341,58 @@ isp_cct(const struct isp *isp)
 	return t->ref[i][2] + u * (t->ref[i + 1][2] - t->ref[i][2]);
 }
 
+/*
+ * (popsicle, 2026-11-25) Without a tuning's reference lights: red's gain times blue's, which the colour of the light hardly
+ * changes (warmer, red's goes down as blue's goes up) and which is too low in a picture that is too green, too high in a
+ * magenta one. From this phone's runs: the front 2.45 to 2.65 (16.5, seven scenes, 1.04 x 2.45 to 1.51 x 1.63), the wide
+ * 3.7 to 3.8 by day and 4.3 under a lamp; a tenth of room on each side.
+ */
+static void
+keep_tint(const struct hakios_camera_frame *f, float *r, float *b, bool start)
+{
+	static const struct {
+		const char      *chip;
+		float           least, most;
+		float           red, blue;      /* some light's between day's and a lamp's: what a camera starts with in the dark */
+	} of[] = { { "stx9500u", 3.3f, 4.7f, 1.8f, 2.1f }, { "ov50m", 2.2f, 2.9f, 1.35f, 1.85f } };
+
+	for (unsigned i = 0; i < sizeof(of) / sizeof(of[0]); i++) {
+		if (strncasecmp(f->chip, of[i].chip, sizeof(f->chip)) == 0) {
+			float p = *r * *b, k = p < of[i].least ? of[i].least / p : p > of[i].most ? of[i].most / p : 1;
+
+			*r = start ? of[i].red : *r * sqrtf(k);
+			*b = start ? of[i].blue : *b * sqrtf(k);
+		}
+	}
+}
+
 void
-isp_awb(struct isp *isp, const struct isp_stats *s)
+isp_awb(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *s)
 {
 	/*
-	 * The nearly grey cells, when there are enough of them (1 in 32); else every cell neither near
+	 * The nearly grey cells, when there are enough of them; else every cell neither near
 	 * white nor near black, when there are enough of those (1 in 16); else every cell's light.
+	 * (popsicle, 2026-11-25) "Nearly grey" is by the white balance as it is, so it is only believed for what it is worth:
+	 * not at all in the first picture (with the gains still 1 the nearly grey cells were the pink and the red ones: each
+	 * frame crept a hundredth on from 1.0, for hundreds of frames), from 15 % to 35 % of the cells that could be grey more
+	 * and more -- 1 in 32 held the front camera at 1.07 x 1.6 with grey world at 1.44 x 1.70: green.
 	 */
-	float r, b;
+	float r, b, w = 0;
+	bool many = s->grey_cells * 16 >= s->cells && s->grey[0] > 0.01 && s->grey[1] > 0.01;
 
-	if (s->neutral_cells * 32 >= s->cells && s->neutral[0] > 0.01 && s->neutral[1] > 0.01) {
-		r = (float)(1 / s->neutral[0]);
-		b = (float)(1 / s->neutral[1]);
-	} else if (s->grey_cells * 16 >= s->cells && s->grey[0] > 0.01 && s->grey[1] > 0.01) {
+	if (!isp->wb_started && isp->wb_sequence == 0) {
+		isp->wb_sequence = f->sequence;
+		keep_tint(f, &isp->wb[0], &isp->wb[2], true);
+	}
+	if (many) {
 		r = (float)(1 / s->grey[0]);
 		b = (float)(1 / s->grey[1]);
+		if (isp->wb_started && s->neutral_cells * 32 >= s->cells && s->neutral[0] > 0.01 && s->neutral[1] > 0.01) {
+			w = ((float)s->neutral_cells / s->grey_cells - 0.15f) / 0.20f;
+			w = w < 0 ? 0 : w > 1 ? 1 : w;
+			r += ((float)(1 / s->neutral[0]) - r) * w;
+			b += ((float)(1 / s->neutral[1]) - b) * w;
+		}
 	} else if (s->mean[0] >= 2 && s->mean[1] >= 2 && s->mean[2] >= 2) {
 		r = (float)(s->mean[1] / s->mean[0]);
 		b = (float)(s->mean[1] / s->mean[2]);
@@ -364,11 +415,26 @@ isp_awb(struct isp *isp, const struct isp_stats *s)
 		on_reference_line(t, 1 / r, 1 / b, &i, &u);
 		r = 1 / expf(logf(t->ref[i][0]) + u * (logf(t->ref[i + 1][0]) - logf(t->ref[i][0])));
 		b = 1 / expf(logf(t->ref[i][1]) + u * (logf(t->ref[i + 1][1]) - logf(t->ref[i][1])));
+	} else {
+		keep_tint(f, &r, &b, false);
 	}
 	r = r < 0.5f ? 0.5f : r > 4 ? 4 : r;
 	b = b < 0.5f ? 0.5f : b > 4 ? 4 : b;
-	isp->wb[0] = isp->wb[0] * 0.9f + r * 0.1f;
-	isp->wb[2] = isp->wb[2] * 0.9f + b * 0.1f;
+	/*
+	 * A tenth of the way for each frame of the *sensor's* (30 at the most), not for each that got here: the 3.5 a second of a
+	 * hot phone took eight seconds and more. The first picture with enough light in it, all of the way: the gains of 1 it
+	 * starts from are no light's, they are the sensor's own green.
+	 */
+	uint64_t frames = isp->wb_sequence != 0 && f->sequence > isp->wb_sequence ? f->sequence - isp->wb_sequence : 1;
+	float k = isp->wb_started || !many ? 1 - powf(0.9f, frames > 30 ? 30.0f : (float)frames) : 1;
+
+	isp->wb_started = isp->wb_started || many;
+	isp->wb_sequence = f->sequence;
+	isp->wb_to[0] = r;
+	isp->wb_to[1] = b;
+	isp->wb_neutral = w;
+	isp->wb[0] += (r - isp->wb[0]) * k;
+	isp->wb[2] += (b - isp->wb[2]) * k;
 }
 
 /* the part of the sensor's cells the picture shows: its middle, in the picture's proportions, 1/zoom of it each way */
@@ -393,6 +459,13 @@ crop(const struct isp *isp, const struct hakios_camera_frame *f, uint32_t width,
 }
 
 void
+isp_crop(const struct isp *isp, const struct hakios_camera_frame *f, uint32_t width, uint32_t height, uint32_t *x0, uint32_t *y0,
+    uint32_t *cw, uint32_t *ch)
+{
+	crop(isp, f, width, height, x0, y0, cw, ch);
+}
+
+void
 isp_set_ccm(struct isp *isp, const float m[9])
 {
 	for (int i = 0; i < 9; i++) {
@@ -407,6 +480,8 @@ isp_set_ccm(struct isp *isp, const float m[9])
 struct pipe {
 	float           m[3][3];
 	bool            identity;
+	/* (the highlights' own, pixel()) the matrix without the white balance, and the white balance's gains */
+	float           k[3][3], wb[3];
 };
 
 static void
@@ -416,8 +491,10 @@ pipe_init(const struct isp *isp, struct pipe *p)
 	for (int c = 0; c < 3; c++) {
 		for (int j = 0; j < 3; j++) {
 			p->m[c][j] = isp->ccm[c][j] * isp->wb[j] * isp->digital * (LUT_WHITE / (float)WHITE);
+			p->k[c][j] = isp->ccm[c][j] * isp->digital * (LUT_WHITE / (float)WHITE);
 			p->identity = p->identity && (c == j ? isp->ccm[c][j] == 1 : isp->ccm[c][j] == 0);
 		}
+		p->wb[c] = isp->wb[c];
 	}
 }
 
@@ -429,8 +506,9 @@ curve(const struct isp *isp, float v)
 	return isp->gamma[i < 0 ? 0 : i > 4095 ? 4095 : i];
 }
 
+/* (r, g, b lens-shaded by gains: the sensor's own levels are r / gains[0] ...) */
 static inline void
-pixel(const struct isp *isp, const struct pipe *p, float r, float g, float b, uint8_t *rgb)
+pixel(const struct isp *isp, const struct pipe *p, float r, float g, float b, const float gains[3], uint8_t *rgb)
 {
 	if (p->identity) {
 		rgb[0] = curve(isp, r * p->m[0][0]);
@@ -438,9 +516,37 @@ pixel(const struct isp *isp, const struct pipe *p, float r, float g, float b, ui
 		rgb[2] = curve(isp, b * p->m[2][2]);
 		return;
 	}
-	rgb[0] = curve(isp, p->m[0][0] * r + p->m[0][1] * g + p->m[0][2] * b);
-	rgb[1] = curve(isp, p->m[1][0] * r + p->m[1][1] * g + p->m[1][2] * b);
-	rgb[2] = curve(isp, p->m[2][0] * r + p->m[2][1] * g + p->m[2][2] * b);
+	float o[3] = { p->m[0][0] * r + p->m[0][1] * g + p->m[0][2] * b, p->m[1][0] * r + p->m[1][1] * g + p->m[1][2] * b,
+		       p->m[2][0] * r + p->m[2][1] * g + p->m[2][2] * b };
+	const float knee = WHITE * 0.85f;
+
+	/*
+	 * (popsicle, from 16.5) highlights: a window's green clips first while white-balanced red and blue go on, and the
+	 * colour matrix made that pink. From 85 % of the sensor's white on (its own levels, before the lens shading), the
+	 * white-balanced colours held to the level a colour that clips has at its white, all of it at white: a window with
+	 * its green clipped neutral, while no colour is ever raised and a clipping blue or red keeps its colour.
+	 * (popsicle, 2026-11-26) It pulled every colour up to the brightest one's output instead: a bright blue -- blue's
+	 * gain about 2x, the matrix's 1.6x, the digital gain's -- went white, pixel by pixel as the noise crossed 85 %: white
+	 * dots over blue skies and screens, front and back, previews and photographs.
+	 */
+	if (r > knee * gains[0] || g > knee * gains[1] || b > knee * gains[2]) {
+		float v[3] = { r / gains[0], g / gains[1], b / gains[2] }, w[3] = { r * p->wb[0], g * p->wb[1], b * p->wb[2] };
+
+		for (int j = 0; j < 3; j++) {
+			float t = (v[j] - knee) / (WHITE * 0.15f), s = WHITE * gains[j] * p->wb[j];
+
+			t = t > 1 ? 1 : t;
+			for (int c = 0; t > 0 && c < 3; c++) {
+				w[c] -= w[c] > s ? (w[c] - s) * t : 0;
+			}
+		}
+		for (int c = 0; c < 3; c++) {
+			o[c] = p->k[c][0] * w[0] + p->k[c][1] * w[1] + p->k[c][2] * w[2];
+		}
+	}
+	rgb[0] = curve(isp, o[0]);
+	rgb[1] = curve(isp, o[1]);
+	rgb[2] = curve(isp, o[2]);
 }
 
 /* the lens shading's gains at (u, v), 0 to 1 across the sensor */
@@ -491,29 +597,47 @@ render_line(const struct isp *isp, const struct hakios_camera_frame *f, const ui
 		v_at = cells_h > 1 ? (float)cy0 / (cells_h - 1) : 0;
 		const uint8_t *t0 = raw + (size_t)cy0 * 2 * f->stride, *t1 = raw + (size_t)cy1 * 2 * f->stride;
 		float gains[3] = { 1, 1, 1 };
+		/* (popsicle, 2026-11-25) the two lines' cells mixed first, each once: the pixels are more than the cells */
+		enum { MAX_CELLS = 4096 };
+		float mixed[MAX_CELLS][3];
+		uint32_t first = x0 > 0 ? x0 - 1 : 0, end = x0 + cw + 2 < cells_w ? x0 + cw + 2 : cells_w;
+		int g0 = -1, g1 = -1;
+
+		for (int j = 0; j < 4; j++) {
+			if (j != r && j != b) {
+				g1 = g0 < 0 ? g1 : j;
+				g0 = g0 < 0 ? j : g0;
+			}
+		}
+		if (end <= first || end - first > MAX_CELLS) {
+			return;
+		}
+		for (uint32_t cx = first; cx < end; cx++) {
+			int u[4], d[4];
+			float *m = mixed[cx - first];
+
+			cell(t0, f->stride, cx, u);
+			cell(t1, f->stride, cx, d);
+			m[0] = u[r] + (d[r] - u[r]) * ty;
+			m[1] = 0.5f * (u[g0] + u[g1] + (d[g0] + d[g1] - u[g0] - u[g1]) * ty);
+			m[2] = u[b] + (d[b] - u[b]) * ty;
+		}
 
 		for (uint32_t x = 0; x < width; x++) {
-			float fx = x0 + (x + 0.5f) * cw / width - 0.5f, tx, c[3] = { 0, 0, 0 };
+			float fx = x0 + (x + 0.5f) * cw / width - 0.5f, tx, c[3];
 			uint32_t cx0 = fx < 0 ? 0 : (uint32_t)fx, cx1;
 
 			cx0 = cx0 > cells_w - 1 ? cells_w - 1 : cx0;
-			cx1 = cx0 + 1 > cells_w - 1 ? cells_w - 1 : cx0 + 1;
+			cx0 = cx0 < first ? first : cx0 > end - 1 ? end - 1 : cx0;
+			cx1 = cx0 + 1 > end - 1 ? end - 1 : cx0 + 1;
 			tx = fx < (float)cx0 ? 0 : fx - cx0;
-			for (int k = 0; k < 4; k++) {
-				int v[4];
-				float w = (k & 1 ? tx : 1 - tx) * (k & 2 ? ty : 1 - ty);
-
-				cell(k & 2 ? t1 : t0, f->stride, k & 1 ? cx1 : cx0, v);
-				c[0] += w * v[r];
-				c[2] += w * v[b];
-				for (int j = 0; j < 4; j++) {
-					c[1] += j != r && j != b ? w * v[j] * 0.5f : 0;
-				}
+			for (int j = 0; j < 3; j++) {
+				c[j] = mixed[cx0 - first][j] + (mixed[cx1 - first][j] - mixed[cx0 - first][j]) * tx;
 			}
 			if (isp->lsc.on) {
 				lsc_at(isp, cells_w > 1 ? (float)cx0 / (cells_w - 1) : 0, v_at, gains);
 			}
-			pixel(isp, &p, c[0] * gains[0], c[1] * gains[1], c[2] * gains[2], rgb + 3 * (isp->turned ? width - 1 - x : x));
+			pixel(isp, &p, c[0] * gains[0], c[1] * gains[1], c[2] * gains[2], gains, rgb +3 * (isp->turned ? width - 1 - x : x));
 		}
 		return;
 	}
@@ -533,7 +657,7 @@ render_line(const struct isp *isp, const struct hakios_camera_frame *f, const ui
 		if (isp->lsc.on) {
 			lsc_at(isp, cells_w > 1 ? (float)cx / (cells_w - 1) : 0, v_pos, gains);
 		}
-		pixel(isp, &p, v[r] * gains[0], g * 0.5f * gains[1], v[b] * gains[2], rgb + 3 * (isp->turned ? width - 1 - x : x));
+		pixel(isp, &p, v[r] * gains[0], g * 0.5f * gains[1], v[b] * gains[2], gains, rgb +3 * (isp->turned ? width - 1 - x : x));
 	}
 }
 
@@ -595,6 +719,57 @@ isp_render_nv12(const struct isp *isp, const struct hakios_camera_frame *f, cons
 		nv12_pair(line[0], line[1], width, y + (size_t)row * y_stride, second ? y + (size_t)(row + 1) * y_stride : NULL,
 		    uv + (size_t)(row / 2) * uv_stride, video_range);
 	}
+}
+
+/* (2026-12-01) isp_render_nv12()'s picture made on the GPU (src/gpu_isp.h): the kernel's arguments for this frame */
+void
+isp_gpu_params(const struct isp *isp, const struct hakios_camera_frame *f, uint32_t width, uint32_t height, bool video_range,
+    struct gisp_params *P)
+{
+	struct pipe p;
+	int r, b, g0 = -1, g1 = -1;
+
+	memset(P, 0, sizeof(*P));
+	P->width = width;
+	P->height = height;
+	P->gw = (width + 3) / 4;
+	P->n = P->gw * ((height + 1) / 2);
+	crop(isp, f, width, height, &P->x0, &P->y0, &P->cw, &P->ch);
+	P->cells_w = f->width / 2;
+	P->cells_h = f->height / 2;
+	P->stride = f->stride;
+	P->raw_off = f->header_bytes;
+	cell_places(f->bayer, &r, &b);
+	for (int j = 0; j < 4; j++) {
+		if (j != r && j != b) {
+			g1 = g0 < 0 ? g1 : j;
+			g0 = g0 < 0 ? j : g0;
+		}
+	}
+	P->r = (uint32_t)r;
+	P->b = (uint32_t)b;
+	P->g0 = (uint32_t)g0;
+	P->g1 = (uint32_t)g1;
+	P->magnified = P->cw < width && P->ch < height;
+	P->turned = isp->turned;
+	P->video_range = video_range;
+	P->lsc_on = isp->lsc.on;
+	pipe_init(isp, &p);
+	P->identity = p.identity;
+	P->y_stride = P->gw * 4;
+	P->uv_off = P->y_stride * height;
+	for (int i = 0; i < 9; i++) {
+		P->m[i] = p.m[i / 3][i % 3];
+		P->k[i] = p.k[i / 3][i % 3];
+	}
+	for (int c = 0; c < 3; c++) {
+		P->wb[c] = p.wb[c];
+	}
+	P->knee = WHITE * 0.85f;
+	P->white15 = WHITE * 0.15f;
+	P->white = WHITE;
+	memcpy(P->lsc, isp->lsc.gain, sizeof(P->lsc));
+	memcpy(P->gamma, isp->gamma, sizeof(P->gamma));
 }
 
 void
@@ -686,7 +861,7 @@ full_line(const struct isp *isp, const struct hakios_camera_frame *f, const int 
 			lsc_at(isp, w > 1 ? (float)x / (w - 1) : 0, v_pos, gains);
 		}
 		pixel(isp, p, sum[0] / (n[0] ? n[0] : 1) * gains[0], sum[1] / (n[1] ? n[1] : 1) * gains[1],
-		    sum[2] / (n[2] ? n[2] : 1) * gains[2], rgb + 3 * x);
+		    sum[2] / (n[2] ? n[2] : 1) * gains[2], gains, rgb + 3 * x);
 	}
 }
 

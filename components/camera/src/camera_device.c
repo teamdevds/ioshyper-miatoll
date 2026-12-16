@@ -38,6 +38,8 @@
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <sys/time.h>
+#include <time.h>
 #include <fcntl.h>
 #include <mach/mach_time.h>
 #include <math.h>
@@ -48,7 +50,13 @@
 #include <string.h>
 #include <unistd.h>
 #include "camera_isp.h"
+#ifdef HAKIOS_IOS27
+#include "gpu_isp_internal.h"
+#endif
 
+#ifdef HAKIOS_IOS27
+extern int hakios_camera_log;           /* (inject_capture.c: the standard error from before the Metal plug-in's pipe) */
+#endif
 void hakios_camera_say(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
 void
@@ -56,7 +64,18 @@ hakios_camera_say(const char *format, ...)
 {
 	char line[400];
 	va_list ap;
+#ifdef HAKIOS_IOS27
+	/* (12-01: the time of day, to set the camera's start against the app's own os_log lines) */
+	struct timeval tv;
+	struct tm tm;
+
+	gettimeofday(&tv, NULL);
+	localtime_r(&tv.tv_sec, &tm);
+	int n = snprintf(line, sizeof(line), "hakios: camera: %02d:%02d:%02d.%03d ", tm.tm_hour, tm.tm_min, tm.tm_sec,
+	    (int)(tv.tv_usec / 1000));
+#else
 	int n = snprintf(line, sizeof(line), "hakios: camera: ");
+#endif
 
 	va_start(ap, format);
 	n += vsnprintf(line + n, sizeof(line) - (size_t)n, format, ap);
@@ -65,7 +84,11 @@ hakios_camera_say(const char *format, ...)
 		n = sizeof(line) - 2;
 	}
 	line[n++] = '\n';
+#ifdef HAKIOS_IOS27
+	write(hakios_camera_log, line, (size_t)n);
+#else
 	write(2, line, (size_t)n);
+#endif
 }
 #define say hakios_camera_say
 
@@ -436,6 +459,7 @@ struct output {
 	void *          handler;                /* a block: ^(CVPixelBufferRef, CMTime) */
 	bool            said_shape;
 	uint64_t        delivered, refused;
+	uint32_t        told_width, told_height;        /* (the last picture's whose geometry was said) */
 	CVPixelBufferRef held[HELD];            /* the pictures given last, kept from the pool (see deliver) */
 	unsigned        held_next;
 	bool            said_pool;
@@ -447,7 +471,45 @@ static void let_go(struct output *out);
 #define OUTPUTS 3
 static const char *const output_names[OUTPUTS] = { "PrimaryScaler", "SecondaryScaler", "StillImage" };
 
+#ifdef HAKIOS_IOS27
+#define MAX_ZOOM        40              /* (12-03: the telephoto from 10, its middle quarter at 40 = "20x"; inject_camera_app.c) */
+#else
 #define MAX_ZOOM        16              /* (the most the iPhone X's wide camera zooms digitally) */
+#endif
+
+#ifdef HAKIOS_IOS27
+/*
+ * (2026-12-01) The iPhone 11's back camera is the Dual Wide: the Camera app's zoom counts from the ultra wide, so its
+ * "1x" -- the wide's whole frame -- reaches this stream as ZoomFactor 2.0 (always "stream: zoom 2.00x" at the
+ * start; the app opened at 2x). The back sensor here is the wide, so 2.0 is its whole frame: the crop is
+ * ZoomFactor / 2 (no less than 1; below 2 -- the ultra wide's range -- the whole frame too). The metadata still says
+ * the ZoomFactor asked for was applied, or the graph would crop the rest itself.
+ */
+#define BACK_BASE_ZOOM  2.0f
+/*
+ * (12-03) The ultra wide behind the same back camera: the zoom counts in the ultra wide's units already (Dual Wide), so
+ * a ZoomFactor below the wide's whole frame (2.0) is the ultra wide's sensor (the kernel's 3), cropped to what was asked.
+ * HyperOS's numbers (dumpsys media.camera): wide 9.994 mm sensor / 6.62 mm lens = 1.510, ultra 5.014 / 2.57 = 1.951 --
+ * the ultra wide sees 1.292x wider (both streamed 4096 x 2304 over the sensor's whole width). So the ultra's crop is
+ * ZoomFactor * 1.292 / 2 (no less than 1: below ZoomFactor 1.55 its whole frame, ~17.7 mm). One sensor streams at a time:
+ * a change of sensor is a pause of the preview (~0.9 s to the ultra, ~1.7 s back to the wide). Hysteresis: to the ultra
+ * below 1.97, back to the wide at 2.0 and above (the app's "1x" button is exactly 2.0).
+ */
+#define SENSOR_ULTRA    3
+#define ULTRA_TO_WIDE   1.292f
+#define ULTRA_BELOW     1.97f
+/*
+ * (12-03) ... and the telephoto above: HyperOS's tele 6.554 mm sensor / 21.77 mm lens = 0.301, the wide 1.510: 5.016x the
+ * wide, its whole frame at ZoomFactor 2 x 5.016 = 10.03 (the app's "5x" button, zoom points [1 2 10] -> [0.5 1 5]: see
+ * inject_camera_app.c). To the tele at 10 and above, back to the wide below 9.5.
+ */
+#define SENSOR_TELE     4
+#define WIDE_TO_TELE    5.016f
+#define TELE_FROM       10.0f
+#define TELE_BELOW      9.5f
+#else
+#define BACK_BASE_ZOOM  1.0f
+#endif
 
 /*
  * The device's cameras, a stream each, as the iPhone X's are in CMCapture's D22/AVCaptureSession.plist
@@ -478,11 +540,17 @@ static const struct camera {
 	 * CMCapture.framework/N104/AVCaptureSession.plist: "Photo", "Video-FullSensor-FES-30" (1080p and 720p at
 	 * 30 and the High preset), "Video-60" (back) or "Video-30" (front: UHD). None of D22's would match.
 	 */
+	/*
+	 * (12-11, owner: the photo in Photos was cut to ~2/3 of the preview) the Camera app's session runs format 1 (the
+	 * 30 fps FES one), whose crop -- the StillImage output's native size -- was 16:9 (back 4224x2376, front 4032x2268): a
+	 * 10 MP 4224x2376 photo, the middle 75% of the 4:3 preview's width. The sensors stream 4:3 since 12-03 (kernel cam6+),
+	 * so format 1's crop is 4:3 now as format 0's: the iPhone 11's 12 MP 4032x3024 photo, all of what the preview shows.
+	 */
 	{ false, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.25, 1.8, 1.4, 68.0,
-	  { { 4224, 3168, 60, true, 0, 0, 4032, 3024 }, { 4224, 3168, 30, true, 2304, 1728, 4224, 2376 },
+	  { { 4224, 3168, 60, true, 0, 0, 4032, 3024 }, { 4224, 3168, 30, true, 2304, 1728, 4032, 3024 },
 	    { 4224, 2384, 60, true, 0, 0, 4224, 2376 } }, 0x0503 },       /* N104's DefaultSensorIDs */
 	{ true, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 2.71, 2.2, 1.0, 70.0,
-	  { { 4032, 3024, 30, true, 0, 0, 4032, 3024 }, { 4032, 3024, 30, true, 2112, 1584, 4032, 2268 },
+	  { { 4032, 3024, 30, true, 0, 0, 4032, 3024 }, { 4032, 3024, 30, true, 2112, 1584, 4032, 3024 },
 	    { 4032, 2272, 30, true, 0, 0, 4032, 2268 } }, 0x0514 },
 #else
 	{ false, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.0, 1.8, 1.22, 65.0,
@@ -491,6 +559,8 @@ static const struct camera {
 	  { { 3088, 2320, 30 }, { 3840, 2160, 30 } } },        /* "Photo", "Video-30" */
 #endif
 };
+
+struct stream;
 
 /* the kernel's sensor whose frames a camera shows: the board's; a phone with no front camera gives the back one's */
 static uint32_t
@@ -524,7 +594,50 @@ struct stream {
 	volatile bool   graph_running;  /* the capture graph has started this stream: frames may be given out */
 	int             torch;
 	uint64_t        frames, stills_given;
+	uint32_t        alt;            /* (iOS 27, the back camera) the other back sensor the zoom wants: 0 the wide, 3 ultra, 4 tele */
+	uint64_t        alt_asked;      /* (mach time) when it was asked for: no frame of it in 5 s -> the wide again */
 };
+
+/*
+ * (12-03 all118: the ultra wide asked for, powered and streaming, but no frame of it came -- the preview black, and black at
+ * every open after, the app keeping its zoom) A back sensor other than the wide is given up for the rest of the process
+ * after a try that brought no frame in 5 s: the wide's frames again, whatever the zoom. A bit per kernel sensor number.
+ */
+static uint32_t alt_failed;
+
+#ifdef HAKIOS_IOS27
+/* the back sensor for a zoom, from the one streaming now (hysteresis both ways); 0 = the wide */
+static uint32_t
+alt_for_zoom(uint32_t now, float zoom)
+{
+	uint32_t want = 0;
+
+	if (now == SENSOR_ULTRA ? zoom < BACK_BASE_ZOOM : zoom < ULTRA_BELOW) {
+		want = SENSOR_ULTRA;
+	} else if (now == SENSOR_TELE ? zoom >= TELE_BELOW : zoom >= TELE_FROM) {
+		want = SENSOR_TELE;
+	}
+	return alt_failed & (1u << want) ? 0 : want;
+}
+
+static const char *
+alt_name(uint32_t alt)
+{
+	return alt == SENSOR_ULTRA ? "ultra wide" : alt == SENSOR_TELE ? "telephoto" : "wide";
+}
+#endif
+
+/* (12-03) the sensor a stream shows now: the camera's, or the ultra wide for a back camera zoomed out past the wide's frame */
+static uint32_t
+stream_sensor(const struct stream *s, const struct hakios_camera_frame *head)
+{
+#ifdef HAKIOS_IOS27
+	if (!s->camera->front && s->alt != 0 && !(alt_failed & (1u << s->alt))) {
+		return s->alt;
+	}
+#endif
+	return sensor_of(s->camera, head);
+}
 
 static struct stream *
 stream_of(CMBaseObjectRef o)
@@ -758,7 +871,7 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			return ERR_PARAM;
 		}
 		s->format_index = (int)i;
-		say("stream: format %lld", (long long)i);
+		say("stream: the %s's format %lld", s->camera->name, (long long)i);
 		return 0;
 	}
 	if (key_is(key, "ZoomFactor")) {
@@ -1063,7 +1176,7 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
 	 * (-[BWMultiStreamCameraSourceNode _ispAppliedZoomFactorFromSampleBufferMetadataDictionary:outputIndex:])
 	 * and would make up the rest of what was asked for itself; without it, a zoomed preview stood still.
 	 */
-	md_put(m, MD_ZOOM, number_f(isp->zoom));
+	md_put(m, MD_ZOOM, number_f(isp->asked_zoom > 0 ? isp->asked_zoom : isp->zoom));
 	return m;
 }
 
@@ -1080,6 +1193,17 @@ planes_drawable(CVPixelBufferRef pb, uint32_t pf, uint32_t width, uint32_t heigh
 	    CVPixelBufferGetHeightOfPlane(pb, 1) >= ((size_t)height + 1) / 2;
 }
 
+/* the first picture of this size to this output */
+static bool
+new_size(struct output *out, uint32_t width, uint32_t height)
+{
+	bool fresh = out->told_width != width || out->told_height != height;
+
+	out->told_width = width;
+	out->told_height = height;
+	return fresh;
+}
+
 /* True: a picture went to the output (no buffer free, or one of a shape this does not draw: false) */
 static bool
 deliver(struct stream *s, struct output *out, const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw,
@@ -1088,7 +1212,6 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	CVPixelBufferRef pb = output_buffer(out);
 	uint32_t pf, width, height;
 
-	(void)s;
 	if (pb == NULL) {
 		return false;
 	}
@@ -1124,9 +1247,24 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		return false;
 	}
 
+	if (new_size(out, width, height) || strcmp(out->name, "StillImage") == 0) {
+		uint32_t x0, y0, cw, ch;
+
+		isp_crop(isp, f, width, height, &x0, &y0, &cw, &ch);
+		say("%s geometry: %s, %ux%u of the sensor's %ux%u at %u,%u (zoom %.2f, %s) -> %ux%u: a circle %.3f as wide as high",
+		    out->name, s->camera->name, 2 * cw, 2 * ch, f->width, f->height, 2 * x0, 2 * y0, isp->zoom,
+		    isp->turned ? "turned 180" : "not turned", width, height, (double)width / cw / ((double)height / ch));
+	}
+
 	struct render_job job = { isp, f, raw, pb, pf, width, height, 8, strcmp(out->name, "StillImage") == 0 && pf != PF_BGRA };
 	uint64_t began = mach_absolute_time();
 
+#ifdef HAKIOS_IOS27
+	/* (2026-12-01) the moving picture on the GPU (src/gpu_isp.c); a photograph, BGRA, or a GPU that cannot: the processor's */
+	if (!job.still && pf != PF_BGRA && gpu_isp_render(isp, f, (const uint8_t *)f, pb, width, height, pf == PF_420V)) {
+		job.done = job.pieces;
+	} else
+#endif
 	dispatch_apply_f(job.pieces, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job, render_piece);
 	/*
 	 * Under iOS 27 here the preview showed the picture in bands, the rest of each frame black, at 6.5 frames a second;
@@ -1457,8 +1595,9 @@ load_tuning(struct isp *isp, const struct hakios_camera_frame *f)
 		say("the %s's colour tuning from %s: %u colour matrices' lights, %u lens shadings'", f->chip, path,
 		    isp->tuning->ccm.lights, isp->tuning->lsc.lights);
 	} else {
-		say("no colour tuning for the %s (%s): no colour matrix, no lens shading", chip, path);
-		isp_set_ccm(isp, (const float[9]){ 1, 0, 0, 0, 1, 0, 0, 0, 1 });
+		say("no colour tuning for the %s (%s): a typical colour matrix, no lens shading", chip, path);
+		/* (popsicle: none of its sensors has a file; identity left the pictures grey -- 16.5's matrix, rows sum to 1) */
+		isp_set_ccm(isp, (const float[9]){ 1.70f, -0.55f, -0.15f, -0.25f, 1.55f, -0.30f, 0.00f, -0.60f, 1.60f });
 		isp->lsc.on = false;
 	}
 }
@@ -1477,6 +1616,63 @@ same_shape(const struct hakios_camera_frame *f, const struct hakios_camera_frame
  */
 static bool kernel_fault;
 
+/* a frame's memory let go: the GPU's (gpu_isp_frame()) is kept for the next frames */
+static void
+frame_free(uint8_t *buffer)
+{
+#ifdef HAKIOS_IOS27
+	if (gpu_isp_owns(buffer)) {
+		return;
+	}
+#endif
+	free(buffer);
+}
+
+/* milliseconds since a mach_absolute_time() */
+static uint64_t
+ms_since(uint64_t then)
+{
+	static mach_timebase_info_data_t tb;
+
+	if (tb.denom == 0) {
+		mach_timebase_info(&tb);
+	}
+	return (mach_absolute_time() - then) * tb.numer / tb.denom / 1000000;
+}
+
+/*
+ * (12-03) A fault of the kernel's (EIO: a run that ended by itself -- the ultra wide's start that sends nothing, now and
+ * then) cleared by a close and an open, the stream's own sensor asked for again: three times a stream. Until now the
+ * first fault ended the frames for the rest of the process: the preview black at every open until a reboot (all119).
+ * A sensor other than the wide that failed is given up (the wide again).
+ */
+static bool
+reopen_after_fault(struct stream *s, int *device, unsigned *reopens)
+{
+	struct hakios_camera_command c = { .command = HAKIOS_CAMERA_SENSOR, .b = ~0u };
+
+	if (*reopens >= 3) {
+		return false;
+	}
+	(*reopens)++;
+#ifdef HAKIOS_IOS27
+	/* (the wide again for now; the zoom asks for the other one again at the next frame -- the 5 s rule gives it up) */
+	s->alt = 0;
+	s->alt_asked = 0;
+#endif
+	close(*device);
+	usleep(500000);
+	*device = open(HAKIOS_CAMERA_DEVICE, O_RDWR);
+	if (*device < 0) {
+		say("a fault of the kernel's camera, and %s cannot be opened again (%s)", HAKIOS_CAMERA_DEVICE, strerror(errno));
+		return false;
+	}
+	c.a = s->camera->front ? 2 : 1;
+	(void)write(*device, &c, sizeof(c));
+	say("a fault of the kernel's camera: closed and opened again (%u of 3), the %s asked for", *reopens, s->camera->name);
+	return true;
+}
+
 static void *
 worker(void *context)
 {
@@ -1489,7 +1685,10 @@ worker(void *context)
 	size_t bytes = 0;
 	uint32_t tuned_for = ~0u;
 	bool switched = false;
+	unsigned stale = 0;     /* (another camera's frames since the switch asked at the open) */
+	unsigned reopens = 0;   /* (12-03) the device closed and opened again after a fault of the kernel's (see reopen_after_fault) */
 	float lux = -1, cct = -1;
+	uint64_t taken = 0, work = 0, work_frames = 0;
 	struct af af = { 0 };
 	int device = open(HAKIOS_CAMERA_DEVICE, O_RDWR), failures = 0;
 
@@ -1504,24 +1703,67 @@ worker(void *context)
 		return NULL;
 	}
 	isp_init(&isp);
+#ifdef HAKIOS_IOS27
+	/*
+	 * (2026-12-01) The camera this stream is, told before the first frame: the kernel otherwise starts its LAST sensor
+	 * (the front one, after Face ID) at the open, and the switch below came only after ~58 of its frames (2+ s of the
+	 * wrong sensor powered up, streamed and powered down before the right one began). The board's numbers: back 1,
+	 * front 2 (camera_sm8850.c DARWIN_BACK / DARWIN_FRONT). A board without one answers ENODEV: the switch below stays.
+	 */
+	{
+		struct hakios_camera_command c = { .command = HAKIOS_CAMERA_SENSOR, .a = s->camera->front ? 2 : s->alt ? s->alt : 1,
+			.b = ~0u };
+
+		if (write(device, &c, sizeof(c)) == (ssize_t)sizeof(c)) {
+			say("the %s asked for at the open (before the kernel's last sensor starts)", s->camera->name);
+			/*
+			 * (all63 12-01: asked again at the first frame of the other camera -- the frames already on their way --
+			 * the kernel was switched twice in a row and the front camera gave no frame at all. The switch below
+			 * now only if the other camera's frames go on: ~2 s of them)
+			 */
+			switched = true;
+		}
+	}
+#endif
 	while (__atomic_load_n(&s->running, __ATOMIC_ACQUIRE) && failures < 5) {
 		ssize_t n;
+
+#ifdef HAKIOS_IOS27
+		/* (12-03) another back sensor asked for and no frame of it in 5 s: given up, the wide again (see alt_failed) */
+		if (s->alt != 0 && s->alt_asked != 0 && ms_since(s->alt_asked) > 5000) {
+			struct hakios_camera_command sw = { .command = HAKIOS_CAMERA_SENSOR, .a = 1, .b = ~0u };
+
+			alt_failed |= 1u << s->alt;
+			say("the %s gave no frame in 5 s: given up, the wide again (kernel sensor 1)", alt_name(s->alt));
+			s->alt = 0;
+			s->alt_asked = 0;
+			switched = true;
+			stale = 0;
+			(void)write(device, &sw, sizeof(sw));
+		}
+#endif
 
 		if (buffer == NULL) {
 			n = read(device, &head, sizeof(head));
 			if (n != (ssize_t)sizeof(head)) {
 				failures += n < 0 && errno == EAGAIN ? 0 : 1;
 				if (n < 0 && errno == EIO) {
+					if (reopen_after_fault(s, &device, &reopens)) {
+						switched = true;
+						stale = 0;
+						failures = 0;
+						continue;
+					}
 					say("the kernel's camera has had a fault: no frames");
 					__atomic_store_n(&kernel_fault, true, __ATOMIC_RELEASE);
 					break;
 				}
 				continue;
 			}
-			if (head.sensor != sensor_of(s->camera, &head)) {
+			if (head.sensor != stream_sensor(s, &head)) {
 				/* another camera's frames (the kernel's last sensor): changed, and the next ones are this one's */
-				if (!switched) {
-					struct hakios_camera_command c = { .command = HAKIOS_CAMERA_SENSOR, .a = sensor_of(s->camera, &head), .b = ~0u };
+				if (!switched || ++stale == 60) {
+					struct hakios_camera_command c = { .command = HAKIOS_CAMERA_SENSOR, .a = stream_sensor(s, &head), .b = ~0u };
 
 					switched = true;
 					say("the kernel's frames are camera %u's: to %u, the %s", head.sensor, c.a, s->camera->name);
@@ -1540,7 +1782,16 @@ worker(void *context)
 				continue;
 			}
 			bytes = head.header_bytes + (size_t)head.stride * head.height;
+#ifdef HAKIOS_IOS27
+			/*
+			 * (2026-12-01) the processor's own memory, not the GPU's: all64 read the frame into a Metal buffer's memory,
+			 * which is uncached for the processor, and the exposure, white balance and focus reading it made the preview
+			 * ~3 frames a second. gpu_isp_render() copies the frame over (writes to it are quick).
+			 */
 			buffer = malloc(bytes);
+#else
+			buffer = malloc(bytes);
+#endif
 			if (buffer == NULL) {
 				say("no memory for a frame of %zu bytes", bytes);
 				break;
@@ -1560,11 +1811,19 @@ worker(void *context)
 		 */
 		if (n >= (ssize_t)sizeof(head) && !same_shape(f, &head)) {
 			say("the kernel's frames changed shape (%ux%u, camera %u): sized again", f->width, f->height, f->sensor);
-			free(buffer);
+			frame_free(buffer);
 			buffer = NULL;
 			continue;
 		}
 		if (n != (ssize_t)bytes) {
+			if (n < 0 && errno == EIO && reopen_after_fault(s, &device, &reopens)) {
+				frame_free(buffer);
+				buffer = NULL;
+				switched = true;
+				stale = 0;
+				failures = 0;
+				continue;
+			}
 			if (n < 0 && errno == EIO) {
 				say("the kernel's camera has had a fault: no more frames");
 				__atomic_store_n(&kernel_fault, true, __ATOMIC_RELEASE);
@@ -1575,14 +1834,45 @@ worker(void *context)
 		}
 		failures = 0;
 
+#ifdef HAKIOS_IOS27
+		/*
+		 * (12-03) the back camera's sensor by the zoom: the ultra wide below the wide's whole frame. The switch is asked at
+		 * once; this sensor's frames go on being shown (cropped as well as they can be) until the other's come, and the
+		 * header path above lets the old one's be (stale counts from here, as after the switch at the open).
+		 */
+		if (!s->camera->front) {
+			uint32_t want = alt_for_zoom(s->alt, s->zoom);
+
+			if (s->alt != 0 && f->sensor == s->alt && s->alt_asked != 0) {
+				say("the %s's first frame, %llu ms after it was asked for", alt_name(s->alt),
+				    (unsigned long long)ms_since(s->alt_asked));
+				s->alt_asked = 0;
+			}
+			if (want != s->alt) {
+				struct hakios_camera_command sw = { .command = HAKIOS_CAMERA_SENSOR, .a = want ? want : f->darwin_back, .b = ~0u };
+
+				s->alt = want;
+				s->alt_asked = want ? mach_absolute_time() : 0;
+				switched = true;
+				stale = 0;
+				say("zoom %.2fx: to the %s (kernel sensor %u)", s->zoom, alt_name(want), sw.a);
+				(void)write(device, &sw, sizeof(sw));
+			}
+		}
+#endif
+
 		const uint8_t *raw = buffer + f->header_bytes;
 		struct hakios_camera_command c;
 
+		uint64_t work_began = mach_absolute_time();
+
 		isp_measure(&isp, f, raw, &st);
-		isp_awb(&isp, &st);
+		isp_awb(&isp, f, &st);
 		if (f->sensor != tuned_for) {
 			tuned_for = f->sensor;
 			load_tuning(&isp, f);
+			/* (12-03: another sensor -- the ultra wide and back -- its lens where the kernel puts it, the search anew) */
+			memset(&af, 0, sizeof(af));
 		}
 		/*
 		 * Slowly, a second or so: the colour temperature is guessed from the white balance, the tuning it
@@ -1591,7 +1881,13 @@ worker(void *context)
 		lux = lux < 0 ? lux_index(&isp, f) : lux * 0.9f + lux_index(&isp, f) * 0.1f;
 		cct = cct < 0 ? colour_temperature(&isp) : cct * 0.97f + colour_temperature(&isp) * 0.03f;
 		isp_tune(&isp, lux, cct);
-		isp.zoom = s->zoom;
+		isp.asked_zoom = s->zoom;
+#ifdef HAKIOS_IOS27
+		isp.zoom = s->camera->front ? s->zoom : f->sensor == SENSOR_ULTRA ? fmaxf(1.0f, s->zoom * ULTRA_TO_WIDE / BACK_BASE_ZOOM) :
+		    f->sensor == SENSOR_TELE ? fmaxf(1.0f, s->zoom / (BACK_BASE_ZOOM * WIDE_TO_TELE)) : fmaxf(1.0f, s->zoom / BACK_BASE_ZOOM);
+#else
+		isp.zoom = s->camera->front ? s->zoom : fmaxf(1.0f, s->zoom / BACK_BASE_ZOOM);
+#endif
 		isp.turned = f->upside_down;
 		if (isp_ae(&isp, f, &st, &c)) {
 			(void)write(device, &c, sizeof(c));
@@ -1605,6 +1901,7 @@ worker(void *context)
 		}
 		af_frame(device, &af, f, raw, s->af_window, s->af_locked);
 		s->frames++;
+		taken++;
 
 		CFDictionaryRef metadata = frame_metadata(&isp, f, &st, s->port);
 
@@ -1653,13 +1950,31 @@ worker(void *context)
 		if (metadata != NULL) {
 			CFRelease(metadata);
 		}
+		/* (popsicle, 2026-11-25) the white balance's way and the time a frame takes here, for the first frames and every 30th */
+		work += mach_absolute_time() - work_began;
+		work_frames++;
+		if (taken <= 5 || taken == 10 || taken == 20 || taken % 30 == 0) {
+			static mach_timebase_info_data_t tb;
+
+			if (tb.denom == 0) {
+				mach_timebase_info(&tb);
+			}
+			say("awb: the %s's frame %llu (%llu taken): gains R %.2f B %.2f on their way to %.2f %.2f (grey world %.2f %.2f of %u %%, nearly "
+			    "grey %.2f %.2f of %u %%, weight %.2f); levels %.0f %.0f %.0f; %.0f ms of work a frame", s->camera->name, f->sequence,
+			    taken, isp.wb[0], isp.wb[2], isp.wb_to[0], isp.wb_to[1], st.grey[0] > 0 ? 1 / st.grey[0] : 0,
+			    st.grey[1] > 0 ? 1 / st.grey[1] : 0, st.cells ? (unsigned)(st.grey_cells * 100ull / st.cells) : 0,
+			    st.neutral[0] > 0 ? 1 / st.neutral[0] : 0, st.neutral[1] > 0 ? 1 / st.neutral[1] : 0,
+			    st.cells ? (unsigned)(st.neutral_cells * 100ull / st.cells) : 0, isp.wb_neutral, st.mean[0], st.mean[1], st.mean[2],
+			    (double)(work / work_frames) * tb.numer / tb.denom / 1e6);
+			work = work_frames = 0;
+		}
 		if (s->frames == 1 || s->frames % 300 == 0) {
 			say("frame %llu: exposure %.1f ms, gain %.1fx, digital %.2fx, green %.0f above black; white balance R %.2f "
 			    "B %.2f, lux index %.0f, about %.0f K", f->sequence, f->exposure_lines * (double)f->line_ns / 1e6,
 			    (double)f->gain / f->gain_unity, isp.digital, st.mean[1], isp.wb[0], isp.wb[2], lux, cct);
 		}
 	}
-	free(buffer);
+	frame_free(buffer);
 	close(device);
 	if (isp.tuning != NULL) {
 		/* (isp_load_tuning()'s: else a start of the camera's -- a turn to the other one -- leaves a tuning behind each time) */

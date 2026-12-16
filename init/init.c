@@ -938,6 +938,172 @@ put_preferences(const char *path, const void *data, size_t len, int mode, int ui
 	return good ? 0 : -1;
 }
 
+/*
+ * (popsicle, 2026-11-23) LaunchServices' database (lsd's container: /private/var/containers/Data/System/UUID/Library/Caches/
+ * com.apple.LaunchServices*) moved to /private/var/tmp/NAME.before-reset: lsd builds it anew from what is installed, and an app
+ * that came into the system image after the database was made is registered then (with /private/var kept between boots, lsd
+ * otherwise looks at /Applications again only when the system's build changes). With layout_reset=1.
+ */
+/* every *.csstore file under DIR (to DEPTH levels) moved to /private/var/tmp/NAME.before-reset; how many */
+static int
+find_csstores(const char *dir, int depth)
+{
+	char buf[4096], path[1024];
+	static char to[1024];
+	off_t pos = 0;
+	ssize_t n;
+	int fd = open(dir, O_RDONLY | O_DIRECTORY, 0), moved = 0;
+
+	while (fd >= 0 && (n = getdirentries(fd, buf, sizeof(buf), &pos)) > 0) {
+		for (char *q = buf; q < buf + n;) {
+			struct dirent *de = (struct dirent *)(void *)q;
+			size_t len = de->d_namlen;
+
+			if (de->d_reclen == 0) {
+				break;
+			}
+			q += de->d_reclen;
+			if (de->d_name[0] == '.' || len > 200 || strlen(dir) + len + 2 > sizeof(path)) {
+				continue;
+			}
+			strcpy(path, join(dir, "/", de->d_name));
+			if (de->d_type == DT_DIR) {
+				if (depth > 0) {
+					moved += find_csstores(path, depth - 1);
+				}
+			} else if (len > 8 && strcmp(de->d_name + len - 8, ".csstore") == 0) {
+				strcpy(to, join("/private/var/tmp/", de->d_name, ".before-reset"));
+				if (rename(path, to) == 0) {
+					printf("  %s: set aside\n", path);
+					moved++;
+				} else {
+					printf("  %s: %s\n", path, strerror(errno));
+				}
+			}
+		}
+	}
+	if (fd >= 0) {
+		close(fd);
+	}
+	return moved;
+}
+
+/*
+ * (popsicle, 2026-11-23) LaunchServices' database ("NAME-NNN-v2.csstore", wherever lsd keeps it) set aside: lsd builds it anew from
+ * what is installed, and an app that came into the system image after the database was made is registered then (with
+ * /private/var kept between boots, lsd otherwise looks at /Applications again only when the system's build changes).
+ */
+static void
+set_aside_launchservices(void)
+{
+	printf("  LaunchServices: %d .csstore files set aside (lsd builds its database anew)\n", find_csstores("/private/var", 7));
+}
+
+/*
+ * (popsicle, 2026-11-23) MobileGestalt's cache, made anew at every boot: /private/var is kept on the storage now, and the cache kept
+ * with it answered from the device tree of the boot that made it -- the flashlight of torch=N (camera-flash) stayed unknown to
+ * Control Center, as anything else a boot-arg puts into the device tree would. MobileGestaltHelper writes it again soon after
+ * launchd starts it (mg_extra island-boot then puts the island back). Boot-arg mg_keep=1 keeps it.
+ */
+/*
+ * (2026-12-10) ...but only when the boot line changed since the boot that made it (MG_LINE keeps that line, without the
+ * words that change at every boot: epoch=). Removed at every boot, the cache came back without mg_extra's answers (the
+ * island, cellular, the gaming tier ...), and mg_extra ended SpringBoard to put the island back: a respring at EVERY
+ * boot (kernel.prof3-1210: "SIGTERM to SpringBoard from mg_extra"). The device tree is the loader's from the same line,
+ * so the same line is the same tree; a new system build is MobileGestalt's own reason to make it anew.
+ */
+#define MG_LINE "/private/var/db/hakios.mg-cache-line"
+
+static void
+mg_cache_fresh(void)
+{
+	static const char cache[] = "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/"
+	    "com.apple.MobileGestalt.plist";
+	static char args[1600], line[1600], before[1600];
+	const char *keep = boot_arg("mg_keep");
+	size_t len = sizeof(args) - 1, used = 0;
+	ssize_t got = -1;
+	int fd;
+	struct stat st;
+
+	if (keep != NULL && strcmp(keep, "1") == 0) {
+		return;
+	}
+	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) {
+		len = 0;
+	}
+	args[len < sizeof(args) ? len : sizeof(args) - 1] = 0;
+	for (char *p = args; *p;) {
+		char *word;
+
+		while (*p == ' ') {
+			p++;
+		}
+		for (word = p; *p && *p != ' '; p++) {
+		}
+		if (p > word && strncmp(word, "epoch=", 6) != 0 && used + (size_t)(p - word) + 2 < sizeof(line)) {
+			memcpy(line + used, word, (size_t)(p - word));
+			used += (size_t)(p - word);
+			line[used++] = ' ';
+		}
+	}
+	line[used] = 0;
+	if ((fd = open(MG_LINE, O_RDONLY, 0)) >= 0) {
+		got = read(fd, before, sizeof(before) - 1);
+		close(fd);
+	}
+	before[got > 0 ? got : 0] = 0;
+	if (used > 0 && got > 0 && strcmp(before, line) == 0 && stat(cache, &st) == 0) {
+		printf("  MobileGestalt's cache: kept (the boot line is the one of the boot that made it)\n");
+		return;
+	}
+	if (unlink(cache) == 0) {
+		printf("  MobileGestalt's cache: removed (%s; made anew from this boot's device tree; mg_keep=1 keeps it)\n",
+		    got > 0 ? "the boot line changed" : "no line kept from the boot that made it");
+	}
+	if (used > 0 && (fd = open(MG_LINE ".new", O_WRONLY | O_CREAT | O_TRUNC, 0644)) >= 0) {
+		const int whole = write(fd, line, used) == (ssize_t)used;
+
+		close(fd);
+		if (!whole || rename(MG_LINE ".new", MG_LINE) != 0) {
+			unlink(MG_LINE ".new");
+		}
+	}
+}
+
+/*
+ * (popsicle, 2026-11-23) boot-arg layout_reset=1: the home screen as on a fresh install. /private/var is kept on the phone's
+ * storage now, so SpringBoard keeps the layout it saved and puts apps that came later at its end; with its saved layout set
+ * aside (renamed, not removed: ".before-reset"), it lays out Apple's own default again (SpringBoard.app's
+ * DefaultIconState~iphone.plist). For one boot: the next one keeps what this one makes.
+ */
+static void
+reset_layout(void)
+{
+	static const char *const pairs[][2] = {
+		{ "/private/var/mobile/Library/SpringBoard/IconState.plist",
+		  "/private/var/mobile/Library/SpringBoard/IconState.plist.before-reset" },
+		{ "/private/var/mobile/Library/SpringBoard/DesiredIconState.plist",
+		  "/private/var/mobile/Library/SpringBoard/DesiredIconState.plist.before-reset" },
+	};
+	const char *v = boot_arg("layout_reset");
+
+	if (v == NULL || strcmp(v, "1") != 0) {
+		return;
+	}
+	printf("\n-- the home screen: Apple's default layout (layout_reset=1) --\n");
+	for (unsigned i = 0; i < sizeof(pairs) / sizeof(pairs[0]); i++) {
+		if (rename(pairs[i][0], pairs[i][1]) == 0) {
+			printf("  %s: set aside\n", pairs[i][0]);
+		} else if (errno != 2) {           /* (ENOENT: libmini has no errno.h names) */
+			printf("  %s: %s\n", pairs[i][0], strerror(errno));
+		} else {
+			printf("  %s: none\n", pairs[i][0]);
+		}
+	}
+	set_aside_launchservices();
+}
+
 /* A preferences file of mobile's (mode 0600) holding TEXT, and a line saying whether it was set. */
 static void
 write_preferences(const char *path, const char *text, const char *what)
@@ -1072,6 +1238,22 @@ mount_writable(void)
 				printf("  %s: %s\n", f[4], strerror(errno));
 			}
 			files++;
+		} else if (count == 6 && f[0][0] == 'F') {
+			/*
+			 * (2026-12-01) the same, but only when the phone has no such file yet. With var_flash=ufs /private/var is
+			 * the phone's own between boots, and an "f" line truncates it at EVERY boot: the baked Apple Account's
+			 * Accounts3.sqlite (root26-darwin.sh APPLEID_STATE) put back each time threw away what accountsd had
+			 * written since -- a "Not Now" to its password alert came back at the next boot.
+			 */
+			struct stat had;
+
+			if (lstat(f[4], &had) != 0) {
+				if (!copy_file(in_image(f[5]), f[4], (int)parse_number(f[1], 8), (int)parse_number(f[2], 10),
+				    (int)parse_number(f[3], 10))) {
+					printf("  %s: %s\n", f[4], strerror(errno));
+				}
+				files++;
+			}
 		}
 		if (!end) {
 			break;
@@ -1141,7 +1323,17 @@ mount_writable(void)
 				printf("  the prefix on /private/preboot/jb-rw: %s\n", strerror(errno));
 			}
 		}
-		grafted = graft_tree(jb, to, 1, &dirs, &entries);
+		/*
+		 * (popsicle, 2026-11-23) /private/var is kept on the phone's storage: a prefix there from an earlier boot is the
+		 * user's, with what Sileo installed since -- kept as it is, not grafted again (graft_tree would refuse anyway:
+		 * its first step makes the directory).
+		 */
+		if (lstat(to, &st) == 0) {
+			printf("  %s: kept from an earlier boot (/private/var is on the storage)\n", to);
+			grafted = 1;
+		} else {
+			grafted = graft_tree(jb, to, 1, &dirs, &entries);
+		}
 
 		/*
 		 * All of it belongs to root, as it does on a phone, but for the user's corner of it: an
@@ -2061,17 +2253,34 @@ test_time(void)
  * etc/inject.conf is one line, "LIBRARY NAME NAME ...": the kernel starts the programs with
  * these file names with the library inserted (sysctl kern.exec_inject, see libhakios).
  */
+/* the start of a line of inject.conf, for one log line */
+static const char *
+inject_head(const char *s)
+{
+	static char head[100];
+	size_t n = strlen(s);
+
+	if (n >= sizeof(head)) {
+		n = sizeof(head) - 1;
+	}
+	memcpy(head, s, n);
+	head[n] = 0;
+	return head;
+}
+
 static void
 configure_inject(void)
 {
 	/*
-	 * 4 KB and not 512 bytes: the file was already 267 bytes with three insertions in it,
+	 * 16 KB (4 KB until 12-08, 512 bytes before): the file was already 267 bytes with three insertions in it,
 	 * half the buffer, and what overflowing it does is the worst of the three places this
 	 * pattern was in. The tail is not dropped -- it is handed to kern.exec_inject as half a
 	 * program name, which then matches nothing, so the insertion simply never happens and
-	 * nothing says why.
+	 * nothing says why. (12-08) The KERNEL's buffer is another matter: kernels up to heat4 keep 4096 bytes and
+	 * refuse a longer string whole -- no library in any program, SpringBoard dying over and over. So when it
+	 * refuses, whole lines are left out from the end, each one said ("LEFT OUT"), until it takes the rest.
 	 */
-	char conf[4096];
+	static char conf[16384];
 	long n = (long)read_whole(in_image("/etc/inject.conf"), conf, sizeof(conf));
 
 	if (n < 0) {
@@ -2090,11 +2299,21 @@ configure_inject(void)
 			conf[i] = ';';
 		}
 	}
-	if (sysctlbyname("kern.exec_inject", NULL, NULL, conf, (size_t)n + 1) == 0) {
-		printf("init: library insertion: %s\n", conf);
-	} else {
-		printf("init: kern.exec_inject: error %d\n", errno);
+	while (n > 0) {
+		long cut;
+
+		if (sysctlbyname("kern.exec_inject", NULL, NULL, conf, (size_t)n + 1) == 0) {
+			printf("init: library insertion: %s\n", conf);
+			return;
+		}
+		for (cut = n; cut > 0 && conf[cut] != ';'; cut--) {
+		}
+		printf("init: kern.exec_inject: error %d for %ld bytes; LEFT OUT: %s\n", errno, n,
+		    inject_head(cut > 0 ? conf + cut + 1 : conf));
+		conf[cut] = 0;
+		n = cut;
 	}
+	printf("init: kern.exec_inject: no library inserted\n");
 }
 
 /*
@@ -2160,6 +2379,8 @@ main(int argc, char **argv, char **envp)
 	show_system();
 	mount_writable();
 	restore_var();
+	reset_layout();
+	mg_cache_fresh();
 	clock_floor();
 	clock_rtc();
 	forget_old_modulation();

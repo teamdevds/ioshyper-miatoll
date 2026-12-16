@@ -14,6 +14,8 @@ struct payload_info {
 	const uint8_t *identity;        /* which iPhone Darwin is told it runs on (identity_given.c), when the payload says */
 	uint32_t identity_size;
 	int usb_mode;
+	const char *autoboot;          /* partitions to start from with no host (autoboot.c), "boot_b" */
+	const char *menu;              /* the boot menu of slot b: "TLMM:GPIO:SECONDS" (autoboot.c) */
 };
 
 /*
@@ -199,7 +201,8 @@ parse_payload(struct payload_info *pi, int verbose)
 			print("payload entry '%s' says %x bytes, %x are left: the payload is damaged\n", name, (uint64_t)e->size, left);
 			return payload_damaged(pi);
 		}
-		if ((str_eq(name, "cmdline") || str_eq(name, "physbase") || str_eq(name, "rdres") || str_eq(name, "checkpoint")) &&
+		if ((str_eq(name, "cmdline") || str_eq(name, "physbase") || str_eq(name, "rdres") || str_eq(name, "checkpoint") ||
+		     str_eq(name, "autoboot") || str_eq(name, "menu")) &&
 		    !payload_text(text, e->size)) {
 			print("payload entry '%s' has no end to its text: the payload is damaged\n", name);
 			return payload_damaged(pi);
@@ -221,6 +224,10 @@ parse_payload(struct payload_info *pi, int verbose)
 		} else if (str_eq(name, "identity")) {
 			pi->identity = p + sizeof(*e);           /* made from the IPSW of whoever boots it: identity_given.c */
 			pi->identity_size = e->size;
+		} else if (str_eq(name, "menu")) {
+			pi->menu = text;                          /* the boot menu (autoboot.c) */
+		} else if (str_eq(name, "autoboot")) {
+			pi->autoboot = text;                      /* start from these partitions first (autoboot.c) */
 		} else if (str_eq(name, "usb")) {
 			pi->usb_mode = 1;                         /* stay in the loader and take commands over USB */
 		}

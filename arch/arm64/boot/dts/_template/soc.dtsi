@@ -54,6 +54,10 @@
 		//                              // arbiter's; cnfg above is then that bus's own. The
 		//                              // drivers tell version 7 by the arbiter's version register.
 		//                              // Optional; 0 (the first bus) if left out
+		cnfg-bus1 = <0>;                // arbiter version 8 only: the SECOND bus's table of owners (the "cnfg" of
+		//                              // that bus's node), for a part whose PMIC is on it (bluetooth { }
+		//                              // enable-bus = <1>); its channels follow the first bus's in channel-map,
+		//                              // the observer and the channels. Optional; 0 or left out: not reached
 	};
 
 	// The SMMU between the SoC's devices and memory, for the part drivers that give a device its addresses

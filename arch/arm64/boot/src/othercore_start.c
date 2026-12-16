@@ -52,6 +52,50 @@ psci_call(uint64_t function, uint64_t a1, uint64_t a2, uint64_t a3)
 }
 
 /*
+ * (2026-12-14) This core while the kernel runs: it answers the kernel's storage requests (block_poll), feeds the watchdog
+ * and watches the heartbeat -- and between them it used to spin, at full speed, for as long as iOS ran: one of the 8 cores
+ * busy all the time, idle or not, heat and battery for nothing (the owner: heat is one of the three things to fix).
+ * Now, when no request has come for DOZE_AFTER_US, it dozes between looks: WFE, woken by the architected timer's event
+ * stream every 2^(DOZE_EVNTI + 1) ticks of the 19.2 MHz counter (~27 us), or sooner by any event. While requests come it
+ * spins as before, so storage is as fast as it was; the first request after a quiet spell waits ~13 us more on average.
+ * CNTKCTL_EL1 (this core's own register) is put back as it was when the kernel is back. The event stream is tried
+ * first, with the firmware's interrupts still on (a WFE wakes for them too): if 64 WFEs take far longer than 64 periods,
+ * there is no stream, and this core spins as before. core0_doze=0 turns it off.
+ */
+#define DOZE_EVNTI              8               /* bit 8 of CNTVCT: an event every 512 ticks = 26.7 us at 19.2 MHz */
+#define DOZE_AFTER_US           2000            /* quiet this long: doze */
+#define CNTKCTL_EVNTEN          (1u << 2)
+#define CNTKCTL_EVNTDIR         (1u << 3)
+#define CNTKCTL_EVNTI_SHIFT     4
+
+static int
+doze_start(uint64_t *was)
+{
+	uint64_t t0, dt;
+
+	*was = READ_SYSREG(CNTKCTL_EL1);
+	if (!loader_doze) {
+		print("core 0: dozing off (core0_doze=0): it spins while the kernel runs\n");
+		return 0;
+	}
+	__asm__ volatile ("msr CNTKCTL_EL1, %0\nisb" : : "r" ((*was & ~(0xfULL << CNTKCTL_EVNTI_SHIFT | CNTKCTL_EVNTDIR)) |
+	    (uint64_t)DOZE_EVNTI << CNTKCTL_EVNTI_SHIFT | CNTKCTL_EVNTEN));
+	__asm__ volatile ("sevl\nwfe");                /* (the event register empty: the next WFE waits) */
+	t0 = READ_SYSREG(CNTVCT_EL0);
+	for (int k = 0; k < 64; k++) {
+		__asm__ volatile ("wfe");
+	}
+	dt = READ_SYSREG(CNTVCT_EL0) - t0;
+	if (dt > 64ULL * (2ULL << DOZE_EVNTI) * 4) {
+		__asm__ volatile ("msr CNTKCTL_EL1, %0\nisb" : : "r" (*was));
+		print("core 0: the timer's event stream is not there (64 waits took %d ticks): it spins while the kernel runs\n", dt);
+		return 0;
+	}
+	print("core 0: dozes when the storage is quiet for %d ms (64 waits took %d ticks)\n", (uint64_t)(DOZE_AFTER_US / 1000), dt);
+	return 1;
+}
+
+/*
  * Run the kernel on the core with that MPIDR and wait until it is back. Returns 0 when it has
  * been and gone (the caller goes on as after loader_return_stub), a negative number if the
  * firmware refused to start the core, OTHER_CPU_NOT_STARTED, or OTHER_CPU_HUNG: then the kernel
@@ -64,8 +108,9 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
     uint64_t budget)
 {
 	uint64_t daif = 0, group1 = 0, started, last_pet, last_battery, last_beat_at, last_beat = 0, noted = 0;
+	uint64_t cntkctl_was = 0, doze_after = READ_SYSREG(CNTFRQ_EL0) / 1000000 * DOZE_AFTER_US, dozes = 0;
 	int64_t status;
-	int arrived = 0, watching_only = 0;
+	int arrived = 0, watching_only = 0, doze = doze_start(&cntkctl_was);
 
 	running_live = live;
 	running_slide = slide;
@@ -151,7 +196,8 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 		 * the kernel does it too, but whether that counts from another core is not known.
 		 * After that a kernel that neither returns nor hangs visibly meets the watchdog.
 		 */
-		if (wdt_armed && seconds_since(last_pet) >= 5 && seconds_since(started) < budget + 60) {
+		if (wdt_armed && seconds_since(last_pet) >= 5 &&
+		    (loader_untethered ? arrived : seconds_since(started) < budget + 60)) {
 			wdt_pet();
 			last_pet = READ_SYSREG(CNTVCT_EL0);
 		}
@@ -162,8 +208,13 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 			last_battery = READ_SYSREG(CNTVCT_EL0);
 		}
 		if (arrived && live != NULL) {
-			if (live->heartbeat != last_beat) {
-				last_beat = live->heartbeat;
+			/* (2026-12-05) heartbeat: flushed before the read, as every other look at the kernel's memory here -- a stale
+			 * line made a running kernel look silent and the watchdog reset it ~50 s in */
+			flush_dcache((uint64_t)(uintptr_t)&live->heartbeat, (uint64_t)(uintptr_t)&live->heartbeat + 8);
+			uint64_t beat = *(volatile uint64_t *)&live->heartbeat;
+
+			if (beat != last_beat) {
+				last_beat = beat;
 				last_beat_at = READ_SYSREG(CNTVCT_EL0);
 			} else if (seconds_since(last_beat_at) >= SILENCE_SECONDS) {
 				log_of_hung_kernel(live, slide);
@@ -184,7 +235,18 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 			block_poll();
 		}
 		usb_poll_command();
-		if (block_enabled) {
+		if (doze && READ_SYSREG(CNTVCT_EL0) - block_last_at >= doze_after) {
+			/* (2026-12-14) quiet: a look at each event (the stream's, ~27 us), until a request is answered */
+			uint64_t seen = block_last_at;
+
+			for (int k = 0; k < 64 && block_last_at == seen; k++) {
+				__asm__ volatile ("wfe");
+				if (block_enabled) {
+					block_poll();
+				}
+			}
+			dozes++;
+		} else if (block_enabled) {
 			/*
 			 * The pause is spent looking at the kernel's mailbox: with one look a pass, a
 			 * request waited 60-75 us on average before this core noticed it, more than a
@@ -201,6 +263,10 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 		}
 	}
 	running_live = NULL;
+	if (doze) {
+		__asm__ volatile ("msr CNTKCTL_EL1, %0\nisb" : : "r" (cntkctl_was));
+		print("core 0: dozed in %d passes of the %d s run\n", dozes, seconds_since(started));
+	}
 
 	if (watching_only) {
 		__asm__ volatile ("msr S3_0_C12_C12_7, %0\nisb" : : "r" (group1));

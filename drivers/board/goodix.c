@@ -75,10 +75,81 @@ goodix_wait_us(uint32_t us)
 
 #define TLMM_PHYS               (hakios_board()->pins.tlmm)     /* the SoC file's pins { } */
 #define HAKIOS_TLMM             tlmm
+#define HAKIOS_TLMM_EGPIO       1       /* (2026-12-06) pins the island may own (popsicle's 185, 201) taken for us */
 #include "tlmm.h"                    /* a pin's two registers, and the four things done with them */
 
-/* Which pins, which serial engine and which of its clocks: the board file's touch { } (board/board.h). */
-#define WIRED                   (&hakios_board()->touch)
+/*
+ * Which pins, which serial engine and which of its clocks: the board file's touch { } (board/board.h) -- or, since
+ * 2026-12-06, the REAR screen's touch controller of the Xiaomi 17 Pro Max (popsicle_rear below, boot-arg rear_touch=1,
+ * hakios_goodix_rear_init()): a Goodix GT9615 ("marseille", same SPI framing and report as Berlin-D) on QUP3 SE2.
+ * In rear mode the fingers do not go to the main screen's /dev/hakios-touch.
+ */
+typedef __typeof__(((struct hakios_board *)0)->touch) goodix_wiring_t;
+static const goodix_wiring_t *goodix_wired;
+#define WIRED                   goodix_wired
+static bool rear_mode;                  /* the rear screen's controller (rear_touch=1) */
+static uint32_t io_millivolts = 1800;   /* the I/O supply asked of RPMh: 1.8 V, the rear's GT9615 1.2 V */
+static uint32_t se_rcg_offset;          /* the engine's rate generator (RCG CMD register) in the clock controller */
+
+/*
+ * popsicle's rear touch, from Android's device tree (spi@1988000 / goodix_gt9615v@0, touch_avdd_vreg_second,
+ * rpmh-regulator-l2f-e0 "pmh0110_f_l2" 1.2 V, mi_ts_*_second pins) and Linux's gcc-kaanapali.c (wrap3: core_2x bit 11,
+ * core 10, m_ahb 8 at 0x233f0, s_ahb 9 at 0x233f4, s2 bit 14 at 0xa827c, its RCG at 0xa828c) / pinctrl-kaanapali.c
+ * (gpio12-15 mux 1 = qup3_se2). Coordinates: panel-max 97600 x 59600 at super-resolution 100 = 976 x 596.
+ */
+static const goodix_wiring_t popsicle_rear = {
+	.serial_engine = 0x1988000,
+	.m_ahb_clock = 0x233f0, .s_ahb_clock = 0x233f4, .se_clock = 0xa827c,
+	.vote_register = 0x52018, .vote = { 11, 10, 8, 9, 14 },
+	.data_in = 12, .data_out = 13, .clock = 14, .chip_select = 15,
+	.interrupt = 201, .reset = 185, .analog_enable = 82,
+	.vendor_pin = { -1, -1 },
+	.io_supply = "L2F_E0", .analog_supply = NULL,
+	.max_x = 976, .max_y = 596,
+};
+#define REAR_RCG_OFFSET         0xa828c
+
+/* A finger to iOS's main touch queue -- or, in rear mode, to /dev/hakios-rear-touch for reard (board/input.c), and counted */
+static struct {
+	uint32_t downs, moves, ups, last_x, last_y;
+} rear_seen;
+static bool looking_only;              /* touchscreen=-1 / rear_touch=-1 */
+
+bool hakios_rear_mirror_touch(uint32_t *x, uint32_t *y);     /* (iokit/Kernel/MiniIOMobileFramebuffer.cpp, mirror2) */
+
+static void
+touch_out(uint32_t type, uint32_t finger, uint32_t x, uint32_t y)
+{
+	if (!rear_mode) {
+		hakios_touch_post(type, finger, x, y);
+		return;
+	}
+	if (!looking_only && finger < 4) {
+		/* (mirror2) the rear screen shows the main one: the finger goes to the app there, as finger 6..9 */
+		uint32_t mx = x, my = y;
+
+		if (hakios_rear_mirror_touch(&mx, &my)) {
+			hakios_touch_post(type, 6 + finger, mx, my);
+			return;
+		}
+	}
+	if (!looking_only) {
+		hakios_rear_touch_post(type, finger, x, y);
+	}
+	if (type == HAKIOS_TOUCH_DOWN) {
+		rear_seen.downs++;
+	} else if (type == HAKIOS_TOUCH_UP) {
+		rear_seen.ups++;
+	} else {
+		rear_seen.moves++;
+	}
+	rear_seen.last_x = x;
+	rear_seen.last_y = y;
+	if (rear_seen.downs + rear_seen.ups <= 60 && type != HAKIOS_TOUCH_MOVE) {
+		hakios_say("goodix: REAR touch: finger %u %s at %u, %u (of 65535)\n", finger,
+		    type == HAKIOS_TOUCH_DOWN ? "down" : "up", x, y);
+	}
+}
 #define PIN_MISO                ((unsigned)WIRED->data_in)
 #define PIN_MOSI                ((unsigned)WIRED->data_out)
 #define PIN_CLK                 ((unsigned)WIRED->clock)
@@ -157,7 +228,7 @@ io_supply_on(void)
 {
 	uint32_t base = rpmh_address(WIRED->io_supply);
 	uint32_t address[3] = { base + VRM_VOLTAGE, base + VRM_ENABLE, base + VRM_MODE };
-	uint32_t data[3] = { 1800, 1, VRM_MODE_LDO_HPM };
+	uint32_t data[3] = { io_millivolts, 1, VRM_MODE_LDO_HPM };
 	const char *problem;
 
 	/* addresses of regulators ("VRM") have 4 in bits 19:16; anything else is not what we are looking for */
@@ -174,7 +245,7 @@ io_supply_on(void)
 	if (problem != NULL) {
 		return false;
 	}
-	printf("goodix: I/O supply on (1.8 V)\n");
+	printf("goodix: I/O supply on (%u mV)\n", io_millivolts);
 	return true;
 }
 
@@ -206,13 +277,16 @@ io_supply_off(void)
 #define GCC_QUP_M_AHB_CBCR      (gcc + WIRED->m_ahb_clock)      /* bit 31: the clock is off */
 #define GCC_QUP_S_AHB_CBCR      (gcc + WIRED->s_ahb_clock)
 #define GCC_SE_CBCR             (gcc + WIRED->se_clock)
-/* the engine's rate generator follows its clock, at the same distances for every engine */
-#define GCC_SE_CMD              (gcc + WIRED->se_clock + 0x04)  /* bit 0: take the new configuration */
-#define GCC_SE_CFG              (gcc + WIRED->se_clock + 0x08)  /* [4:0] 2*divider-1, [10:8] source, [13:12] mode */
-#define GCC_SE_DFSR             (gcc + WIRED->se_clock + 0x18)  /* bit 0: the engine chooses among preset rates itself */
-#define GCC_SE_PERF_CFG(l)      (gcc + WIRED->se_clock + 0x20 + 4 * (l))
-#define GCC_SE_PERF_M(l)        (gcc + WIRED->se_clock + 0x60 + 4 * (l))
-#define GCC_SE_PERF_N(l)        (gcc + WIRED->se_clock + 0xa0 + 4 * (l))
+/*
+ * the engine's rate generator, from its CMD register (se_rcg_offset): right after the clock on SC7280 (se_clock + 4),
+ * 0x10 after it on SM8850 (0xa827c -> 0xa828c); its registers at the same distances from CMD on both
+ */
+#define GCC_SE_CMD              (gcc + se_rcg_offset)           /* bit 0: take the new configuration */
+#define GCC_SE_CFG              (gcc + se_rcg_offset + 0x04)    /* [4:0] 2*divider-1, [10:8] source, [13:12] mode */
+#define GCC_SE_DFSR             (gcc + se_rcg_offset + 0x14)    /* bit 0: the engine chooses among preset rates itself */
+#define GCC_SE_PERF_CFG(l)      (gcc + se_rcg_offset + 0x1c + 4 * (l))
+#define GCC_SE_PERF_M(l)        (gcc + se_rcg_offset + 0x5c + 4 * (l))
+#define GCC_SE_PERF_N(l)        (gcc + se_rcg_offset + 0x9c + 4 * (l))
 #define CLOCK_OFF               (1u << 31)
 #define XO_HZ                   19200000
 
@@ -339,6 +413,9 @@ static bool (*spi_transfer)(const uint8_t *tx, uint8_t *rx, uint32_t length);
 
 static uint8_t spi_tx[8 + GOODIX_MAX_READ], spi_rx[8 + GOODIX_MAX_READ];
 static uint32_t touch_address, command_address;
+static uint32_t frame_address;          /* (2026-12-06) where Xiaomi's raw-frame mode puts its frames */
+static char chip_said[200];             /* what goodix_probe() found, said again in the rear's minute line */
+static const char *rear_modes = "not sent";     /* the rear's mode commands' outcome */
 static const char *report_rate = "240";        /* what the status line says (touch_rate=480) */
 static uint32_t max_x, max_y;   /* the board's touch { } coordinates; the chip may say otherwise */
 
@@ -460,6 +537,10 @@ goodix_probe(bool verbose)
 	}
 	touch_address = le32(info + offset + 44);
 	command_address = le32(info + offset + 0);      /* (the "misc" part: the command buffer comes first) */
+	frame_address = le32(info + offset + 24);       /* (misc frame_data_addr: Xiaomi's "THP" raw frames) */
+	snprintf(chip_said, sizeof(chip_said), "chip \"%.6s\" firmware \"%.8s\" %02x.%02x.%02x.%02x, info %u bytes, "
+	    "command at %#x, frames at %#x, touches at %#x", (const char *)version, (const char *)version + 10, version[18],
+	    version[19], version[20], version[21], length, command_address, frame_address, touch_address);
 	if (offset + 122 + 20 + 2 <= length) {
 		uint16_t x = le16(info + offset + 122 + 16), y = le16(info + offset + 122 + 18);
 
@@ -539,7 +620,7 @@ contacts_release(void)
 	for (uint32_t id = 0; id < GOODIX_MAX_TOUCHES; id++) {
 		if (contact[id].down) {
 			contact[id].down = false;
-			hakios_touch_post(HAKIOS_TOUCH_UP, id, contact[id].x, contact[id].y);
+			touch_out(HAKIOS_TOUCH_UP, id, contact[id].x, contact[id].y);
 		}
 	}
 	focaltech_release();
@@ -601,9 +682,9 @@ goodix_report(const uint8_t *touches, uint32_t count)
 		}
 		contact[id].seen = true;
 		if (!contact[id].down) {
-			hakios_touch_post(HAKIOS_TOUCH_DOWN, id, x, y);
+			touch_out(HAKIOS_TOUCH_DOWN, id, x, y);
 		} else if (contact[id].x != x || contact[id].y != y) {
-			hakios_touch_post(HAKIOS_TOUCH_MOVE, id, x, y);
+			touch_out(HAKIOS_TOUCH_MOVE, id, x, y);
 		}
 		contact[id].down = true;
 		contact[id].x = x;
@@ -613,7 +694,7 @@ goodix_report(const uint8_t *touches, uint32_t count)
 	for (uint32_t id = 0; id < GOODIX_MAX_TOUCHES; id++) {
 		if (contact[id].down && !contact[id].seen) {
 			contact[id].down = false;
-			hakios_touch_post(HAKIOS_TOUCH_UP, id, contact[id].x, contact[id].y);
+			touch_out(HAKIOS_TOUCH_UP, id, contact[id].x, contact[id].y);
 		}
 	}
 }
@@ -1180,15 +1261,20 @@ focaltech_poll(void)
 	}
 }
 
-static bool looking_only;              /* touchscreen=-1 */
 
 /* Which touch chip is on this board. */
 enum touch_chip { TOUCH_GOODIX, TOUCH_FOCALTECH };
 static enum touch_chip touch_chip;
 
+/* a strap pin's level; 9 when the wiring has no straps (the rear's: Goodix for sure) */
+#define STRAP(i)                (WIRED->vendor_pin[i] < 0 ? 9u : (unsigned)gpio_get((unsigned)WIRED->vendor_pin[i]))
+
 static enum touch_chip
 touch_chip_detect(void)
 {
+	if (WIRED->vendor_pin[0] < 0 || WIRED->vendor_pin[1] < 0) {
+		return TOUCH_GOODIX;
+	}
 	gpio_configure(PIN_FOCALTECH_ID, 0, PULL_NONE, 2, false);
 	gpio_configure(PIN_GOODIX_ID, 0, PULL_NONE, 2, false);
 	if (gpio_get(PIN_GOODIX_ID) && !gpio_get(PIN_FOCALTECH_ID)) {
@@ -1241,7 +1327,7 @@ show_state(const char *when)
 	    rd(GCC_QUP_S_AHB_CBCR), rd(GCC_SE_CBCR), rd(GCC_SE_CFG), rd(GCC_SE_DFSR), rd(GPIO_CFG(PIN_CS)),
 	    rd(GPIO_CFG(PIN_CLK)), rd(GPIO_CFG(PIN_MOSI)), rd(GPIO_CFG(PIN_MISO)), rd(GPIO_CFG(PIN_RESET)),
 	    rd(GPIO_IO(PIN_RESET)), rd(GPIO_CFG(PIN_INT)), rd(GPIO_IO(PIN_INT)), rd(GPIO_CFG(PIN_AVDD)), rd(GPIO_IO(PIN_AVDD)),
-	    gpio_get(PIN_FOCALTECH_ID), gpio_get(PIN_GOODIX_ID));
+	    STRAP(0), STRAP(1));
 }
 
 static bool reset_driven, int_pulled, avdd_on;    /* what power_on() did, for power_down() */
@@ -1254,6 +1340,25 @@ static bool reset_driven, int_pulled, avdd_on;    /* what power_on() did, for po
 static bool
 power_on(void)
 {
+	if (rear_mode) {
+		/*
+		 * The GT9615's own order (Xiaomi's goodix_9615v brl_power_on: "avdd enabled before iovdd for 9615v"): reset
+		 * held low, the analog supply on, 3 ms, the I/O supply (1.2 V), 15 ms ("T2 must be longer than 10 ms"); the
+		 * reset is let go by chip_probe()'s touch_reset(). The interrupt line has no pull in the device tree.
+		 */
+		gpio_output(PIN_RESET, false, PULL_NONE, 6);
+		reset_driven = true;
+		gpio_output(PIN_AVDD, true, PULL_NONE, 2);
+		avdd_on = true;
+		sleep_ms(3);
+		if (!io_supply_on()) {
+			return false;
+		}
+		gpio_configure(PIN_INT, 0, PULL_NONE, 2, false);
+		int_pulled = true;
+		sleep_ms(15);
+		return true;
+	}
 	gpio_output(PIN_RESET, false, PULL_UP, 8);
 	reset_driven = true;
 	if (!io_supply_on()) {
@@ -1332,8 +1437,8 @@ bring_up(void)
 
 	show_state("as found");
 	touch_chip = touch_chip_detect();
-	printf("goodix: ID gpio%u=%u gpio%u=%u: selected %s\n", PIN_GOODIX_ID, gpio_get(PIN_GOODIX_ID), PIN_FOCALTECH_ID,
-	    gpio_get(PIN_FOCALTECH_ID), chip_name());
+	printf("goodix: ID straps %u %u (9 = none): selected %s%s\n", STRAP(1), STRAP(0), chip_name(),
+	    rear_mode ? " -- the REAR screen's GT9615" : "");
 	if (!power_on()) {
 		printf("goodix: the chip's I/O supply is not on: nothing more powered or driven\n");
 		return false;
@@ -1383,11 +1488,12 @@ static void
 goodix_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	unsigned idle = 0, idle_looks;
-	uint32_t poll_us = 8000, latency = 0, reads = 0;
-	uint64_t before = 0, reading = 0;
+	uint32_t poll_us = 8000, latency = 0, reads = 0, rear_quiet = 1;
+	uint64_t before = 0, reading = 0, last_active = 0, last_forced = 0;
 
 	PE_parse_boot_argn("touch_poll_us", &poll_us, sizeof(poll_us));
 	PE_parse_boot_argn("touch_lat", &latency, sizeof(latency));
+	PE_parse_boot_argn("rear_quiet", &rear_quiet, sizeof(rear_quiet));
 	if (poll_us < 250 || poll_us > 100000) {
 		poll_us = 8000;
 	}
@@ -1402,12 +1508,24 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 	if (looking_only) {
 		/* (the clock controller and the pins are always reachable; the serial engine, behind its clocks, is not read) */
-		show_state("as found (touchscreen=-1: looking only)");
-		printf("goodix: touchscreen=-1: the straps read gpio%u=%u gpio%u=%u (%s); nothing powered, configured or sent\n",
-		    PIN_GOODIX_ID, gpio_get(PIN_GOODIX_ID), PIN_FOCALTECH_ID, gpio_get(PIN_FOCALTECH_ID),
-		    gpio_get(PIN_GOODIX_ID) && !gpio_get(PIN_FOCALTECH_ID) ? "FocalTech" : "Goodix");
+		show_state("as found (looking only)");
+		printf("goodix: looking only: the straps read %u %u (9 = none); nothing powered, configured or sent\n",
+		    STRAP(1), STRAP(0));
 		thread_terminate(current_thread());
 		return;
+	}
+	if (rear_mode) {
+		/*
+		 * (rear) after the boot's own drivers: the clock vote register (0x52018) is shared with the main touch's
+		 * and Bluetooth's engines and written read-modify-write; rear_touch_delay=N seconds (default 20)
+		 */
+		uint32_t delay_s = 20;
+
+		PE_parse_boot_argn("rear_touch_delay", &delay_s, sizeof(delay_s));
+		if (delay_s > 600) {
+			delay_s = 20;
+		}
+		sleep_ms(delay_s * 1000);
 	}
 	se = ml_io_map(SE_PHYS, SE_SIZE);
 	rsc = ml_io_map(RSC_PHYS, RSC_SIZE);
@@ -1425,6 +1543,25 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 		return;
 	}
 	printf("goodix: %s touch screen ready; the interrupt line is looked at every %u us\n", chip_name(), poll_us);
+	if (rear_mode) {
+		/*
+		 * (2026-12-06) Xiaomi runs this chip in "touch host processing" (raw frames for Android's algorithm): the
+		 * first boot saw the interrupt line low for good and 0 touch reports. Xiaomi's goodix_brl_hw.c:
+		 * GOODIX_CMD_FRAMEDATA 0x90 data 0 = frames off, GOODIX_CMD_TOUCHDATA 0x91 data 1 = coordinates on (no sync).
+		 */
+		bool frames_off = goodix_command(0x90, 0);
+		bool touches_on = goodix_command(0x91, 1);
+		const uint8_t zero = 0;
+
+		rear_modes = frames_off ? (touches_on ? "frames off + touches on: both acknowledged" :
+		    "frames off acknowledged, touches on NOT") : (touches_on ? "frames off NOT acknowledged, touches on acknowledged" :
+		    "NEITHER acknowledged");
+		if (frame_address != 0) {
+			goodix_write(frame_address, &zero, 1);  /* (a frame left waiting from before, let go) */
+		}
+		goodix_write(touch_address, &zero, 1);
+		printf("goodix: REAR: %s; %s\n", chip_said, rear_modes);
+	}
 	{
 		uint32_t rate = 0;
 
@@ -1438,12 +1575,22 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 			    done ? "acknowledged" : "NOT ACKNOWLEDGED");
 		}
 	}
+	last_active = micros_now();
 	for (unsigned tick = 1; !__atomic_load_n(&leaving, __ATOMIC_SEQ_CST); tick++) {
 		uint64_t looked = micros_now(), read_at;
+		/*
+		 * (2026-12-15) The rear screen untouched for 2 s: its line looked at a third as often and a report read
+		 * regardless once a second, not every 80 ms. That read is ~0.8 ms of SPI, 12 a second: about 1 % of a core
+		 * with the phone at rest, and 125 wake-ups a second for the line. A touch's line (or a report the read
+		 * finds) brings the fast looks back at once; the first touch after a quiet spell is seen within 24 ms
+		 * instead of 8. The main screen's controller is never quiet. rear_quiet=0: as before.
+		 */
+		bool quiet = rear_mode && rear_quiet != 0 && looked - last_active > 2000000;
 
-		/* the interrupt line is low while a report waits; look anyway every 80 ms in case it is missed */
+		/* the interrupt line is low while a report waits; look anyway every 80 ms (quiet: every second) in case it is missed */
 		if (!gpio_get(PIN_INT)) {
 			idle = 0;
+			last_active = looked;
 			if (!chip_look()) {
 				break;
 			}
@@ -1453,22 +1600,43 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 			if (latency) {
 				hakios_tl("tl: c before %llu seen %llu read %llu\n", before, looked, read_at);
 			}
-		} else if (++idle >= idle_looks) {
+		} else if (quiet ? looked - last_forced >= 1000000 : ++idle >= idle_looks) {
+			uint32_t had = seen.reports;
+
 			idle = 0;
+			last_forced = looked;
 			if (!chip_look()) {
 				break;
+			}
+			if (seen.reports != had) {
+				last_active = looked;   /* (a report the line did not show: fast again) */
 			}
 			reads++;
 			reading += micros_now() - looked;
 		}
 		before = looked;
 		if (tick % (60 * (1000000 / poll_us)) == 0) {
-			printf("%s: so far %u reports in %u looks (%u bad), %u finger positions, the last at %u, %u; "
+			printf("%s%s: so far %u reports in %u looks (%u bad), %u finger positions, the last at %u, %u; "
 			    "interrupt line %s; a report takes %llu us to read; the line looked at every %u us, reports %s a second\n",
-			    chip_name(), seen.reports, seen.polls, seen.bad, seen.touches, seen.last_x, seen.last_y,
-			    gpio_get(PIN_INT) ? "high" : "low", reads ? reading / reads : 0, poll_us, report_rate);
+			    chip_name(), rear_mode ? " (rear)" : "", seen.reports, seen.polls, seen.bad, seen.touches, seen.last_x,
+			    seen.last_y, gpio_get(PIN_INT) ? "high" : "low", reads ? reading / reads : 0, poll_us, report_rate);
+			if (rear_mode) {
+				/* (the boot's first lines may be lost to the log: the chip and what waits at its addresses, again) */
+				uint8_t t[8] = { 0 }, f[8] = { 0 };
+
+				__atomic_store_n(&busy, true, __ATOMIC_SEQ_CST);
+				(void)goodix_read(touch_address, t, sizeof(t));
+				if (frame_address != 0) {
+					(void)goodix_read(frame_address, f, sizeof(f));
+				}
+				__atomic_store_n(&busy, false, __ATOMIC_SEQ_CST);
+				printf("goodix (rear): %s; %s; at touches %02x %02x %02x %02x %02x %02x %02x %02x, at frames %02x %02x %02x "
+				    "%02x %02x %02x %02x %02x; downs %u ups %u moves %u\n", chip_said, rear_modes, t[0], t[1], t[2], t[3],
+				    t[4], t[5], t[6], t[7], f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], rear_seen.downs, rear_seen.ups,
+				    rear_seen.moves);
+			}
 		}
-		sleep_us(poll_us);
+		sleep_us(quiet ? poll_us * 3 : poll_us);
 	}
 	thread_terminate(current_thread());     /* (the run's end has the chip) */
 }
@@ -1504,6 +1672,8 @@ hakios_goodix_init(void)
 		return;
 	}
 	looking_only = enabled == -1;
+	goodix_wired = &hakios_board()->touch;
+	se_rcg_offset = WIRED->se_clock + 0x04;
 	/* (called only on a board that lists "touch-goodix": bsd/dev/board/drivers.c) */
 	if (hakios_board()->pins.tlmm == 0 || hakios_board()->clocks.gcc == 0 || hakios_board()->rpmh.cmd_db == 0) {
 		printf("touch: disabled: the SoC file does not say where the pins, the clock controller and RPMh are (pins { }, clocks { }, rpmh { })\n");
@@ -1518,6 +1688,43 @@ hakios_goodix_init(void)
 	max_x = focaltech_max_x = WIRED->max_x;
 	max_y = focaltech_max_y = WIRED->max_y;
 	PE_parse_boot_argn("touch_flip", &flip, sizeof(flip));
+	if (kernel_thread_start(goodix_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+	}
+}
+
+/*
+ * (2026-12-06) The rear screen's touch controller of popsicle (popsicle_rear above): boot-arg rear_touch=1 powers it,
+ * finds it and polls it like the main screen's Goodix -- its fingers only counted and logged ("goodix: REAR touch")
+ * for now; rear_touch=-1 only looks at the pins and clocks as found. rear_touch_delay=N: start after N s (20).
+ * Called on a board with the rear display (drivers.c); the main screen's driver (synaptics.c) is not touched.
+ */
+void
+hakios_goodix_rear_init(void)
+{
+	int32_t enabled = 1;    /* (2026-12-06 rtouch3) on by default on a board with a rear screen: the boot line has no room */
+	thread_t thread;
+
+	(void)PE_parse_boot_argn("rear_touch", &enabled, sizeof(enabled));
+	if (!enabled) {
+		printf("goodix: rear touch off (rear_touch=0)\n");
+		return;
+	}
+	if (hakios_board()->pins.tlmm == 0 || hakios_board()->clocks.gcc == 0 || hakios_board()->rpmh.cmd_db == 0) {
+		printf("goodix: rear touch disabled: no pins { }, clocks { } or rpmh { } for this board\n");
+		return;
+	}
+	looking_only = enabled == -1;
+	rear_mode = true;
+	goodix_wired = &popsicle_rear;
+	se_rcg_offset = REAR_RCG_OFFSET;
+	io_millivolts = 1200;
+	max_x = focaltech_max_x = WIRED->max_x;
+	max_y = focaltech_max_y = WIRED->max_y;
+	printf("goodix: rear touch (GT9615 on QUP3 SE2 %#x, int gpio%u, reset gpio%u, avdd gpio%u, I/O %s at %u mV)%s\n",
+	    WIRED->serial_engine, PIN_INT, PIN_RESET, PIN_AVDD, WIRED->io_supply, io_millivolts,
+	    looking_only ? ": looking only" : "");
+	hakios_rear_touch_device();
 	if (kernel_thread_start(goodix_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}

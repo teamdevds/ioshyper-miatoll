@@ -82,7 +82,7 @@ diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
 diff --git a/bsd/conf/files b/bsd/conf/files
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -108,6 +108,56 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+@@ -108,6 +108,79 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
  bsd/dev/unix_startup.c			standard
  
  bsd/dev/monotonic.c         optional config_cpu_counters
@@ -94,6 +94,9 @@ diff --git a/bsd/conf/files b/bsd/conf/files
 +bsd/dev/board/bt_uart.c	standard
 +bsd/dev/board/bt_host.c	standard
 +bsd/dev/board/fts.c	standard
++bsd/dev/board/synaptics.c	standard
++bsd/dev/board/adreno_gen8.c	standard
++bsd/dev/board/sm8850_dsp.c	standard
 +bsd/dev/board/ft5x06.c	standard
 +bsd/dev/board/cputop.c	standard
 +bsd/dev/board/buttons.c	standard
@@ -114,12 +117,17 @@ diff --git a/bsd/conf/files b/bsd/conf/files
 +bsd/dev/board/speaker.c	standard
 +bsd/dev/board/guard.c	standard
 +bsd/dev/board/haptic.c	standard
++bsd/dev/board/haptic_cs40l26.c	standard
 +bsd/dev/board/imu.c	standard
 +bsd/dev/board/torch.c	standard
++bsd/dev/board/vbat.c	standard
++bsd/dev/board/cs35l43.c	standard
 +bsd/dev/board/board.c	standard
 +bsd/dev/board/backlight.c	standard
++bsd/dev/board/rear.c	standard
 +bsd/dev/board/thermal.c	standard
 +bsd/dev/board/camera.c	standard
++bsd/dev/board/camera_sm8850.c	standard
 +bsd/dev/board/mic.c	standard
 +bsd/dev/board/wifi.c	standard
 +bsd/dev/board/adsp.c	standard
@@ -135,11 +143,26 @@ diff --git a/bsd/conf/files b/bsd/conf/files
 +bsd/dev/board/cell.c	standard
 +bsd/dev/board/lx.c	standard
 +bsd/dev/board/sta.c	standard
++bsd/dev/board/pcie.c	standard
++bsd/dev/board/nw.c	standard
++bsd/dev/board/PeachMhiFirmware.c	standard
++bsd/dev/board/PeachMhiHost.c	standard
++bsd/dev/board/PeachWlfw.c	standard
++bsd/dev/board/PeachCe.c	standard
++bsd/dev/board/PeachHtc.c	standard
++bsd/dev/board/PeachHtt.c	standard
++bsd/dev/board/PeachWmi.c	standard
++bsd/dev/board/PeachSrng.c	standard
++bsd/dev/board/PeachRx.c	standard
++bsd/dev/board/PeachTx.c	standard
++bsd/dev/board/PeachStation.c	standard
++bsd/dev/board/PeachRsn.c	standard
++bsd/dev/board/pk.c	standard
 +bsd/dev/board/apfs_check.c	optional apfs
  
  bsd/libkern/crc32.c			standard
  bsd/libkern/random.c			standard
-@@ -155,6 +205,14 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
+@@ -155,6 +228,14 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
  bsd/miscfs/mockfs/mockfs_fsnode.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vfsops.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vnops.c	optional mockfs
@@ -154,7 +177,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  
  bsd/miscfs/routefs/routefs_ops.c	optional routefs
  
-@@ -380,6 +438,7 @@ bsd/security/audit/audit_syscalls.c		standard
+@@ -380,6 +461,7 @@ bsd/security/audit/audit_syscalls.c		standard
  bsd/security/audit/audit_worker.c		optional config_audit
  
  bsd/pthread/pthread_shims.c		standard
@@ -162,7 +185,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  bsd/pthread/pthread_priority.c		standard
  bsd/pthread/pthread_workqueue.c		standard
  
-@@ -403,6 +462,7 @@ bsd/kern/kern_debug.c			standard
+@@ -403,6 +485,7 @@ bsd/kern/kern_debug.c			standard
  bsd/kern/kern_symfile.c			standard
  bsd/kern/kern_descrip.c			standard
  bsd/kern/kern_guarded.c			standard

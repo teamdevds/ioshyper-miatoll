@@ -103,6 +103,13 @@ static int hc_log_skips;                /* logs not written this run (said twice
 static void hc_print_state(const char *when);
 static void hc_take_back(const char *when);
 
+/*
+ * (ios-hyper 12-13) Where a phone has no log partition (popsicle), the boot menu keeps the log in its own partition instead
+ * (slot.c menu_keep_log): set when iOS is chosen in the menu, called with the composed log -- the loader's, then the
+ * kernel's when it came back or hung -- so a run that ended in a crash leaves its reason where HyperOS can read it.
+ */
+static void (*log_keep_hook)(const char *text, uint64_t len);
+
 static void
 write_logs(const char *klog, uint64_t klog_len)
 {
@@ -111,6 +118,9 @@ write_logs(const char *klog, uint64_t klog_len)
 
 	compose_logs(klog, klog_len);
 	if (bio == NULL) {
+		if (log_keep_hook != NULL) {
+			log_keep_hook(out_buf, staged_len);
+		}
 		/* No log partition (QEMU): echo the returned kernel log on the console instead. */
 		if (klog != NULL) {
 			print("\n== KERNEL LOG ==\n");

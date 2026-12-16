@@ -26,6 +26,8 @@ darwin/userland/obj27/
 /arch/arm64/boot/dts/*/
 !/arch/arm64/boot/dts/_template/
 !/arch/arm64/boot/dts/qemu-virt/
+# (ios-hyper) this port's phone: its device package is published (written for this port; no data of the phone's own)
+!/arch/arm64/boot/dts/popsicle/
 /devices/
 qemu-kernel.log
 
@@ -48,3 +50,14 @@ qemu-kernel.log
 
 # made by arch/arm64/boot/build.sh from the device tree of your own IPSW (arch/arm64/boot/mkidentity.py): Apple's data
 /arch/arm64/boot/identity.h
+
+# (ios-hyper) made from YOUR phone's files by tools/ios-hyper/phone/arrange-phone-files.py, never published:
+# the audio DSP's graphs out of Xiaomi's calibration database (copied in by build.sh before the kernel's build)
+/drivers/board/sm8850_adsp_graph.h
+/drivers/board/sm8850_adsp_graph_rec.h
+/drivers/board/sm8850_adsp_voice.h
+# (ios-hyper) your build's settings (paths to your IPSW and your phone's files)
+/ios-hyper.conf
+/components/files/doc_pages.h
+/components/audiotune/audiotune_files.h
+/userland/userland/obj/

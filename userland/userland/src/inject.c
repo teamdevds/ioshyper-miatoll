@@ -72,6 +72,20 @@ say(const char *format, ...)
 		n = sizeof(line) - 1;
 	}
 	write(2, line, (size_t)n);
+	/*
+	 * (2026-12-02) and to the console, which reaches the kernel's log (the loader's): backboardd's standard error is seen
+	 * there only now and then (HakiosMetal forwards some of it), and the sensor services' lines were never seen
+	 */
+	{
+		static int console = -2;
+
+		if (console == -2) {
+			console = open("/dev/console", O_WRONLY | O_APPEND | O_NOCTTY | O_NONBLOCK);
+		}
+		if (console >= 0) {
+			write(console, line, (size_t)n);
+		}
+	}
 }
 
 /* Replace one entry of a virtual table (unslid address `slot`) that must now hold `expected`. */
@@ -713,6 +727,38 @@ brightness_fixes(void)
 	method_setImplementation(method, (IMP)wait_for_als_arrival);
 }
 
+/* ---- backboardd: the ring/silent switch, as SpringBoard has it a minute later -------------------------------------- */
+
+/*
+ * (send_ringer_switch(), below, says "ring"; this says what SpringBoard made of it -- com.apple.springboard.ringerstate,
+ * which UIKit's keyboard asks before it clicks: 0 silent. Outside the touch screen's part, which workbench/run.sh
+ * tests on the host without notify's and dispatch's calls: that part calls it only where it is linked, weak.)
+ */
+static void
+ringer_look(__unused void *context)
+{
+	int token = NOTIFY_TOKEN_INVALID;
+	uint64_t state = 0;
+
+	if (notify_register_check("com.apple.springboard.ringerstate", &token) == NOTIFY_STATUS_OK &&
+	    notify_get_state(token, &state) == NOTIFY_STATUS_OK) {
+		say("hakios: input: the ringer 60 s later, as SpringBoard says it: %llu (%s)\n", (unsigned long long)state,
+		    state != 0 ? "ring: the keyboard's clicks and the system's sounds may sound" :
+		    "SILENT: the keyboard's clicks and the system's sounds are muted");
+	}
+	if (token != NOTIFY_TOKEN_INVALID) {
+		notify_cancel(token);
+	}
+}
+
+__attribute__((weak)) void hakios_ringer_look_later(void);
+__attribute__((weak)) void
+hakios_ringer_look_later(void)
+{
+	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 60 * (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(0, 0), NULL,
+	    ringer_look);
+}
+
 /* ---- backboardd: the touch screen and the buttons ---------------------------------------------- */
 
 /* IOKit's HID event system, the part that has no public header on Darwin (prototypes checked against 20F66) */
@@ -857,6 +903,27 @@ service_set_property(__unused void *target, void *refcon, __unused IOHIDServiceC
 
 		CFNumberGetValue(value, kCFNumberSInt64Type, &interval);
 		((struct service *)refcon)->report_interval = interval;
+	}
+	/*
+	 * (2026-12-02) on a sensor service of ours (not the touch screen's nor the buttons'): every key a client sets, the first
+	 * 200 -- whether locationd / CoreBrightness open them at all, and what they ask of them
+	 */
+	{
+		static unsigned sensor_sets;
+		CFStringRef product = ((struct service *)refcon)->properties != NULL ?
+		    CFDictionaryGetValue(((struct service *)refcon)->properties, CFSTR("Product")) : NULL;
+		char who[48] = "?";
+
+		if (product != NULL && key != NULL && CFStringGetCString(product, who, sizeof(who), kCFStringEncodingUTF8) &&
+		    strstr(who, "touch screen") == NULL && strstr(who, "buttons") == NULL && sensor_sets++ < 200) {
+			CFStringGetCString(key, name, sizeof(name), kCFStringEncodingUTF8);
+			description = value ? CFCopyDescription(value) : NULL;
+			if (description != NULL) {
+				CFStringGetCString(description, text, sizeof(text), kCFStringEncodingUTF8);
+				CFRelease(description);
+			}
+			say("hakios: sensors: a client sets \"%s\" on \"%s\" = %.100s\n", name, who, text);
+		}
 	}
 	if (told == NULL) {
 		told = CFSetCreateMutable(NULL, 0, &kCFTypeSetCallBacks);
@@ -1055,6 +1122,40 @@ send_button(IOHIDServiceClientRef buttons, const struct hakios_touch *t)
 }
 
 /*
+ * The ring/silent switch. The iPhone this Darwin takes the phone for (the iPhone 11) has one, and backboardd keeps
+ * what it last said: its BKButtonHIDEventProcessor takes a keyboard event of the telephony page (0x0b), usage 0x2e --
+ * down: ring ("tone1"), up: silent -- and before any such event (none comes on this phone; there is no built-in
+ * service of that usage for it to ask either) its ringerState is 0, "silent". SpringBoard (SBRingerControl, from
+ * BKSHIDServicesGetRingerState) and the audio server (MediaExperience's CMSMDeviceState) take that for the switch:
+ * the keyboard's clicks (UIKit's _UIKBFeedbackGenerator: com.apple.springboard.ringerstate, 0 = silent) and the
+ * system's sounds were muted. The Xiaomi has no such switch: "ring" is said once, as a switch says where it stands
+ * (held down, as long as it is on ring), on the buttons' service.
+ */
+#define HID_PAGE_TELEPHONY              0x0b
+#define HID_USAGE_RINGER_SWITCH         0x2e
+
+__attribute__((weak)) void hakios_ringer_look_later(void);     /* (above this part: what SpringBoard made of it) */
+
+static void
+send_ringer_switch(IOHIDServiceClientRef buttons)
+{
+	IOHIDEventRef event = IOHIDEventCreateKeyboardEvent(NULL, mach_absolute_time(), HID_PAGE_TELEPHONY, HID_USAGE_RINGER_SWITCH,
+	    true, 0);
+
+	if (event == NULL) {
+		say("hakios: input: the ring/silent switch's event cannot be made: Darwin stays in silent mode\n");
+		return;
+	}
+	IOHIDEventSetIntegerValue(event, FIELD_IS_BUILT_IN, 1);
+	IOHIDVirtualServiceClientDispatchEvent(buttons, event);
+	CFRelease(event);
+	say("hakios: input: the ring/silent switch says \"ring\" (telephony page 0x0b, usage 0x2e, down)\n");
+	if (hakios_ringer_look_later != NULL) {
+		hakios_ringer_look_later();
+	}
+}
+
+/*
  * Where the samples that would have lifted them may be lost (the device given up on and opened again):
  * every finger that is down lifted where it was last, and every button that is held let go -- or the
  * window server keeps a finger on the screen, or the side button held, for good. (Only the input thread
@@ -1099,12 +1200,153 @@ micros(uint64_t absolute)
 	return absolute * timebase.numer / timebase.denom / 1000;
 }
 
+/*
+ * (2026-12-02, popsicle) the sensor hub (drivers/board/ssc_sm8850.h, ssc=3) gives the motion samples 50 times a second,
+ * not a chip's 10: looked at every 10 ms; and its samples start a minute or more into the boot (the kernel says
+ * hw.sensors.hid at its start then, but a kernel that says it late is still waited for, 5 minutes)
+ */
+#define MOTION_KERNEL_MS        20
+#define MOTION_LOOK_MS          10
+#define ORIENTATION_WAIT_S      300
+
+/*
+ * (2026-12-02) The device orientation for BackBoard's own CMDeviceOrientationManager. iOS 27's BackBoard takes the
+ * orientation it rotates the screen by from CoreMotion (CMDeviceOrientationManager, started with
+ * startDeviceOrientationUpdatesToQueue:withHandler:), which has it from locationd, which on an iPhone has it from the
+ * motion processor's own driver (the SPU "fastpath", not a HID service): locationd never opened our orientation
+ * service (12-02, no client set anything on it). So the manager BackBoard started is remembered, and each orientation
+ * the kernel follows is handed to it as locationd's would be: -[CMDeviceOrientationManager onDeviceOrientation:]
+ * (const struct Sample { double timestamp; int orientation; } *), the method its notifications arrive at (CoreMotion,
+ * 24A437). isDeviceOrientationAvailable says yes (it asks for locationd's side otherwise).
+ */
+struct cm_orientation_sample {
+	double timestamp;
+	int orientation;
+};
+
+static id cm_manager;
+static IMP cm_start_public, cm_start_private;
+static unsigned cm_sent;
+
+/*
+ * (12-10 all277) The manager is KEPT (retained, never released): remembered bare, BackBoard let it go and its memory became
+ * another object's; the first orientation of a boot (a minute in, when the sensors start) then went to that one ->
+ * "unrecognized selector" -> uncaught exception -> backboardd abort -> respring EVERY BOOT, and the SpringBoard after it
+ * in tweak safe mode (no Cylinder). A few managers a boot at most: kept for good, so no thread ever sees a released one.
+ */
+extern id objc_retain(id);
+
+static void
+cm_remember(id self)
+{
+	if (self != nil && self != cm_manager) {
+		cm_manager = objc_retain(self);
+	}
+}
+
+static void
+cm_start_public_hook(id self, SEL sel, id queue, id handler)
+{
+	cm_remember(self);
+	say("hakios: orientation: BackBoard starts CoreMotion's device orientation (%p): ours from here on\n", (void *)self);
+	((void (*)(id, SEL, id, id))cm_start_public)(self, sel, queue, handler);
+}
+
+static void
+cm_start_private_hook(id self, SEL sel, id queue, id handler)
+{
+	cm_remember(self);
+	((void (*)(id, SEL, id, id))cm_start_private)(self, sel, queue, handler);
+}
+
+static bool
+cm_available_hook(__unused id self, __unused SEL sel)
+{
+	return true;
+}
+
+/* (from hid_orientation.h, on each orientation said: 1 portrait .. 6 face down) */
+static void
+cm_orientation_send(int orientation)
+{
+	static mach_timebase_info_data_t base;
+	struct cm_orientation_sample sample;
+	Class bk = objc_getClass("BKOrientationManager");
+
+	/*
+	 * (2026-12-03) BackBoard's own entry first: -[BKOrientationManager updateDeviceOrientation:changeSource:] (backboardd
+	 * 24A437; both of its callers there pass source 2), which sets the raw device orientation and works out the effective
+	 * one (unless locked) -- BackBoard starts CoreMotion's manager only while it wants orientation events, so that one
+	 * alone may never be there to be given anything
+	 */
+	if (bk != Nil) {
+		id manager = ((id (*)(id, SEL))objc_msgSend)((id)bk, sel_registerName("sharedInstance"));
+
+		if (manager != nil) {
+			((void (*)(id, SEL, long long, long long))objc_msgSend)(manager, sel_registerName("updateDeviceOrientation:changeSource:"),
+			    (long long)orientation, 2);
+			if (cm_sent++ < 20) {
+				say("hakios: orientation: %d given to BackBoard (BKOrientationManager)\n", orientation);
+			}
+		}
+	}
+	if (cm_manager == nil) {
+		return;
+	}
+	/* (12-10 all277) and only to one that has the method (an exception here ends backboardd) */
+	if (!((bool (*)(id, SEL, SEL))objc_msgSend)(cm_manager, sel_registerName("respondsToSelector:"),
+	    sel_registerName("onDeviceOrientation:"))) {
+		if (cm_sent++ < 20) {
+			say("hakios: orientation: BackBoard's CoreMotion manager %p has no onDeviceOrientation: -- not given\n",
+			    (void *)cm_manager);
+		}
+		return;
+	}
+	if (base.denom == 0) {
+		mach_timebase_info(&base);
+	}
+	sample.timestamp = (double)mach_absolute_time() * base.numer / base.denom / 1e9;
+	sample.orientation = orientation;
+	((void (*)(id, SEL, const struct cm_orientation_sample *))objc_msgSend)(cm_manager, sel_registerName("onDeviceOrientation:"),
+	    &sample);
+	if (cm_sent++ < 20) {
+		say("hakios: orientation: %d given to BackBoard's CoreMotion\n", orientation);
+	}
+}
+
+static void
+cm_orientation_hooks(void)
+{
+	Class cls;
+	Method m;
+
+	dlopen("/System/Library/Frameworks/CoreMotion.framework/CoreMotion", RTLD_NOW);
+	cls = objc_getClass("CMDeviceOrientationManager");
+	if (cls == Nil) {
+		say("hakios: orientation: no CMDeviceOrientationManager: the screen is not turned by ours\n");
+		return;
+	}
+	if ((m = class_getInstanceMethod(cls, sel_registerName("startDeviceOrientationUpdatesToQueue:withHandler:"))) != NULL) {
+		cm_start_public = method_setImplementation(m, (IMP)cm_start_public_hook);
+	}
+	if ((m = class_getInstanceMethod(cls, sel_registerName("startDeviceOrientationUpdatesPrivateToQueue:withHandler:"))) != NULL) {
+		cm_start_private = method_setImplementation(m, (IMP)cm_start_private_hook);
+	}
+	if ((m = class_getInstanceMethod(cls, sel_registerName("isDeviceOrientationAvailable"))) != NULL) {
+		method_setImplementation(m, (IMP)cm_available_hook);
+	}
+	say("hakios: orientation: CMDeviceOrientationManager hooked (start %s/%s)\n", cm_start_public ? "yes" : "no",
+	    cm_start_private ? "yes" : "no");
+}
+#define HAKIOS_CM_ORIENTATION   1
 /* the phone's orientation, as a service of its own beside the touch screen and the buttons */
 #include "hid_orientation.h"
 /* ... and the accelerometer's samples, for Darwin's motion stack, as another */
 #include "hid_motion.h"
 /* ... and the gyroscope's rates, for the same, as a third */
 #include "hid_gyro.h"
+/* ... and the sensor hub's ambient light, proximity, compass and barometer (2026-12-02) */
+#include "hid_hub.h"
 
 /*
  * /dev/hakios-touch, opened for reading. One program may read it (board/input.c): while another does -- a
@@ -1172,9 +1414,13 @@ input_thread(__unused void *arg)
 	}
 	if (screen != NULL) {
 		buttons = make_service(client, "HakiOS buttons", HID_PAGE_CONSUMER, HID_USAGE_CONSUMER_CONTROL, false);
+		if (buttons != NULL) {
+			send_ringer_switch(buttons);    /* (no switch on this phone: "ring", see above) */
+		}
 		orientation_start(client);      /* (the phone's orientation, when the kernel follows it: hid_orientation.h) */
 		motion_start(client);           /* (the accelerometer's samples, when the kernel gives them: hid_motion.h) */
 		gyro_start(client);             /* (the gyroscope's rates, when the kernel gives them: hid_gyro.h) */
+		hub_start(client, buttons);     /* (light, proximity, compass, barometer, raise to wake: hid_hub.h; before the line below) */
 	}
 	say("hakios: input: touch screen service %p, buttons %p\n", (void *)screen, (void *)buttons);
 	dispatch_semaphore_signal(input_services_made); /* see wait_for_als_arrival() */
@@ -2169,8 +2415,24 @@ hakios_init(void)
 			setenv("CA_FORCE_TIMER", "1", 1);
 			say("hakios: ca_vbl=1: CoreAnimation is to take the display driver's refresh notifications\n");
 		}
+		/*
+		 * (2026-12-07, all177) CoreAnimation blends every layer into the one frame itself (GPU) instead of handing a video,
+		 * the camera's preview or a game's full-screen CAMetalLayer to the display as a layer of its own: the kernel's
+		 * display driver then has one whole-screen frame, which the display reads directly (fb_direct), where a frame of
+		 * several layers was converted, scaled and blended by the CPU (Camera ~18 s of CPU in 30).
+		 * TRAP (all177): with it backboardd sends ONE swap and then nothing (frozen screen) -- the same stall as the display
+		 * driver's IOMFBNumLayers { MaxNumLayers = 1 } (kernel.ml3-1207): CoreAnimation's undetached path waits for something
+		 * the driver does not give yet. So only with boot-arg cadetach=0, for working on that (all178).
+		 */
+		if (strstr(arguments, "cadetach=0") != NULL) {
+			setenv("CA_DISABLE_DETACHED", "1", 0);
+			say("hakios: cadetach=0: CA_DISABLE_DETACHED=1, every layer blended into the one frame\n");
+		}
 		dyld_count_start(arguments);
 		wait_stack_start(arguments);
+		if (strstr(arguments, "ssc=3") != NULL) {
+			cm_orientation_hooks();         /* (2026-12-02: the sensor hub's orientation for BackBoard's CoreMotion) */
+		}
 		/*
 		 * Boot-arg caenv=NAME=VALUE (as many as wanted): into the window server's environment, for
 		 * CoreAnimation's own switches (CA_LOG_TRIPLE_BUFFERING=1, CA_FORCE_DOUBLE_BUFFERING=1 ...).

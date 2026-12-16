@@ -8,9 +8,14 @@
  * and says the frames of the stack when a signal kills it, under the dyld shared cache's slide,
  * which `ipsw dyld a2s <cache> <address>` turns back into names.
  */
+#include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
+#include <errno.h>
 #include <spawn.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <sys/utsname.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <execinfo.h>
@@ -345,6 +350,101 @@ watch(const char *name, const char *selector, IMP ours, void *theirs)
 	}
 }
 
+/*
+ * (popsicle, 2026-11-24) Sileo sees the phone as the loader's island=2868 makes it, the iPhone 18 Pro Max (iPhone19,3, the
+ * identifier as the user gave it), built in rather than as a package (the user's wish; was Enable Device Model 1.0): Sileo
+ * asks the kernel's hw.machine (sysctlbyname) and MobileGestalt, which say the iPhone 11 whose iOS 27 files the system really
+ * is ("iPhone12,1", "iPhone 11"). Their answers are changed in Sileo alone, through ElleKit's MSHookFunction (/var/jb). Only
+ * with island=2868 on the kernel's command line.
+ */
+#define MODEL_REAL_ID   "iPhone12,1"
+#define MODEL_SHOWN_ID  "iPhone19,3"
+
+static int (*real_sysctlbyname)(const char *, void *, size_t *, void *, size_t);
+static int (*real_uname)(struct utsname *);
+static CFTypeRef (*real_MGCopyAnswer)(CFStringRef, CFDictionaryRef);
+
+static int
+model_sysctlbyname(const char *name, void *old, size_t *oldlen, void *new, size_t newlen)
+{
+	if (name != NULL && strcmp(name, "hw.machine") == 0 && new == NULL && oldlen != NULL) {
+		if (old == NULL) {
+			*oldlen = sizeof(MODEL_SHOWN_ID);
+			return 0;
+		}
+		if (*oldlen < sizeof(MODEL_SHOWN_ID)) {
+			errno = ENOMEM;
+			return -1;
+		}
+		memcpy(old, MODEL_SHOWN_ID, sizeof(MODEL_SHOWN_ID));
+		*oldlen = sizeof(MODEL_SHOWN_ID);
+		return 0;
+	}
+	return real_sysctlbyname(name, old, oldlen, new, newlen);
+}
+
+static int
+model_uname(struct utsname *u)
+{
+	int r = real_uname(u);
+
+	if (r == 0 && u != NULL && strcmp(u->machine, MODEL_REAL_ID) == 0) {
+		strlcpy(u->machine, MODEL_SHOWN_ID, sizeof(u->machine));
+	}
+	return r;
+}
+
+static CFTypeRef
+model_MGCopyAnswer(CFStringRef key, CFDictionaryRef options)
+{
+	CFTypeRef answer = real_MGCopyAnswer(key, options);
+	CFStringRef shown = NULL;
+
+	if (answer != NULL && CFGetTypeID(answer) == CFStringGetTypeID()) {
+		if (CFStringCompare((CFStringRef)answer, CFSTR(MODEL_REAL_ID), 0) == kCFCompareEqualTo) {
+			shown = CFSTR(MODEL_SHOWN_ID);
+		} else if (CFStringCompare((CFStringRef)answer, CFSTR("iPhone 11"), 0) == kCFCompareEqualTo) {
+			shown = CFSTR("iPhone 18 Pro Max");
+		}
+	}
+	if (shown != NULL) {
+		CFRelease(answer);
+		return CFRetain(shown);
+	}
+	return answer;
+}
+
+static void
+model_for_sileo(void)
+{
+	char args[1024] = "";
+	size_t size = sizeof(args) - 1;
+	void *ellekit, *mg;
+	void (*hook)(void *, void *, void **);
+	char line[200];
+	int n;
+
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 || strstr(args, "island=2868") == NULL) {
+		return;
+	}
+	ellekit = dlopen("/var/jb/usr/lib/libellekit.dylib", RTLD_NOW);
+	hook = ellekit != NULL ? (void (*)(void *, void *, void **))dlsym(ellekit, "MSHookFunction") : NULL;
+	if (hook == NULL) {
+		n = snprintf(line, sizeof(line), "hakios: Sileo: no ElleKit (%s): the model stays the iPhone 11\n", dlerror());
+		say(line, (size_t)(n > 0 ? n : 0));
+		return;
+	}
+	hook((void *)sysctlbyname, (void *)model_sysctlbyname, (void **)&real_sysctlbyname);
+	hook((void *)uname, (void *)model_uname, (void **)&real_uname);
+	mg = dlopen("/usr/lib/libMobileGestalt.dylib", RTLD_NOW);
+	if (mg != NULL && dlsym(mg, "MGCopyAnswer") != NULL) {
+		hook(dlsym(mg, "MGCopyAnswer"), (void *)model_MGCopyAnswer, (void **)&real_MGCopyAnswer);
+	}
+	n = snprintf(line, sizeof(line), "hakios: Sileo: the model is the iPhone 18 Pro Max (" MODEL_SHOWN_ID ") here%s\n",
+	    real_MGCopyAnswer != NULL ? "" : " (hw.machine and uname only)");
+	say(line, (size_t)(n > 0 ? n : 0));
+}
+
 __attribute__((constructor))
 static void
 hakios_app_init(void)
@@ -376,6 +476,7 @@ hakios_app_init(void)
 		sigaction(signals[i], &action, NULL);
 	}
 	if (strcmp(name, "Sileo") == 0) {
+		model_for_sileo();
 		dispatch_async(dispatch_get_main_queue(), ^{ keep_to_the_repositories(); });
 	}
 	watch("UIApplication", "beginBackgroundTaskWithExpirationHandler:", (IMP)watched_begin_task, &begin_task);

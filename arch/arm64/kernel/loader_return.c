@@ -56,6 +56,7 @@ extern void hakios_mpss_stop(void);
 extern void hakios_mpss_quiesce(void);
 extern void hakios_ddr_quiesce(void);
 extern void hakios_haptic_quiesce(void);
+extern void hakios_haptic_cs40l26_quiesce(void);
 extern void hakios_imu_quiesce(void);
 extern void hakios_goodix_quiesce(void);
 extern void hakios_fts_quiesce(void);
@@ -67,6 +68,7 @@ extern void hakios_scmi_perf_quiesce(void);
 extern void hakios_camera_quiesce(void);
 extern void hakios_mic_quiesce(void);
 extern void hakios_bt_uart_quiesce(void);
+extern void hakios_peach_quiesce(void);
 extern void hakios_ufs_quiesce(void);
 extern void hakios_ufs_close(void);
 extern void hakios_virtio_net_quiesce(void);
@@ -155,8 +157,10 @@ static volatile bool loader_keep_replaying;
 static bool
 loader_keep_wanted(const char *line)
 {
+	/* (2026-12-14) and the stacks of a process the watchdog kills (hk_stack_watchdog: YouTube's 0x8badf00d left only its
+	 * "exec:" line, the stacks were pushed out of the ring before the run's end) */
 	static const char *const prefixes[] = { "dtouch: ", "dgpu: ", "hakios26: ", "exec: ", "hakios: crash ", "hakios:   x0 ",
-		"hakios:   frame " };
+		"hakios:   frame ", "stacks: ", "hakios: stacks ", "hakios:   thread ", "hakios:   image " };
 	static unsigned dyld_lines;
 
 	/* boot-arg keep_words="a,b": any line containing one of them (e.g. the wallpaper's: keep_words=oster,allpaper) */
@@ -420,7 +424,14 @@ static_kvtophys(const void *va)
 }
 
 /*
- * Jump to the loader's return stub. reason: 0 = orderly end, 2 = checkpoint.
+ * Why the kernel goes back to the loader, for loader_return()'s jump (2026-12-14): 0 an orderly end (the loader restarts
+ * the phone, as it always did), 3 a halt -- iOS's Shut Down, halt_all_cpus(FALSE): the loader powers the phone off. A
+ * loader that knows no 3 takes it as 0.
+ */
+uint64_t loader_return_why;
+
+/*
+ * Jump to the loader's return stub. reason: 0 = orderly end, 2 = checkpoint, 3 = power off.
  * Returns only if no loader is listening.
  */
 static void
@@ -578,10 +589,11 @@ loader_return(void)
 	(void) ml_set_interrupts_enabled(FALSE);
 	/* (a panic in one of them comes back here: the rest is not tried again, the loader is gone back to) */
 	if (quiescing) {
-		loader_jump(0, 0);
+		loader_jump(loader_return_why, 0);
 		return;
 	}
 	quiescing = true;
+	hakios_peach_quiesce();       /* (popsicle) the Wi-Fi radio on PCIe 0 off, if it was started: its DMA goes on otherwise */
 	hakios_bt_uart_quiesce();     /* Bluetooth enable low and its power/clock votes dropped */
 	hakios_ufs_quiesce();          /* this kernel's requests to the storage done, UEFI's list as it was, for the log */
 	hakios_adreno_quiesce();       /* the GPU block, if it was started, has tables in memory that is about to be reused */
@@ -590,6 +602,7 @@ loader_return(void)
 	hakios_mpss_quiesce();         /* nor the modem */
 	hakios_ddr_quiesce();          /* and the vote for the memory's bandwidth taken away */
 	hakios_haptic_quiesce();       /* the vibration motor's chip back into reset, if it was let out */
+	hakios_haptic_cs40l26_quiesce(); /* ... popsicle's CS40L26 likewise (no I2C: its reset pin only) */
 	hakios_imu_quiesce();          /* the motion sensor's chip powered down, if it was switched on */
 	hakios_goodix_quiesce();       /* the Goodix touch controller's polling stopped, the chip powered down, if it was powered up */
 	hakios_fts_quiesce();          /* the FocalTech touch controller's polling stopped and the chip powered off, likewise */
@@ -626,7 +639,7 @@ loader_return(void)
 			loader_log_putc(*c);
 		}
 	}
-	loader_jump(0, 0);
+	loader_jump(loader_return_why, 0);
 }
 
 /* Bring-up aid: stop here if the loader asked for checkpoint n. */
@@ -660,6 +673,9 @@ loader_return_test(void *as_panic)
 }
 
 static void hk_stack_snapshot(void);
+/* (stacks_every=N, below: loader_return_timer_init) -- not __startup_data: the timer re-arms itself for the whole run */
+static thread_call_t stacks_every_call __attribute__((section("__DATA,__data")));
+static uint32_t stacks_every_s __attribute__((section("__DATA,__data")));
 
 /*
  * The kept lines once more, into the ring this time: the host fetches the log only while the
@@ -745,12 +761,34 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
 }
 
 __startup_func
+/*
+ * (popsicle, 2026-11-24) boot-arg stacks_every=N (seconds, with stacks=NAMES): the watched processes' threads written to the
+ * log every N seconds for as long as the run lasts -- a freeze that never ends and a run that cannot be ended cleanly (the
+ * Control Center / Safari freezes) still leave the stacks of at most N seconds before in the log the host fetches.
+ */
+static void
+hk_stack_snapshot_every(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	uint64_t deadline;
+
+	loader_log_line("stacks: the periodic snapshot (stacks_every)\n");
+	hk_stack_snapshot();
+	clock_interval_to_deadline(stacks_every_s, NSEC_PER_SEC, &deadline);
+	thread_call_enter_delayed(stacks_every_call, deadline);
+}
+
 static void
 loader_return_timer_init(void)
 {
 	uint32_t seconds = 0;
 	uint64_t deadline;
 
+	if (PE_parse_boot_argn("stacks_every", &stacks_every_s, sizeof(stacks_every_s)) && stacks_every_s >= 5 &&
+	    PE_parse_boot_arg_str("stacks", (char [8]){ 0 }, 8)) {
+		stacks_every_call = thread_call_allocate(hk_stack_snapshot_every, NULL);
+		clock_interval_to_deadline(stacks_every_s, NSEC_PER_SEC, &deadline);
+		thread_call_enter_delayed(stacks_every_call, deadline);
+	}
 	if (!PE_parse_boot_argn("loader_return_after", &seconds, sizeof(seconds)) || seconds == 0) {
 		return;
 	}
@@ -961,6 +999,53 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, hv_wdt_pet_init);
 
 void hk_crash_report(const char *name, int pid, int sig);
 
+
+/*
+ * (12-09) an app's code around an address, into the log: `before` words before it, `after` from it, 8 a line, as
+ * "code WHAT +0xOFFSET: w w w w w w w w" (OFFSET in the image, the first word's) -- the App Store games' binaries cannot be
+ * copied off the phone, their code at a crash is disassembled from these. Direct BLs among the words before `at` are
+ * gathered into `calls` (their targets) for the caller to dump too.
+ */
+static void
+hk_code_dump(const char *what, uint64_t at, uint64_t base, int before, int after, uint64_t *calls, int *ncalls, int most)
+{
+	uint32_t words[64];
+	char line[200];
+	uint64_t start = at - 4ull * (uint64_t)before;
+	int n = before + after;
+
+	if (n > 64 || start < base || copyin((user_addr_t)start, words, 4 * (size_t)n) != 0) {
+		return;
+	}
+	for (int k = 0; k < n; k += 8) {
+		int used = snprintf(line, sizeof(line), "hakios:   code %s +0x%llx:", what, start + 4ull * (uint64_t)k - base);
+
+		for (int j = k; j < n && j < k + 8 && used < (int)sizeof(line) - 10; j++) {
+			used += snprintf(line + used, sizeof(line) - (size_t)used, " %08x", words[j]);
+		}
+		snprintf(line + used, sizeof(line) - (size_t)used, "\n");
+		loader_log_line(line);
+	}
+	for (int j = 0; calls != NULL && j < before && *ncalls < most; j++) {
+		if ((words[j] & 0xfc000000u) == 0x94000000u) {          /* BL imm26 */
+			int64_t imm = (int64_t)(words[j] & 0x03ffffffu);
+			uint64_t target;
+			bool seen = false;
+
+			if (imm & 0x02000000) {
+				imm -= 0x04000000;
+			}
+			target = start + 4ull * (uint64_t)j + (uint64_t)(imm * 4);
+			for (int c = 0; c < *ncalls; c++) {
+				seen = seen || calls[c] == target;
+			}
+			if (!seen && target >= base) {
+				calls[(*ncalls)++] = target;
+			}
+		}
+	}
+}
+
 void
 hk_crash_report(const char *name, int pid, int sig)
 {
@@ -982,10 +1067,25 @@ hk_crash_report(const char *name, int pid, int sig)
 	    get_saved_state_reg(ss, 0), get_saved_state_reg(ss, 1), get_saved_state_reg(ss, 2),
 	    get_saved_state_reg(ss, 3), get_saved_state_reg(ss, 8), get_saved_state_reg(ss, 16));
 	loader_log_line(line);
+	/* (12-09) the addresses whose image is named below: pc, lr, the first 6 frames */
+	uint64_t hk_where[8] = { HK_USER_ADDR(get_saved_state_pc(ss)), HK_USER_ADDR(get_saved_state_lr(ss)), 0, 0, 0, 0, 0, 0 };
+	uint64_t hk_base[8] = { 0 };
+	char hk_path[8][72];
+	{
+		uint32_t words[4];
+
+		if (copyin((user_addr_t)(hk_where[0] - 8), words, sizeof(words)) == 0) {
+			snprintf(line, sizeof(line), "hakios:   code at pc-8: %08x %08x [%08x] %08x\n", words[0], words[1], words[2], words[3]);
+			loader_log_line(line);
+		}
+	}
 	fp = get_saved_state_fp(ss);
 	for (int i = 0; i < 24 && fp != 0 && (fp & 7) == 0; i++) {
 		if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0) {
 			break;
+		}
+		if (i < 6) {
+			hk_where[2 + i] = HK_USER_ADDR(frame[1]);
 		}
 		snprintf(line, sizeof(line), "hakios:   frame %d: %llx\n", i, HK_USER_ADDR(frame[1]));
 		loader_log_line(line);
@@ -1005,7 +1105,7 @@ hk_crash_report(const char *name, int pid, int sig)
 		    copyin((user_addr_t)task->all_image_info_addr + 8, &array, sizeof(array)) == 0) {
 			for (uint32_t i = 0; i < head[1] && i < 1024; i++) {
 				uint64_t info[3];
-				char path[96] = "";
+				char path[200] = "";
 
 				if (copyin((user_addr_t)(array + 24 * i), info, sizeof(info)) != 0) {
 					break;
@@ -1017,11 +1117,59 @@ hk_crash_report(const char *name, int pid, int sig)
 
 				(void)copyinstr((user_addr_t)info[1], path, sizeof(path) - 1, &got);
 				path[sizeof(path) - 1] = '\0';
+				for (int w = 0; w < 8; w++) {
+					if (hk_where[w] != 0 && info[0] <= hk_where[w] && info[0] > hk_base[w]) {
+						size_t n = strnlen(path, sizeof(path));
+						const char *tail = n > sizeof(hk_path[0]) - 1 ? path + n - (sizeof(hk_path[0]) - 1) : path;
+
+						hk_base[w] = info[0];
+						strlcpy(hk_path[w], tail, sizeof(hk_path[w]));
+					}
+				}
 				if (strnstr(path, "/hakios/", sizeof(path)) == NULL) {
 					continue;
 				}
 				snprintf(line, sizeof(line), "hakios:   frame image %llx %s\n", info[0], path);
 				loader_log_line(line);
+			}
+		}
+	}
+	/* (12-09) which image each of pc, lr and the first frames is in (the nearest load address below it, outside the
+	 * shared cache; an address in the shared cache is named offline with the slide) */
+	for (int w = 0; w < 8; w++) {
+		if (hk_where[w] == 0 || hk_base[w] == 0 || (hk_where[w] >= 0x180000000ull && hk_where[w] < 0x300000000ull)) {
+			continue;
+		}
+		snprintf(line, sizeof(line), "hakios:   %s %llx = %s +0x%llx\n", w == 0 ? "pc" : w == 1 ? "lr" : "frame",
+		    hk_where[w], hk_path[w], hk_where[w] - hk_base[w]);
+		loader_log_line(line);
+	}
+	/* (12-09) an app's own code at pc, lr, the first 4 frames and the functions they call directly (12 crashes a boot) */
+	{
+		static uint32_t dumped;
+		uint64_t calls[6];
+		int ncalls = 0;
+		bool any = false;
+
+		for (int w = 0; w < 6; w++) {
+			any = any || (hk_base[w] != 0 && strnstr(hk_path[w], ".app/", sizeof(hk_path[w])) != NULL);
+		}
+		if (any && dumped++ < 12) {
+			for (int w = 0; w < 6; w++) {
+				const char *what[6] = { "pc", "lr", "f0", "f1", "f2", "f3" };
+
+				if (hk_where[w] == 0 || hk_base[w] == 0 || strnstr(hk_path[w], ".app/", sizeof(hk_path[w])) == NULL) {
+					continue;
+				}
+				hk_code_dump(what[w], hk_where[w], hk_base[w], w < 2 ? 48 : 24, w < 2 ? 8 : 2, w < 2 ? calls : NULL, &ncalls, 6);
+			}
+			for (int c = 0; c < ncalls; c++) {
+				for (int w = 0; w < 2; w++) {
+					if (hk_base[w] != 0 && calls[c] >= hk_base[w] && strnstr(hk_path[w], ".app/", sizeof(hk_path[w])) != NULL) {
+						hk_code_dump("bl", calls[c], hk_base[w], 0, 24, NULL, NULL, 0);
+						break;
+					}
+				}
 			}
 		}
 	}
@@ -1039,8 +1187,110 @@ hk_crash_report(const char *name, int pid, int sig)
 extern char *proc_name_address(void *p);
 extern void *get_bsdtask_info(task_t);
 
+/* one task's threads (the caller holds a reference on it, and hk_stack_busy) */
+static uint32_t hk_stack_busy;
+
+static void
+hk_stack_task(task_t task, unsigned depth)
+{
+	static struct { uint64_t id, pc, lr, fp; } regs[96];
+	unsigned nregs = 0;
+	thread_t thread;
+	void *p;
+	char line[200];
+
+	p = get_bsdtask_info(task);
+	snprintf(line, sizeof(line), "hakios: stacks of %s (slide %x)\n", p ? proc_name_address(p) : "?",
+	    task->task_shared_region_slide);
+	loader_log_line(line);
+	task_lock(task);
+	queue_iterate(&task->threads, thread, thread_t, task_threads) {
+		struct arm_saved_state *ss = find_user_regs(thread);
+
+		if (ss == NULL || !is_saved_state64(ss) || nregs == 96) {
+			continue;
+		}
+		regs[nregs].id = thread->thread_id;
+		regs[nregs].pc = get_saved_state_pc(ss);
+		regs[nregs].lr = get_saved_state_lr(ss);
+		regs[nregs].fp = get_saved_state_fp(ss);
+		nregs++;
+	}
+	task_unlock(task);
+	/* the images outside the shared cache, where they were loaded: dyld's all_image_infos
+	 * (version, count, then a pointer to the array of { load address, path, mod date }) */
+	if (task->all_image_info_addr != 0) {
+		uint32_t head[2];
+		uint64_t array = 0;
+
+		if (vm_map_read_user(task->map, task->all_image_info_addr, head, sizeof(head)) == KERN_SUCCESS &&
+		    vm_map_read_user(task->map, task->all_image_info_addr + 8, &array, sizeof(array)) == KERN_SUCCESS) {
+			for (uint32_t i = 0; i < head[1] && i < 1024; i++) {
+				uint64_t info[3];
+				char path[96] = "";
+
+				if (vm_map_read_user(task->map, array + 24 * i, info, sizeof(info)) != KERN_SUCCESS) {
+					break;
+				}
+				if (info[0] >= 0x180000000ull && info[0] < 0x300000000ull) {
+					continue;       /* in the shared cache */
+				}
+				(void)vm_map_read_user(task->map, info[1], path, sizeof(path) - 1);
+				path[sizeof(path) - 1] = '\0';
+				snprintf(line, sizeof(line), "hakios:   image %llx %s\n", info[0], path);
+				loader_log_line(line);
+			}
+		}
+	}
+	for (unsigned r = 0; r < nregs; r++) {
+		uint64_t fp = regs[r].fp, frame[2];
+		char chain[120];
+		size_t used = 0;
+		bool more = false;
+
+		chain[0] = '\0';
+		for (unsigned i = 0; i < depth && fp != 0 && (fp & 7) == 0; i++) {
+			if (used >= sizeof(chain) - 12) {       /* a full line: the thread goes on in the next one */
+				snprintf(line, sizeof(line), "hakios:   thread %llx +:%s\n", regs[r].id, chain);
+				if (!more) {
+					snprintf(line, sizeof(line), "hakios:   thread %llx pc %llx lr %llx:%s\n", regs[r].id,
+					    HK_USER_ADDR(regs[r].pc), HK_USER_ADDR(regs[r].lr), chain);
+				}
+				loader_log_line(line);
+				used = 0;
+				chain[0] = '\0';
+				more = true;
+			}
+			if (vm_map_read_user(task->map, (vm_map_address_t)fp, frame, sizeof(frame)) != KERN_SUCCESS) {
+				break;
+			}
+			used += (size_t)snprintf(chain + used, sizeof(chain) - used, " %llx", HK_USER_ADDR(frame[1]));
+			if (frame[0] <= fp) {
+				break;
+			}
+			fp = frame[0];
+		}
+		if (more) {
+			snprintf(line, sizeof(line), "hakios:   thread %llx +:%s\n", regs[r].id, chain);
+			loader_log_line(line);
+			continue;
+		}
+		snprintf(line, sizeof(line), "hakios:   thread %llx pc %llx lr %llx:%s\n", regs[r].id,
+		    HK_USER_ADDR(regs[r].pc), HK_USER_ADDR(regs[r].lr), chain);
+		loader_log_line(line);
+	}
+}
+
+static void hk_stack_snapshot_depth(unsigned depth);
+
 static void
 hk_stack_snapshot(void)
+{
+	hk_stack_snapshot_depth(10);
+}
+
+static void
+hk_stack_snapshot_depth(unsigned depth)
 {
 	/*
 	 * Only references and registers are taken under the locks; the user memory (dyld's image
@@ -1048,7 +1298,7 @@ hk_stack_snapshot(void)
 	 * a page of it that had to come from the phone's storage (the DSU root is read on demand)
 	 * stalled the snapshot -- most runs ended without one.
 	 */
-	enum { HK_TASKS = 4, HK_THREADS = 96 };
+	enum { HK_TASKS = 4 };
 	char wanted[128] = "backboardd SpringBoard";
 	char line[200];
 	task_t task, found[HK_TASKS];
@@ -1059,9 +1309,7 @@ hk_stack_snapshot(void)
 	 * a time. One that comes while another is still being taken (the one of ten seconds before the end,
 	 * held up reading from storage, when the one at the end begins) is left out.
 	 */
-	static uint32_t busy;
-
-	if (!os_atomic_cmpxchg(&busy, 0, 1, acquire)) {
+	if (!os_atomic_cmpxchg(&hk_stack_busy, 0, 1, acquire)) {
 		loader_log_line("stacks: another snapshot is still being taken: this one is left out\n");
 		return;
 	}
@@ -1077,7 +1325,7 @@ hk_stack_snapshot(void)
 		}
 		const char *w = wanted, *hit = NULL;
 		while ((w = strnstr(w, name, strlen(w))) != NULL) {
-			if ((w == wanted || w[-1] == ' ') && (w[n] == ' ' || w[n] == '\0')) {
+			if ((w == wanted || w[-1] == ' ' || w[-1] == ',') && (w[n] == ' ' || w[n] == ',' || w[n] == '\0')) {   /* (popsicle: commas too, for Windows' quoting) */
 				hit = w;
 				break;
 			}
@@ -1091,76 +1339,56 @@ hk_stack_snapshot(void)
 	lck_mtx_unlock(&tasks_threads_lock);
 
 	for (unsigned t = 0; t < nfound; t++) {
-		static struct { uint64_t id, pc, lr, fp; } regs[HK_THREADS];
-		unsigned nregs = 0;
-		thread_t thread;
-		void *p;
-
-		task = found[t];
-		p = get_bsdtask_info(task);
-		snprintf(line, sizeof(line), "hakios: stacks of %s (slide %x)\n", p ? proc_name_address(p) : "?",
-		    task->task_shared_region_slide);
-		loader_log_line(line);
-		task_lock(task);
-		queue_iterate(&task->threads, thread, thread_t, task_threads) {
-			struct arm_saved_state *ss = find_user_regs(thread);
-
-			if (ss == NULL || !is_saved_state64(ss) || nregs == HK_THREADS) {
-				continue;
-			}
-			regs[nregs].id = thread->thread_id;
-			regs[nregs].pc = get_saved_state_pc(ss);
-			regs[nregs].lr = get_saved_state_lr(ss);
-			regs[nregs].fp = get_saved_state_fp(ss);
-			nregs++;
-		}
-		task_unlock(task);
-		/* the images outside the shared cache, where they were loaded: dyld's all_image_infos
-		 * (version, count, then a pointer to the array of { load address, path, mod date }) */
-		if (task->all_image_info_addr != 0) {
-			uint32_t head[2];
-			uint64_t array = 0;
-
-			if (vm_map_read_user(task->map, task->all_image_info_addr, head, sizeof(head)) == KERN_SUCCESS &&
-			    vm_map_read_user(task->map, task->all_image_info_addr + 8, &array, sizeof(array)) == KERN_SUCCESS) {
-				for (uint32_t i = 0; i < head[1] && i < 1024; i++) {
-					uint64_t info[3];
-					char path[96] = "";
-
-					if (vm_map_read_user(task->map, array + 24 * i, info, sizeof(info)) != KERN_SUCCESS) {
-						break;
-					}
-					if (info[0] >= 0x180000000ull && info[0] < 0x300000000ull) {
-						continue;       /* in the shared cache */
-					}
-					(void)vm_map_read_user(task->map, info[1], path, sizeof(path) - 1);
-					path[sizeof(path) - 1] = '\0';
-					snprintf(line, sizeof(line), "hakios:   image %llx %s\n", info[0], path);
-					loader_log_line(line);
-				}
-			}
-		}
-		for (unsigned r = 0; r < nregs; r++) {
-			uint64_t fp = regs[r].fp, frame[2];
-			char chain[120];
-			size_t used = 0;
-
-			chain[0] = '\0';
-			for (int i = 0; i < 10 && fp != 0 && (fp & 7) == 0 && used < sizeof(chain) - 12; i++) {
-				if (vm_map_read_user(task->map, (vm_map_address_t)fp, frame, sizeof(frame)) != KERN_SUCCESS) {
-					break;
-				}
-				used += (size_t)snprintf(chain + used, sizeof(chain) - used, " %llx", HK_USER_ADDR(frame[1]));
-				if (frame[0] <= fp) {
-					break;
-				}
-				fp = frame[0];
-			}
-			snprintf(line, sizeof(line), "hakios:   thread %llx pc %llx lr %llx:%s\n", regs[r].id,
-			    HK_USER_ADDR(regs[r].pc), HK_USER_ADDR(regs[r].lr), chain);
-			loader_log_line(line);
-		}
-		task_deallocate(task);
+		hk_stack_task(found[t], depth);
+		task_deallocate(found[t]);
 	}
-	os_atomic_store(&busy, 0, release);
+	os_atomic_store(&hk_stack_busy, 0, release);
+}
+
+/*
+ * (popsicle, 2026-11-24) where a process hangs when its watchdog kills it (0x8badf00d: kern_sig.c, before the
+ * signal): all its threads, the frame chains in full. By the killer's thread, no lock held.
+ */
+void hk_stack_watchdog(task_t task);
+void
+hk_stack_watchdog(task_t task)
+{
+	static uint32_t times;
+
+	if (task == TASK_NULL || os_atomic_inc(&times, relaxed) > 12) {
+		return;
+	}
+	if (!os_atomic_cmpxchg(&hk_stack_busy, 0, 1, acquire)) {
+		loader_log_line("stacks: another snapshot is still being taken: the watchdog's is left out\n");
+		return;
+	}
+	task_reference(task);
+	loader_log_line("stacks: killed by the watchdog: its threads\n");
+	hk_stack_task(task, 60);
+	task_deallocate(task);
+	os_atomic_store(&hk_stack_busy, 0, release);
+}
+
+/*
+ * (popsicle, 2026-11-25) the buttons driver (buttons.c dark_check): the side button pressed on a dark display that stayed
+ * dark. The watched processes' threads, 30 frames deep, by a thread call (user memory is read: page faults, storage).
+ */
+static thread_call_t stacks_dark_call;
+
+static void
+hk_stack_dark_call(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	hk_stack_snapshot_depth(30);
+}
+
+void hk_stack_dark_screen(void);
+void
+hk_stack_dark_screen(void)
+{
+	if (stacks_dark_call == NULL) {
+		stacks_dark_call = thread_call_allocate(hk_stack_dark_call, NULL);   /* (one caller: the buttons' thread) */
+	}
+	if (stacks_dark_call != NULL) {
+		thread_call_enter(stacks_dark_call);
+	}
 }

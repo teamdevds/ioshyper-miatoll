@@ -12,6 +12,23 @@ reboot(void)
 }
 
 /*
+ * (2026-12-14) The kernel came back from a halt -- iOS's Shut Down: reason 3 of its return (XNU's loader_return_why) -- and
+ * the phone is switched off instead of restarted. If the firmware does not, the reset as before.
+ */
+static int kernel_power_off;
+
+static void
+power_off(void)
+{
+	hc_take_back("before the power-off");
+	print("the kernel halted: the phone is switched off\n");
+	flush_log();
+	ST->rt->reset_system(2 /* EfiResetShutdown */, 0, 0, NULL);
+	print("the firmware did not switch the phone off: restart instead\n");
+	reboot();
+}
+
+/*
  * Return-from-kernel support.
  *
  * Boot services are never exited: UEFI stays resident outside XNU's memory

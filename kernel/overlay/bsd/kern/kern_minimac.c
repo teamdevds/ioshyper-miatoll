@@ -195,12 +195,22 @@ SECURITY_READ_ONLY_LATE(static mac_policy_handle_t) miniamfi_handle;
  * "open a file" failed with "Couldn't communicate with a helper application". Such a process is
  * answered with its HOME, or with mobile's home when it has none. After the OnePlus Nord 2 port of
  * iOS (frxncyyy/ios-denniz, the idea of its piece 0730), which found the picker dying so.
+ *
+ * (popsicle, 2026-11-25) com.apple.Safari.History, the daemon of Safari's history, asking about itself is answered
+ * ESRCH. On a device the entitlement com.apple.private.security.container-required puts it in Safari's container
+ * and the answer is that path; here nobody tells the kernel which that is, the buffer stayed untouched, and
+ * SafariCore's -[NSFileManager _safari_getMobileSafariContainerDirectoryURL:isContainerized:] made a file URL of it, its
+ * own stack as it found it: no UTF-8, a nil string, NSInvalidArgumentException, the daemon gone (17 times in four
+ * minutes, boot-r5-freeze.log). Given an error the same function asks LaunchServices for Safari's container
+ * (LSApplicationRecord), and its caller takes the user's Library when there is none. For this process alone: the others that
+ * get the untouched buffer (the XPC runtime asks in every process) are used to it.
  */
 #define SANDBOX_SYSCALL_CONTAINER_PATH  4
 #define SANDBOX_CONTAINER_VARIABLE      "CFFIXED_USER_HOME="
 #define SANDBOX_EXECUTABLE_VARIABLE     "executable_path="      /* the first string exec leaves (exec_save_path) */
 #define SANDBOX_HOME_VARIABLE           "HOME="
 #define SANDBOX_HOME_DEFAULT            "/private/var/mobile"
+#define SANDBOX_NO_ANSWER               "com.apple.Safari.History"
 
 static int
 minisandbox_container_path(user_addr_t arg)
@@ -222,7 +232,7 @@ minisandbox_container_path(user_addr_t arg)
 	user_addr_t user_stack;
 	size_t argslen, len, home_len = 0;
 	const char *s, *end, *home = NULL;
-	int error, appex = 0;
+	int error, appex = 0, none;
 
 	error = copyin(arg, &args, sizeof(args));
 	if (error) {
@@ -236,6 +246,7 @@ minisandbox_container_path(user_addr_t arg)
 		proc_rele(p);
 		return ESRCH;
 	}
+	none = proc_getpid(p) == proc_selfpid() && strcmp(proc_best_name(p), SANDBOX_NO_ANSWER) == 0;
 	user_stack = p->user_stack;
 	argslen = p->p_argslen;
 	task = proc_task(p);
@@ -275,7 +286,7 @@ minisandbox_container_path(user_addr_t arg)
 			s += prefix_len;
 			len -= prefix_len;
 			error = len < args.size ? copyout(s, args.buffer, len + 1) : ENAMETOOLONG;
-			appex = 0;      /* (answered) */
+			appex = none = 0;       /* (answered) */
 			break;
 		}
 		if (s == end - argslen && strncmp(s, SANDBOX_EXECUTABLE_VARIABLE, sizeof(SANDBOX_EXECUTABLE_VARIABLE) - 1) == 0) {
@@ -292,6 +303,14 @@ minisandbox_container_path(user_addr_t arg)
 			home_len = sizeof(SANDBOX_HOME_DEFAULT) - 1;
 		}
 		error = home_len < args.size ? copyout(home, args.buffer, home_len + 1) : ENAMETOOLONG;
+	} else if (none) {
+		static uint32_t said;
+
+		error = ESRCH;
+		if (said == 0) {
+			said = 1;
+			printf("minisandbox: %s[%d]: has no container path here, told so (it asks LaunchServices)\n", SANDBOX_NO_ANSWER, (int)args.pid);
+		}
 	}
 	kmem_free(kernel_map, strings, strings_size);
 	return error;
@@ -365,7 +384,7 @@ minisandbox_extension_consume(user_addr_t arg)
 
 /*
  * Request 2, "is this process sandboxed / may it do this" (sandbox_check() of libsystem_sandbox): answered "sandboxed" for
- * Messages' BlastDoor when no operation is named, which it needs to hear before it unpacks a message (sandbox_blastdoor.h).
+ * a BlastDoor service (Messages', Thumbnails', Maps', ...) when no operation is named, which it needs to hear before it unpacks a message (sandbox_blastdoor.h).
  * Every other question goes on getting success and nothing written: "allowed", and for the question without an operation
  * "not sandboxed". Boot-arg sandbox_blastdoor=0: BlastDoor is told it is not sandboxed either, as before (it then stops at
  * its start, and incoming messages are dropped).
@@ -387,7 +406,8 @@ minisandbox_check(user_addr_t arg)
 	}
 	name[0] = '\0';
 	if (args.pid != 0 && args.pid <= 0x7fffffffULL) {
-		proc_name((int)args.pid, name, sizeof(name));
+		/* the long name: in the short one ThumbnailsBlastDoorService is "ThumbnailsBlastD" */
+		proc_best_name_for_pid((int)args.pid, name, sizeof(name));
 	}
 	if (!sandbox_blastdoor_sandboxed(&args, name, minisandbox_blastdoor)) {
 		return 0;
@@ -547,10 +567,45 @@ SECURITY_READ_ONLY_LATE(static struct mac_policy_conf) minisandbox_conf = {
 };
 SECURITY_READ_ONLY_LATE(static mac_policy_handle_t) minisandbox_handle;
 
+/*
+ * (2026-12-01) Developer Mode. iOS reads it from security.mac.amfi.developer_mode_status (and ..._resolved: "the state
+ * is known") -- AMFI's sysctls; without AMFI's kext they did not exist, so iOS took it as OFF and Settings could not
+ * turn it on (the owner could not enable it). XNU's own developer mode (bsd/kern/code_signing/xnu.c: a stored flag here,
+ * no PPL/TXM) is switched on at boot, and the two sysctls answer from it. Boot-arg devmode=0: off, as before.
+ */
+#include <sys/sysctl.h>
+#include <sys/code_signing.h>
+#include <pexpert/pexpert.h>
+
+SYSCTL_DECL(_security_mac);
+SYSCTL_NODE(_security_mac, OID_AUTO, amfi, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "AMFI (stand-in)");
+
+static int
+miniamfi_developer_mode_status SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int v = developer_mode_state() ? 1 : 0;
+
+	return SYSCTL_OUT(req, &v, sizeof(v));
+}
+SYSCTL_PROC(_security_mac_amfi, OID_AUTO, developer_mode_status, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, miniamfi_developer_mode_status, "I", "Developer Mode (XNU's state)");
+
+static int miniamfi_developer_mode_resolved = 1;
+SYSCTL_INT(_security_mac_amfi, OID_AUTO, developer_mode_resolved, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &miniamfi_developer_mode_resolved, 0, "Developer Mode state known");
+
 /* Called from kernel_bootstrap_thread() once the MAC framework is up. */
 void
 minimac_policy_init(void)
 {
+	int devmode = 1;
+
 	mac_policy_register(&miniamfi_conf, &miniamfi_handle, NULL);
 	mac_policy_register(&minisandbox_conf, &minisandbox_handle, NULL);
+	(void)PE_parse_boot_argn("devmode", &devmode, sizeof(devmode));
+	if (devmode != 0) {
+		enable_developer_mode();
+	}
+	printf("miniamfi: Developer Mode %s (boot-arg devmode=%d)\n", developer_mode_state() ? "ON" : "off", devmode);
 }

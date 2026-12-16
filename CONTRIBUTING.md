@@ -1,5 +1,18 @@
 # Contributing
 
+Improvements are welcome: open an [issue](https://github.com/melvincarroz/ios-hyper/issues) for a problem or an idea, or a pull request with a change.
+
+- **Say what you tested, and on what.** This repository is the port to one phone, the Xiaomi 17 Pro Max
+  (*popsicle*). In the pull request, say what you changed, why, and whether you saw it work on that phone (and what
+  you could not check). "It compiles" and "it works on the phone" are different things.
+- **Never include** files of Apple's (anything from an IPSW), Xiaomi's or Qualcomm's (firmware, blobs, the phone's
+  calibration or partitions), built output, or anything personal (accounts, keys, logs with your phone's identity,
+  your Wi-Fi). The build makes all of those from each user's own files; `tools/check-publishable.sh` looks for them.
+- **The automatic check must pass.** It runs on every pull request (the *Checks* tab); the same as `make check` below.
+- Keep a change small and about one thing: it is easier to review and to take.
+
+The rest of this page is HakiOS's (this repository is built on it): how its checks and its parts work.
+
 ## Before you send anything
 
 ```sh

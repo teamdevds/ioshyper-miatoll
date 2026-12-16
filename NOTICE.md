@@ -69,3 +69,37 @@ Firmware and binaries of others are not repository content; `tools/check-publish
 Apple's Darwin files and shaders, Qualcomm/Xiaomi firmware (ADSP, GPU, Wi-Fi, Bluetooth, touch), device trees,
 prebuilt UEFI drivers, and the touch firmware header `focaltech_fw.h`
 (make it from your own phone with `tools/mk-focaltech-fw.py`).
+
+## ios-hyper: the projects this port uses
+
+ios-hyper (the Xiaomi 17 Pro Max port) is built on everything above and on the projects below. The ones marked
+*fetched* are downloaded at a pinned version by a recipe (`external/`, `uefi/build.sh`, `components/tweaks/tools/mk-jb.sh`)
+and patched there; none of their code is kept here, except our patch files, which carry the licence of what they change.
+
+| Project | Licence | How it is used |
+|---|---|---|
+| [HakiOS](https://github.com/oosexgang/hakios-xnu-kernel) (oosexgang) | APSL-2.0, MIT | The base of this repository: kernel, loader, user space, tools |
+| Apple's [XNU](https://github.com/apple-oss-distributions/xnu) (xnu-12377.121.6) | APSL-2.0 | The kernel, *fetched* by `kernel/assemble.sh` |
+| [Project Silicium](https://github.com/Project-Silicium/Mu-Silicium) Mu-Silicium and Device-Binaries | BSD-2-Clause-Patent (Mu); binaries as published | The phone's UEFI, *fetched*; the OnePlus 15's patched UFS driver and patches ported from its drivers |
+| Microsoft [mu_basecore, mu_plus](https://github.com/microsoft/mu_basecore) | BSD-2-Clause-Patent | Mu-Silicium's base, *fetched* |
+| dada's iOS port ([hakios-arm64e-dada](https://github.com/superboyyy/hakios-arm64e-dada)) | APSL-2.0, MIT, per patch | The Adreno 840 GPU driver's origin, Turnip's Darwin backend, the Wi-Fi bring-up |
+| [UniXNU](https://github.com/UniXNU): AdrenoMetal, Adreno740, Ath12kWifi | MIT | Metal frontend, GPU interface header, Wi-Fi runtime, *fetched* |
+| UniXNU's Peach Wi-Fi core ([unixnu-wcn7860-wifidriver](https://github.com/u0er/unixnu-wcn7860-wifidriver)) | GPL-2.0-only | `drivers/board/Peach*`, kept here with their own SPDX headers (the radio of the Xiaomi 17 Ultra and of this phone) |
+| [metal2vulkan](https://github.com/steelbrain/metal2vulkan) (steelbrain) | GPL-2.0-or-later / LGPL-3.0-or-later | Metal on Vulkan, *fetched* |
+| [Mesa](https://gitlab.freedesktop.org/mesa/mesa) (Turnip, OSMesa, zink, ir3) | MIT | GPU driver and OpenGL, *fetched* |
+| [MoltenVK](https://github.com/KhronosGroup/MoltenVK) 1.2.11 | Apache-2.0 | Its API headers only, *fetched* |
+| [Linux](https://kernel.org) 7.0.14 ath12k, MHI, QMI | BSD-3-Clause-Clear, GPL-2.0 (MHI/QMI) | The Wi-Fi driver, *fetched*, compiled into one object |
+| [FFmpeg](https://github.com/FFmpeg/FFmpeg) n7.1 (H.264, HEVC decoders) | LGPL-2.1-or-later | Software video decoding, *fetched* |
+| [ipatool](https://github.com/majd/ipatool) (majd) | MIT | App Store sign-in and downloads, *fetched*; also the engine of upstream HakiOS's `sapd` |
+| [unfairplay](https://github.com/DrWhax/unfairplay) (DrWhax) | MIT | Decrypting downloaded apps, *fetched* |
+| [Unicorn](https://github.com/unicorn-engine/unicorn) 2.1.4 | GPL-2.0 | Emulator inside ipatool and sapd, *fetched* |
+| [Procursus](https://github.com/ProcursusTeam/Procursus) bootstrap and packages, [Sileo](https://github.com/Sileo/Sileo), [ElleKit](https://github.com/evelyneee/ellekit) | per package (BSD, MIT, GPL ...) | `/jb`, *fetched*; ldid, libplist, libiosexec, OpenSSL's libcrypto for the installer |
+| [ldid](https://github.com/ProcursusTeam/ldid) | AGPL-3.0 | Signing, *fetched* (Procursus package) |
+| [theos](https://github.com/theos/theos) and its iPhoneOS 16.5 SDK | per component | Toolchain on the build machine (not distributed) |
+| [ipsw](https://github.com/blacktop/ipsw) (blacktop) | MIT | Unpacking Apple's IPSW on the build machine |
+| [ios-redfin](https://github.com/DenialOfGravity/ios-redfin) (DenialOfGravity) and other Darwin phone ports | MIT / APSL-2.0 | Ideas for calls, location and modem bridging, credited beside the code |
+
+Data that comes from **your** phone or from Apple is never part of this repository; the build makes it from your own
+copies: the firmware of the modem, audio DSP, Wi-Fi/Bluetooth and GPU, the UEFI drivers, the device tree, the sensor and
+audio calibration (`drivers/board/sm8850_adsp_{graph,graph_rec,voice}.h` are generated from your phone's calibration
+database), iOS itself (from the IPSW you download) and Face ID's face models (from Apple's iOS 16.5 download).

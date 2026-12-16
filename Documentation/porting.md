@@ -87,10 +87,9 @@ Leave `features = <>;` (none) for now. Every key is explained in `arch/arm64/boo
 ## 2. The UEFI
 
 The loader runs under a UEFI. Port Mu-Silicium for the phone: the platform package with the phone's
-memory map, the UEFI drivers extracted from the phone's own firmware -- the first phone's package has a
-whole port under `arch/arm64/boot/uefi/` on the `devices` branch, with its README -- and what every port needs,
-in `arch/arm64/boot/uefi/` (`apply.sh PHONE_FILES` puts both into a clone): the two changes in
-`arch/arm64/boot/uefi/mu-silicium.patch`:
+memory map, the UEFI drivers extracted from the phone's own firmware -- this repository's phone has its
+whole port in `uefi/` (`popsiclePkg/`, built by `uefi/build.sh`) -- and what every port needs, among the
+changes in `uefi/patches/mu-silicium.patch`:
 
 - the boot shim copies the payload that follows the UEFI image to a reserved address;
 - the boot manager starts the loader from it instead of showing a menu.

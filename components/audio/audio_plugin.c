@@ -58,7 +58,11 @@
 #include <fcntl.h>
 #include <math.h>
 #include <sys/ioctl.h>
+#include <sys/sysctl.h>
+#include <libkern/OSCacheControl.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <mach-o/dyld.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -290,6 +294,169 @@ say(const char *format, ...)
 		n = sizeof(line) - 1;
 	}
 	write(2, line, (size_t)n);
+}
+
+/*
+ * ---- (2026-11-28) the host clock: 19.2 MHz here, 24 MHz to iOS 27's audio frameworks ----
+ *
+ * The phone's timebase (mach_absolute_time) is the Qualcomm arch timer, 19.2 MHz; every Apple device's is 24 MHz, and
+ * iOS 27's CoreAudio takes that for granted: AudioGetHostClockFrequency() returns a constant 24e6 (and there is its
+ * inverse), AudioConvertHostTimeToNanos/NanosToHostTime and 29 inlined copies of them multiply by 125/3 and 3/125
+ * (24A437: CoreAudio 0x22a317f04 ff.). So the audio server's I/O thread slept 1.25 times its cycle (26.7 ms for 1024
+ * frames, measured on the phone 11-28: the device asks 48000 frames a second, the HAL wrote 38400 a second and every
+ * 400 ms or so jumped ahead by some 2500 frames, ~14 % of the sound skipped: the crackling). Here, when the plug-in is
+ * loaded into the audio server (before any device does I/O), the conversions of CoreAudio, AudioToolboxCore,
+ * AudioToolbox and AudioSession get the real timebase instead: each 125 the timebase's numerator, each 3 its
+ * denominator, each "x * 3" a multiplication, the two doubles the real frequency and its inverse -- all of an image or
+ * none of it (every word is checked first: another build is left alone, and the log says so). Boot-arg hal_tb=0: not done.
+ */
+#include "hostclock_24A437.h"
+
+#define HOSTCLOCK_WORDS(a)      a, sizeof(a) / sizeof(a[0])
+static const struct {
+	const char *suffix;
+	uint64_t header, hz, inverse;   /* as linked: the image's Mach-O header, its 24e6 and its 1/24e6 (0: none) */
+	const struct hostclock_word *words;
+	size_t count;
+} hostclock_images[] = {
+	{ "/CoreAudio.framework/CoreAudio", 0x229dc1000ULL, 0x22a3853d8ULL, 0x22a385580ULL, HOSTCLOCK_WORDS(hostclock_CoreAudio) },
+	{ "/AudioToolboxCore.framework/AudioToolboxCore", 0x19f178000ULL, 0x19f4cbf70ULL, 0x19f4cc370ULL,
+	  HOSTCLOCK_WORDS(hostclock_AudioToolboxCore) },
+	{ "/AudioToolbox.framework/AudioToolbox", 0x1b21ca000ULL, 0x1b24695d0ULL, 0x1b2469718ULL,
+	  HOSTCLOCK_WORDS(hostclock_AudioToolbox) },
+	{ "/AudioSession.framework/AudioSession", 0x19f54f000ULL, 0, 0, HOSTCLOCK_WORDS(hostclock_AudioSession) },
+};
+
+/* the word as it is to be: the timebase's numerator or denominator in a movz, or the "x * 3" a multiplication */
+static uint32_t
+hostclock_word(const struct hostclock_word *w, uint32_t numer, uint32_t denom)
+{
+	switch (w->kind) {
+	case P_NUMER:
+		return (w->word & ~(0xffffu << 5)) | numer << 5;
+	case P_DENOM:
+		return (w->word & ~(0xffffu << 5)) | denom << 5;
+	default:
+		/* add x0, xS, xS, lsl #1 -> mul x0, xS, xR (madd x0, xS, xR, xzr), R = 8 or 9 */
+		return 0x9b007c00u | (uint32_t)(w->kind == P_MUL8 ? 8 : 9) << 16 | (w->word & 0x3e0u) | (w->word & 31u);
+	}
+}
+
+/* bytes into read-only, executable memory (__TEXT, of the shared cache): the page copied for this process, written, put back */
+static bool
+hostclock_put(uintptr_t address, const void *bytes, size_t size)
+{
+	vm_address_t page = (vm_address_t)address & ~(vm_address_t)(vm_page_size - 1);
+	kern_return_t kr;
+
+	/* (writable and executable at once if the kernel lets it be: no moment in which the page cannot be run) */
+	kr = vm_protect(mach_task_self(), page, vm_page_size, false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE | VM_PROT_COPY);
+	if (kr != KERN_SUCCESS) {
+		kr = vm_protect(mach_task_self(), page, vm_page_size, false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+	}
+	if (kr != KERN_SUCCESS) {
+		return false;
+	}
+	if (size == 4) {
+		*(volatile uint32_t *)address = *(const uint32_t *)bytes;
+	} else {
+		*(volatile uint64_t *)address = *(const uint64_t *)bytes;
+	}
+	vm_protect(mach_task_self(), page, vm_page_size, false, VM_PROT_READ | VM_PROT_EXECUTE);
+	sys_icache_invalidate((void *)address, size);
+	return true;
+}
+
+__attribute__((constructor)) static void
+hostclock_fix(void)
+{
+	mach_timebase_info_data_t tb;
+	char args[1024] = "";
+	size_t length = sizeof(args) - 1;
+	uint32_t numer, denom, a, b;
+	double hz, inverse;
+
+	if (sysctlbyname("kern.bootargs", args, &length, NULL, 0) == 0 && strstr(args, "hal_tb=0") != NULL) {
+		say("hakios: audio: host clock: left at CoreAudio's 24 MHz (hal_tb=0)\n");
+		return;
+	}
+	if (mach_timebase_info(&tb) != KERN_SUCCESS || tb.numer == 0 || tb.denom == 0) {
+		return;
+	}
+	/* (in lowest terms: 19.2 MHz is 625/12 nanoseconds a tick) */
+	for (a = tb.numer, b = tb.denom; b != 0;) {
+		uint32_t t = a % b;
+
+		a = b;
+		b = t;
+	}
+	numer = tb.numer / a;
+	denom = tb.denom / a;
+	if (numer == 125 && denom == 3) {
+		return;                 /* 24 MHz: as CoreAudio has it */
+	}
+	if (numer > 0xffff || denom > 0xffff) {
+		say("hakios: audio: host clock: the timebase %u/%u does not fit: CoreAudio left at 24 MHz\n", tb.numer, tb.denom);
+		return;
+	}
+	hz = 1e9 * denom / numer;
+	inverse = 1.0 / hz;
+	for (size_t i = 0; i < sizeof(hostclock_images) / sizeof(hostclock_images[0]); i++) {
+		const double was_hz = 24e6, was_inverse = 1.0 / 24e6;
+		uint64_t slide = 0;
+		bool found = false, same = true;
+		size_t done = 0, wrong = 0, places = hostclock_images[i].count + (hostclock_images[i].hz != 0 ? 2 : 0);
+		uint32_t images = _dyld_image_count();
+
+		for (uint32_t k = 0; k < images && !found; k++) {
+			const char *name = _dyld_get_image_name(k);
+			size_t n = name != NULL ? strlen(name) : 0, s = strlen(hostclock_images[i].suffix);
+
+			if (n >= s && strcmp(name + n - s, hostclock_images[i].suffix) == 0) {
+				slide = (uint64_t)(uintptr_t)_dyld_get_image_header(k) - hostclock_images[i].header;
+				found = true;
+			}
+		}
+		if (!found) {
+			continue;               /* (not loaded in this process) */
+		}
+		/* all of it as expected, or nothing changed */
+		for (size_t w = 0; w < hostclock_images[i].count && same; w++) {
+			same = *(const uint32_t *)(uintptr_t)(hostclock_images[i].words[w].address + slide) ==
+			    hostclock_images[i].words[w].word;
+		}
+		if (same && hostclock_images[i].hz != 0) {
+			same = memcmp((const void *)(uintptr_t)(hostclock_images[i].hz + slide), &was_hz, 8) == 0 &&
+			    memcmp((const void *)(uintptr_t)(hostclock_images[i].inverse + slide), &was_inverse, 8) == 0;
+		}
+		if (!same) {
+			say("hakios: audio: host clock: %s is not 24A437's as expected: left at 24 MHz\n", hostclock_images[i].suffix + 1);
+			continue;
+		}
+		for (size_t w = 0; w < hostclock_images[i].count; w++) {
+			uint32_t word = hostclock_word(&hostclock_images[i].words[w], numer, denom);
+
+			if (hostclock_put((uintptr_t)(hostclock_images[i].words[w].address + slide), &word, 4)) {
+				done++;
+			} else {
+				wrong++;
+			}
+		}
+		if (hostclock_images[i].hz != 0) {
+			if (hostclock_put((uintptr_t)(hostclock_images[i].hz + slide), &hz, 8)) {
+				done++;
+			} else {
+				wrong++;
+			}
+			if (hostclock_put((uintptr_t)(hostclock_images[i].inverse + slide), &inverse, 8)) {
+				done++;
+			} else {
+				wrong++;
+			}
+		}
+		say("hakios: audio: host clock: %s at %.1f MHz (%zu of %zu places%s)\n", hostclock_images[i].suffix + 1, hz / 1e6,
+		    done, places, wrong ? ", SOME COULD NOT BE WRITTEN" : "");
+	}
 }
 
 /*
@@ -1019,6 +1186,7 @@ codec_read(int16_t *samples, UInt32 frames)
 
 static void haptic_open(void);
 static void haptic_stopped(void);
+static void io_started(void);
 
 static OSStatus
 start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unused UInt32 client)
@@ -1043,6 +1211,7 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unu
 		/* (the speaker's: the actuator has an output too, and starting it is no reason to count the speaker's afresh) */
 		if (d->object == OBJECT_SPEAKER) {
 			say("hakios: audio: playing\n");
+			io_started();
 		}
 		if (d->object == OBJECT_ACTUATOR) {
 			haptic_open();
@@ -1146,13 +1315,19 @@ static int haptic_peak;
 static void
 haptic_open(void)
 {
-	if (__atomic_load_n(&haptic, __ATOMIC_ACQUIRE) == -1) {
+	static unsigned told;
+
+	/* (asked again each time the actuator starts: the kernel may make it later than the HAL first starts it) */
+	if (__atomic_load_n(&haptic, __ATOMIC_ACQUIRE) < 0) {
 		int fd = open("/dev/hakios-haptic", O_WRONLY | O_NONBLOCK);
 
 		__atomic_store_n(&haptic, fd >= 0 ? fd : -2, __ATOMIC_RELEASE);
 	}
 	haptic_played = 0;
 	haptic_peak = 0;
+	if (told++ < 40) {
+		say("hakios: audio: the actuator starts (%u)\n", told);
+	}
 }
 
 static void
@@ -1160,6 +1335,117 @@ haptic_stopped(void)
 {
 	say("hakios: audio: the actuator stops: %u cycles played, peak %d of 32768%s\n", haptic_played, haptic_peak,
 	    __atomic_load_n(&haptic, __ATOMIC_ACQUIRE) >= 0 ? "" : " (no /dev/hakios-haptic: not felt)");
+}
+
+/*
+ * (2026-11-28, the crackling) The speaker's I/O cycles as the HAL runs them: counted on the I/O thread (no lock, no system
+ * call but the write itself) and said every two seconds by a thread of its own while they come ("hakios: audio: io:"):
+ * how many, their frames (fewest-most) and the HAL's nominal buffer, the cycles whose output did not follow on from the
+ * one before ("skips": the HAL overloaded and went on further ahead -- a jump in the sound whatever the kernel does with
+ * it -- or went back), the frames jumped over and gone back over, how long after its cycle began a write came at the
+ * latest, the longest time between two writes, the frames written and those the kernel refused.
+ */
+static struct {
+	UInt64 cycles, skips, jumped, repeated;
+	UInt32 frames_min, frames_max, nominal;
+	UInt64 late_max, gap_max;       /* host ticks; the reporter resets them and frames_min/max after it says them */
+	UInt64 last_host;               /* when the latest write was */
+	Float64 next;                   /* where the next cycle's output should begin (sample time) */
+	bool fresh;                     /* the speaker's I/O has just started: the next cycle follows on from nothing */
+} io = { .frames_min = ~0u, .fresh = true };
+
+static void
+io_count(UInt32 frames, const AudioServerPlugInIOCycleInfo *cycle)
+{
+	UInt64 now = mach_absolute_time();
+
+	if (cycle != NULL) {
+		Float64 at = cycle->mOutputTime.mSampleTime;
+
+		if (!io.fresh && at != io.next) {
+			io.skips++;
+			if (at > io.next) {
+				io.jumped += (UInt64)(at - io.next);
+			} else {
+				io.repeated += (UInt64)(io.next - at);
+			}
+		}
+		io.next = at + frames;
+		io.nominal = cycle->mNominalIOBufferFrameSize;
+		if (cycle->mCurrentTime.mHostTime != 0 && now > cycle->mCurrentTime.mHostTime &&
+		    now - cycle->mCurrentTime.mHostTime > io.late_max) {
+			io.late_max = now - cycle->mCurrentTime.mHostTime;
+		}
+	}
+	if (!io.fresh && io.last_host != 0 && now - io.last_host > io.gap_max) {
+		io.gap_max = now - io.last_host;
+	}
+	io.fresh = false;
+	io.last_host = now;
+	io.frames_min = frames < io.frames_min ? frames : io.frames_min;
+	io.frames_max = frames > io.frames_max ? frames : io.frames_max;
+	__atomic_store_n(&io.cycles, io.cycles + 1, __ATOMIC_RELEASE);
+}
+
+static void *
+io_reporter(__unused void *unused)
+{
+	UInt64 said_cycles = 0, said_skips = 0, said_jumped = 0, said_repeated = 0, said_written = 0, said_refused = 0;
+	/* host ticks in a millisecond */
+	Float64 ms = ticks_per_frame * HAKIOS_AUDIO_RATE / 1000.0;
+
+	for (;;) {
+		UInt64 cycles, skips, jumped, repeated, now_written, now_refused, late, gap;
+		UInt32 lo, hi, nominal;
+
+		sleep(2);
+		cycles = __atomic_load_n(&io.cycles, __ATOMIC_ACQUIRE);
+		if (cycles == said_cycles) {
+			continue;
+		}
+		skips = io.skips;
+		jumped = io.jumped;
+		repeated = io.repeated;
+		lo = io.frames_min;
+		hi = io.frames_max;
+		nominal = io.nominal;
+		late = io.late_max;
+		gap = io.gap_max;
+		now_written = written;
+		now_refused = refused;
+		io.frames_min = ~0u;
+		io.frames_max = 0;
+		io.late_max = io.gap_max = 0;
+		/* (written and refused start again at 0 when the speaker's I/O does) */
+		if (now_written < said_written) {
+			said_written = said_refused = 0;
+		}
+		say("hakios: audio: io: %llu cycles of %u-%u frames (HAL buffer %u), skips %llu (%llu frames jumped, %llu repeated), "
+		    "write at most %.1f ms into its cycle, longest between writes %.1f ms, %llu frames written, %llu refused\n",
+		    cycles - said_cycles, lo == ~0u ? 0 : lo, hi, nominal, skips - said_skips, jumped - said_jumped,
+		    repeated - said_repeated, late / ms, gap / ms, now_written - said_written, now_refused - said_refused);
+		said_cycles = cycles;
+		said_skips = skips;
+		said_jumped = jumped;
+		said_repeated = repeated;
+		said_written = now_written;
+		said_refused = now_refused;
+	}
+	return NULL;
+}
+
+/* (start_io(), the speaker's first client: not on the I/O thread) its first cycle follows on from nothing; the reporter */
+static void
+io_started(void)
+{
+	static bool reporting;
+	pthread_t thread;
+
+	io.fresh = true;
+	if (!reporting && pthread_create(&thread, NULL, io_reporter, NULL) == 0) {
+		pthread_detach(thread);
+		reporting = true;
+	}
 }
 
 static void
@@ -1190,7 +1476,7 @@ actuator_write(const int16_t *samples, UInt32 frames)
 
 static OSStatus
 do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObjectID object, AudioObjectID stream,
-    __unused UInt32 client, UInt32 operation, UInt32 frames, __unused const AudioServerPlugInIOCycleInfo *cycle, void *buffer,
+    __unused UInt32 client, UInt32 operation, UInt32 frames, const AudioServerPlugInIOCycleInfo *cycle, void *buffer,
     __unused void *secondary)
 {
 	const struct device *d = device_of(stream);
@@ -1211,6 +1497,7 @@ do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObject
 			refused += frames;
 		}
 		written += frames;
+		io_count(frames, cycle);
 	}
 	return 0;
 }

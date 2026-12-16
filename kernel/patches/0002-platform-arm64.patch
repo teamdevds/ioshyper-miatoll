@@ -408,18 +408,21 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
 diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
 --- a/osfmk/arm/pmap/pmap.h
 +++ b/osfmk/arm/pmap/pmap.h
-@@ -116,7 +116,13 @@
+@@ -116,7 +116,16 @@
   */
  #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 34)
  #else /* defined(ARM_LARGE_MEMORY) */
 -#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 8)
 +/*
 + * With 4K pages every GB of DRAM costs one L2 page in each of the two
-+ * bootstrap mappings (start.s maps all of memSize). Apple sized this for a
-+ * 2 GB device (8 pages); 20 pages cover 8 GB, enough for a boot image of
-+ * several GB next to the kernel.
++ * bootstrap mappings (start.s maps all of memSize): 1 L1 + (GB + 1) L2 pages
++ * each, and arm_vm_init's DEVELOPMENT check also counts the physmap slide
++ * (up to 1 GB). Apple sized this for a 2 GB device (8 pages); 20 pages were
++ * exactly 8 GB (the loader's old 7.75 GB window).
++ * hakios (popsicle, 2026-11-26): 48 pages, enough for ~22 GB; the loader gives
++ * 12 GB (the iOS 16.5 port had the same, 11-06).
 + */
-+#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 20)
++#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 48)
  #endif /* defined(ARM_LARGE_MEMORY) */
  
  typedef uint64_t tt_entry_t; /* translation table entry type */
@@ -455,7 +458,17 @@ diff --git a/osfmk/arm64/corecrypto/arm64_isa_compatibility.h b/osfmk/arm64/core
 diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
 --- a/osfmk/arm64/cpu.c
 +++ b/osfmk/arm64/cpu.c
-@@ -586,7 +586,12 @@ cpu_idle(void)
+@@ -49,6 +49,9 @@
+ #include <arm/machine_cpu.h>
+ #include <arm/rtclock.h>
+ #include <arm64/proc_reg.h>
++#if defined(GENERIC_PSCI_SMP)
++#include <arm64/psci_smp.h>
++#endif
+ #include <mach/processor_info.h>
+ #include <vm/pmap.h>
+ #include <vm/vm_kern_xnu.h>
+@@ -586,7 +589,12 @@ cpu_idle(void)
  #endif /* CONFIG_CPU_COUNTERS */
  
  	if (wfi) {
@@ -469,6 +482,16 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  		platform_cache_idle_enter();
  #endif
  
+@@ -610,6 +618,9 @@ cpu_idle(void)
+ 		__builtin_arm_dsb(DSB_SY);
+ #if HAS_RETENTION_STATE
+ 		arm64_retention_wfi();
++#elif defined(GENERIC_PSCI_SMP)
++		/* hakios: WFI, or the firmware's retention state when the next timer is far (psci_smp.c) */
++		psci_smp_idle(cpu_data_ptr->rtcPop);
+ #else
+ 		__builtin_arm_wfi();
+ #endif
 diff --git a/osfmk/arm64/kpc.c b/osfmk/arm64/kpc.c
 --- a/osfmk/arm64/kpc.c
 +++ b/osfmk/arm64/kpc.c
@@ -984,19 +1007,22 @@ diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
 diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
-@@ -907,6 +907,9 @@ ml_get_machine_mem(void)
+@@ -907,6 +907,10 @@ ml_get_machine_mem(void)
  	return machine_info.memory_size;
  }
  
 +extern void loader_return(void);
 +extern void hakios_adreno_stop(void);
++extern uint64_t loader_return_why;
 +
  __attribute__((noreturn))
  void
  halt_all_cpus(boolean_t reboot)
-@@ -918,6 +921,9 @@ halt_all_cpus(boolean_t reboot)
+@@ -917,7 +921,11 @@ halt_all_cpus(boolean_t reboot)
+ 	} else {
  		printf("CPU halted\n");
  		PEHaltRestart(kPEHaltCPU);
++		loader_return_why = 3;  /* (HakiOS 2026-12-14) a halt: the loader is asked to power the phone off, not restart it */
  	}
 +	/* No platform driver powers the machine off: hand control (and the log) back to the loader. */
 +	hakios_adreno_stop();
@@ -1004,7 +1030,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	while (1) {
  		;
  	}
-@@ -1140,6 +1146,61 @@ ml_read_chip_revision(unsigned int *rev __unused)
+@@ -1140,6 +1148,61 @@ ml_read_chip_revision(unsigned int *rev __unused)
  #endif
  }
  
@@ -1066,7 +1092,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  void
  ml_parse_cpu_topology(void)
  {
-@@ -1153,6 +1214,7 @@ ml_parse_cpu_topology(void)
+@@ -1153,6 +1216,7 @@ ml_parse_cpu_topology(void)
  	int64_t cluster_max_cpu_phys_id[MAX_CPU_CLUSTER_PHY_ID + 1];
  	const boolean_t cpus_boot_arg_present = PE_parse_boot_argn("cpus", &cpu_boot_arg, sizeof(cpu_boot_arg));
  	const boolean_t cpumask_boot_arg_present = PE_parse_boot_argn("cpumask", &cpumask_boot_arg, sizeof(cpumask_boot_arg));
@@ -1074,7 +1100,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  
  	// The cpus=N and cpumask=N boot args cannot be used simultaneously. Flag this
  	// so that we trigger a panic later in the boot process, once serial is enabled.
-@@ -1218,6 +1280,11 @@ ml_parse_cpu_topology(void)
+@@ -1218,6 +1282,11 @@ ml_parse_cpu_topology(void)
  
  		cpu->phys_id = (uint32_t)ml_readprop(child, "reg", ML_READPROP_MANDATORY);
  
@@ -1086,7 +1112,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  		cpu->l2_cache_size = (uint32_t)ml_readprop(child, "l2-cache-size", 0);
  		cpu->l2_cache_id = (uint32_t)ml_readprop(child, "l2-cache-id", 0);
  		cpu->l3_cache_size = (uint32_t)ml_readprop(child, "l3-cache-size", 0);
-@@ -1334,6 +1401,7 @@ ml_parse_cpu_topology(void)
+@@ -1334,6 +1403,7 @@ ml_parse_cpu_topology(void)
  	cluster_offsets[0] = 0;
  #endif
  	assert(topology_info.boot_cpu != NULL);
@@ -1094,7 +1120,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	ml_read_chip_revision(&topology_info.chip_revision);
  	ml_cluster_power_override(&topology_info.cluster_power_down);
  
-@@ -1414,7 +1482,7 @@ ml_get_boot_cluster_type(void)
+@@ -1414,7 +1484,7 @@ ml_get_boot_cluster_type(void)
  int
  ml_get_cpu_number(uint32_t phys_id)
  {
@@ -1103,7 +1129,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  
  	for (unsigned i = 0; i < topology_info.num_cpus; i++) {
  		if (topology_info.cpus[i].phys_id == phys_id) {
-@@ -1705,6 +1773,12 @@ ml_processor_register(ml_processor_info_t *in_processor_info,
+@@ -1705,6 +1775,12 @@ ml_processor_register(ml_processor_info_t *in_processor_info,
  
  	processor_t processor = PERCPU_GET_WITH_BASE(other_percpu_base(this_cpu_datap->cpu_number), processor);
  	*processor_out = processor;
@@ -1116,7 +1142,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	if (!is_boot_cpu) {
  		smr_cpu_init(*processor_out);
  	}
-@@ -2708,11 +2782,19 @@ _enable_virtual_timer(void)
+@@ -2708,11 +2784,19 @@ _enable_virtual_timer(void)
  	uint64_t cntvctl = CNTV_CTL_EL0_ENABLE; /* One wants to use 32 bits, but "mrs" prefers it this way */
  
  	__builtin_arm_wsr64(KERNEL_CNTV_CTL_EL0, cntvctl);
@@ -1136,7 +1162,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  }
  
  void
-@@ -3394,6 +3476,17 @@ ml_unsafe_kernel_text_init(void)
+@@ -3394,6 +3478,17 @@ ml_unsafe_kernel_text_init(void)
  	    size == sizeof(int)) {
  		_unsafe_kernel_text_initialized = true;
  		_unsafe_kernel_text = (0 == *(const int *)value);
@@ -1929,6 +1955,127 @@ diff --git a/osfmk/prng/prng_random.c b/osfmk/prng/prng_random.c
  	if (n < request_size) {
  		/*
  		 * Insufficient entropy is fatal.  We must fill the
+diff --git a/pexpert/arm/pe_bootargs.c b/pexpert/arm/pe_bootargs.c
+--- a/pexpert/arm/pe_bootargs.c
++++ b/pexpert/arm/pe_bootargs.c
+@@ -3,10 +3,116 @@
+  */
+ #include <pexpert/pexpert.h>
+ #include <pexpert/boot.h>
++#include <pexpert/device_tree.h>
++#include <string.h>
++
++/*
++ * hakios (2026-12-08) BOARD DEFAULTS for the boot-args. The loader takes a line of 607 characters at most, its own
++ * words in front of it included (pexpert/arm64/boot.h BOOT_LINE_LENGTH 608), and popsicle's line was full: 447 of the
++ * 453 characters a run may give. The switches that only the kernel and user space read are now added HERE, to the
++ * kernel's own copy of the line, for the board the loader names (/chosen darwin-board), each one only when the line
++ * does not name that switch already -- a switch on the line wins (nw=0 on the line: no Wi-Fi, as before).
++ * Everything reads the line through PE_boot_args(): PE_parse_boot_argn, the TUNABLEs and the sysctl kern.bootargs that
++ * init, launchd and our libraries read (bsd/kern/kern_sysctl.c: its buffer is HAKIOS_BOOTARGS_MAX too).
++ * NOT here (the loader reads them itself, arch/arm64/boot/src run.c + payload.c): -v bootcpu cpus torch cam island
++ * buttons identity ufs ufs_write untethered. Before the device tree is up the line is given as it came (and the
++ * copy is made at the first call after: the TUNABLEs come after PE_init_platform(FALSE), which sets the tree up).
++ */
++#define HAKIOS_BOOTARGS_MAX 1536        /* (also in bsd/kern/kern_sysctl.c, sysctl_sysctl_bootargs) */
++
++__attribute__((used)) static const char hakios_bootargs_marker[] = "hakios: boot-arg defaults v1 (pe_bootargs.c)";
++
++static const struct {
++	const char *board;
++	const char *args;
++} hakios_bootargs_defaults[] = {
++	{ "popsicle",
++	  "gpu=1 metal=1 metal_m2v=1 fb_double=1 fbscale=2 backlight=2 backlight_dma=1 vbat=1 wifi=0 park_small=0 "
++	  "gpu8_speed=14 adsp=1 spk=1 adsp_mic_ios=1 haptic=5 sensors=0 touchscreen=1 battery=0 launchd_unsecure_cache=1 "
++	  "var_flash=ufs cell=1 scmi_perf=2 bt=2 m2v_tele=0 m2v_block=16 m2v_pools=96 root_apfs=ufs_darwin frpc=1 ssc=3 "
++	  "nw=1 nw_pk=1" },
++};
++
++static char hakios_bootargs[HAKIOS_BOOTARGS_MAX];
++static bool hakios_bootargs_made;
++unsigned int hakios_bootargs_added, hakios_bootargs_left_out;      /* (said by bsd's kern.bootargs users: see sysctl) */
++
++/* LINE names KEY (KEY alone, or KEY=...), as a whole word */
++static bool
++hakios_bootargs_names(const char *line, const char *key, size_t keylen)
++{
++	for (const char *c = line; *c != '\0'; c++) {
++		if ((c == line || c[-1] == ' ') && strncmp(c, key, keylen) == 0 &&
++		    (c[keylen] == '=' || c[keylen] == ' ' || c[keylen] == '\0')) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static void
++hakios_bootargs_make(const char *given, const char *board, unsigned int boardlen)
++{
++	size_t used = strlcpy(hakios_bootargs, given, sizeof(hakios_bootargs));
++
++	for (unsigned int i = 0; i < sizeof(hakios_bootargs_defaults) / sizeof(hakios_bootargs_defaults[0]); i++) {
++		const char *p = hakios_bootargs_defaults[i].args;
++
++		if (strlen(hakios_bootargs_defaults[i].board) + 1 != boardlen ||
++		    memcmp(hakios_bootargs_defaults[i].board, board, boardlen) != 0) {
++			continue;
++		}
++		while (*p != '\0') {
++			const char *word = p;
++			size_t keylen, wordlen;
++
++			while (*p != '\0' && *p != ' ') {
++				p++;
++			}
++			wordlen = (size_t)(p - word);
++			while (*p == ' ') {
++				p++;
++			}
++			for (keylen = 0; keylen < wordlen && word[keylen] != '='; keylen++) {
++			}
++			if (wordlen == 0 || hakios_bootargs_names(hakios_bootargs, word, keylen)) {
++				continue;
++			}
++			if (used + 1 + wordlen >= sizeof(hakios_bootargs)) {
++				hakios_bootargs_left_out++;
++				continue;
++			}
++			if (used > 0) {
++				hakios_bootargs[used++] = ' ';
++			}
++			memcpy(hakios_bootargs + used, word, wordlen);
++			used += wordlen;
++			hakios_bootargs[used] = '\0';
++			hakios_bootargs_added++;
++		}
++	}
++}
+ 
+ char *
+ PE_boot_args(
+ 	void)
+ {
+-	return (char *)((boot_args *)PE_state.bootArgs)->CommandLine;
++	char *given = (char *)((boot_args *)PE_state.bootArgs)->CommandLine;
++	DTEntry chosen;
++	void const *board;
++	unsigned int size;
++
++	if (hakios_bootargs_made) {
++		return hakios_bootargs;
++	}
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess) {
++		return given;           /* (the device tree is not up yet: the line as it came) */
++	}
++	if (SecureDTGetProperty(chosen, "darwin-board", &board, &size) != kSuccess) {
++		board = "";
++		size = 1;
++	}
++	hakios_bootargs_make(given, (const char *)board, size);
++	hakios_bootargs_made = true;
++	return hakios_bootargs;
+ }
 diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
 --- a/pexpert/arm/pe_fiq.c
 +++ b/pexpert/arm/pe_fiq.c

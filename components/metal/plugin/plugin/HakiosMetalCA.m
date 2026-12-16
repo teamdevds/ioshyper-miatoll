@@ -2224,6 +2224,8 @@ extern id native_bridge_metal_open(const char *loader, const char *cache, uint64
 extern uint64_t native_bridge_metal_first_problem(char *out, size_t size) __attribute__((weak_import));
 extern size_t native_bridge_metal_status(char *out, size_t size) __attribute__((weak_import));
 extern size_t native_bridge_metal_formats(char *out, size_t size) __attribute__((weak_import));
+/* (gpu-perf 11-24) the frontend's telemetry table: newline-separated rows of at most 90 characters (m2v_tele=S) */
+extern size_t native_bridge_metal_telemetry(char *out, size_t size) __attribute__((weak_import));
 extern const void *(*native_bridge_metal_variant_hook)(const char *, const char *, const char *, int, size_t *) __attribute__((weak_import));
 static const void *hm_m2v_variant(const char *name, const char *label, const char *pipeline, int vertex, size_t *length);
 
@@ -2237,12 +2239,62 @@ hm_m2v_missing(const char *class, const char *selector)
 
 /*
  * The processes shown the device besides the window server: those whose Metal was seen to work (a comma-separated
- * list; none yet). iconservicesagent was tried: it draws icons with RenderBox (SwiftUI's renderer) and IconRendering's
+ * list; cameracaptured and PosterBoard, on the boot line's metal_procs= until 2026-11-25: the line is full).
+ *
+ * Not com.apple.WebKit.GPU and not mediaplaybackd (looked at 2026-11-25, Safari playing nothing): without a device
+ * they are the two that lose least. WebKit's only callers of MTLCreateSystemDefaultDevice are WebGL, WebGPU and its 3D
+ * meshes; in MediaToolbox, CoreMedia, AVFCore and the audio frameworks there is none, and VideoToolbox's pixel
+ * transfer falls back (a decoded 420v picture was on the screen right after mediaplaybackd's refusal,
+ * boot-r5-freeze.log). With one, what any web page draws reaches the GPU that the window server draws with.
+ * metal_procs=com.apple.WebKit.GPU,mediaplaybackd tries it.
+ *
+ * Not MediaRemoteUI: it dies without one (a trap on a nil MediaCoreUI.MetalContext.shared, each time something plays),
+ * but the 16.5 boot that gave it one had resprings all the time, cause not found.
+ *
+ * iconservicesagent was tried: it draws icons with RenderBox (SwiftUI's renderer) and IconRendering's
  * effects, and with the device its home screen icons came out with parts of their symbols missing -- RenderBox's
  * custom effects call visible functions this plug-in does not link (custom_fn, custom_blend) -- where without one it
  * draws them whole on the processor. metal_procs=iconservicesagent shows it the device again, to work on that.
  */
-#define HM_SHOWN        ""
+/* (2026-11-26) faceunlockd: Face ID's engine (components/faceid) -- Vision's CoreImage died without a device on 16.5 (SIGSEGV,
+ * 11-20: faceprobe/faceunlockd were in metal-apps); it runs Vision on the CPU, the device only for CoreImage's context */
+/* (2026-11-26 r9) Preferences: Settings' Face ID enrolment draws its crosshairs with an MTKView
+ * (-[BKUIPearlCrossHairsRenderingView drawRect:] -> MTLSPathBufferData, SIGSEGV far 0x20 without a device, boot-r9-tests1.log) */
+/* (2026-11-28 wallpaper) the poster extensions: they draw their posters' snapshots -- the gallery's tiles ("Add New
+ * Wallpaper") and Settings > Wallpaper's previews -- with CoreAnimation on Metal in their own processes, and without a
+ * device every tile and preview stayed empty (boot-r9-wp27-c.log: each of them "not shown the device"); AegirPoster
+ * (Astronomy) aborted 40 times in -[NUNICalliopeResourceManager _generatePipelineCshName:] (no pipeline without a
+ * device). The lock screen's own wallpaper is CollectionsPoster's too: if it goes wrong, this list is where to look.
+ * (2026-11-28 ~18:35) MercuryPosterExtension taken OUT: with the device its command buffers each hit metal2vulkan's 3 s GPU
+ * wait limit, back to back, two instances (boot-r9-wp27-h.log), backboardd 14-20 s of CPU per 30 s, phone at 73-76 C;
+ * without the device (runs 1-2) it never aborted. */
+#define HM_POSTERS      "CollectionsPoster,EmojiPosterExtension,GradientPosterExtension," \
+                        "PhotosPosterProvider,AegirPoster,ClockPosterExtension"
+/* (2026-11-28 ~19:40) Maps: without a device its map stays empty ("Maps is not shown the device", boot-r9-wp27-l-apps.log);
+ * listed to see whether its Metal map draws (metal_not=Maps takes it out again) */
+/* (2026-12-04) com.apple.WebKit.GPU: the 11-25 note above was wrong for 27. Its remote layer tree draws page layers with
+ * CoreAnimation on Metal, and without a device those layers stayed empty: YouTube's video title, the player's
+ * previous/next arrows and full-screen button (owner, 12-04). With metal_procs=com.apple.WebKit.GPU all of them came back
+ * (owner: "video titles and playback buttons and full screen button are there now"), sound and playback unchanged;
+ * metal_not=com.apple.WebKit.GPU undoes. mediaplaybackd stays out. */
+/* (2026-12-10) MediaRemoteUI: the lock screen's Now Playing player. Without a device it trapped (signal 5, brk #1 at
+ * MediaRemoteUI +0x21e38, right after "MediaRemoteUI is not shown the device") as soon as it was shown: the player flashed
+ * for a moment, then the lock screen kept only its empty glass container (owner, 12-10). */
+/* (2026-12-12) Weather: on the boot line's metal_procs=Weather since 12-08 (its animated backgrounds); built in here at the
+ * owner's word ("it should be built into the image"), the boot line drops it. */
+#define HM_SHOWN        "cameracaptured,PosterBoard,faceunlockd,Preferences,AppStore,Maps,com.apple.WebKit.GPU,MediaRemoteUI,Weather," HM_POSTERS
+
+/*
+ * (2026-11-28, wallpaper) The processes whose Metal no-copy buffers (newBufferWithBytesNoCopy) Turnip imports as they are,
+ * through the kernel's kHakiosHost (BoardGPU.cpp hostBuffer): TU_DARWIN_HOST_IMPORT=1 in them alone. Without it Turnip
+ * answers every such import "unsupported" (RW_HOST 0xe00002c7), metal2vulkan refuses the buffer (HostMemory
+ * NotRepresentable) and the frontend gives the caller nil. PosterBoard met that drawing the Wallpaper pane's poster
+ * picture (boot-r9-wp27-a.log: an 880x1912 BGRA no-copy buffer, 6733824 bytes, refused). Never the window server: there
+ * every live import is named in every submission and pushed out of the cache, which froze the 16.5 phone (tu_host=1, all
+ * processes, stays the test of that). CollectionsPoster is listed for a run that shows it the device (metal_procs=); a
+ * process not shown the device never gets here. Boot-arg tu_host=0: none.
+ */
+#define HM_HOST_IMPORT  "PosterBoard," HM_POSTERS
 
 /* whether this process is the window server, the client the CoreAnimation-only parts of this plug-in were made for */
 static bool
@@ -2258,12 +2310,45 @@ hm_window_server(void)
 	return is != 0;
 }
 
-/* whether the process NAME is shown the device: the window server, HM_SHOWN, boot-arg metal_procs=NAME,NAME, or
- * every process with metal_all=1 */
+/* whether NAME is one of the words of LIST (commas between them, its end a space or the string's) */
+static bool
+hm_listed(const char *list, const char *name)
+{
+	size_t length = strlen(name), word;
+
+	for (const char *at = list; at != NULL && *at != 0 && *at != ' '; at += word + (at[word] == ',')) {
+		word = strcspn(at, ", ");
+		if (word == length && strncmp(at, name, length) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * Whether this process is an app of the owner's: its executable is in an app bundle container, where the installer puts
+ * apps (components/installer) and where Apple's does. Such an app has no other road: one that asks for a device and gets
+ * none crashes (X, Spotify and Subway Surfers did on 16.5, each working once it was shown the device). The system's own
+ * programs and extensions keep the road they take without one, each shown the device by name once it was seen to work.
+ * An extension inside an app (.appex) is left out: a widget's renderer runs while nobody looks at it.
+ */
+static bool
+hm_owner_app(void)
+{
+	char path[1024];
+	uint32_t size = sizeof(path);
+
+	return _NSGetExecutablePath(path, &size) == 0 && strstr(path, "/containers/Bundle/Application/") != NULL &&
+	       strstr(path, ".appex/") == NULL;
+}
+
+/* whether the process NAME is shown the device: the window server, HM_SHOWN, boot-arg metal_procs=NAME,NAME, the owner's
+ * apps (metal_apps=0: not those), or every process with metal_all=1. metal_not=NAME,NAME takes any but the window server
+ * out again. */
 static bool
 hm_shown(const char *name)
 {
-	char args[1024] = "", list[512];
+	char args[1024] = "";
 	size_t size = sizeof(args) - 1;
 	const char *at;
 
@@ -2276,24 +2361,44 @@ hm_shown(const char *name)
 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
 		args[0] = 0;
 	}
-	if (strstr(args, "metal_all=1") != NULL) {
+	if ((at = strstr(args, "metal_not=")) != NULL && hm_listed(at + 10, name)) {
+		return false;
+	}
+	if (strstr(args, "metal_all=1") != NULL || hm_listed(HM_SHOWN, name)) {
 		return true;
 	}
-	snprintf(list, sizeof(list), "%s", HM_SHOWN);
-	if ((at = strstr(args, "metal_procs=")) != NULL) {
-		size_t used = strlen(list);
+	if ((at = strstr(args, "metal_procs=")) != NULL && hm_listed(at + 12, name)) {
+		return true;
+	}
+	return strstr(args, "metal_apps=0") == NULL && hm_owner_app();
+}
 
-		snprintf(list + used, sizeof(list) - used, ",%.*s", (int)strcspn(at + 12, " "), at + 12);
+/*
+ * Boot-arg metal_native=NAME,NAME: those programs (never the window server) are given hakios-metal's own device on the
+ * Adreno 840 (gen8.hpp: command stream, compiler and kernel requests ours, no Vulkan in between) instead of
+ * metal2vulkan's. It has buffers, blits of buffers and compute alone so far. Where it does not open, metal2vulkan's as ever.
+ */
+static bool
+hm_native_wanted(const char *name)
+{
+	char args[1024] = "";
+	size_t size = sizeof(args) - 1;
+	const char *at;
+	hakios_metal_device *gpu;
+
+	if (name == NULL || hm_window_server() || sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 ||
+	    (at = strstr(args, "metal_native=")) == NULL || !hm_listed(at + 13, name)) {
+		return false;
 	}
-	for (char *word = list, *next; word != NULL; word = next) {
-		if ((next = strchr(word, ',')) != NULL) {
-			*next++ = 0;
-		}
-		if (*word != 0 && strcmp(word, name) == 0) {
-			return true;
-		}
+	setenv("HAKIOS_METAL_GEN8", "1", 1);
+	if ((gpu = hakios_metal_open()) == NULL) {
+		hm_print("metal_native: %s; metal2vulkan's device instead\n", hakios_metal_error());
+		unsetenv("HAKIOS_METAL_GEN8");
+		return false;
 	}
-	return false;
+	hakios_metal_close(gpu);
+	hm_print("metal_native: hakios-metal's own device on the A8XX\n");
+	return true;
 }
 
 static bool
@@ -2303,6 +2408,550 @@ hm_boot_arg_set(const char *what)
 	size_t size = sizeof(args) - 1;
 
 	return sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, what) != NULL;
+}
+
+/*
+ * (hakios frames, 2026-11-28) An application's CAMetalLayer drawables, counted -- apps that draw through a CAMetalLayer (Subway
+ * Surfers, Angry Birds, Maps) froze after their first frames: black, or the main thread hung (0x8badf00d). On 24A437 a drawable
+ * comes back to the layer's pool (CAMetalLayer.mm, get_unused_drawable) only when BOTH the app let its CAMetalDrawable go
+ * (-dealloc: the private's count 1 -> 0, x_list_prepend) AND the layer's image queue gave it up: CAImageQueueCollect_ releases an
+ * entry only once the window server marked it consumed (0x22222222) or released (0x33333333); entries it never took stay
+ * 0x11111111. With no drawable free and the pool at its maximum (3) -nextDrawable waits on the layer's semaphore (1 s at a time,
+ * forever when allowsNextDrawableTimeout is NO). One line per process, at most once a second and only when it changed:
+ *   drawables: made X, handed out Y, nil N, presented Z (empty E), back W, freed F (queue held H), waits V (longest T ms)
+ *     | pool A/M, queue Q: waiting w consumed c released r [, BLOCKED B ms (main thread)] [, unstuck U]
+ * made = drawables over a surface not seen before, back = over one seen before (recycled); empty = presents whose surface
+ * read all zero at -present (5 pixels); freed = CAMetalDrawable deallocs, queue held = those the image queue still held then;
+ * pool = the layer's drawables / its maximum; queue = the image queue's entries by the server's mark (24A437's layout, read
+ * with vm_read: nothing when another build). BLOCKED = a -nextDrawable in progress that long.
+ * UNSTICK (default on; boot-arg m2v_unstick=0 = off): a -nextDrawable blocked 400 ms is helped as setTextureUsage: helps it --
+ * the layer's own flush (layer_private_flush_async: CAImageQueueCollect_ with force, under the layer's lock), which releases
+ * images superseded by a newer one that the server never took; the waiter finds them at its next wake (<= 1 s). Toggled twice,
+ * so the usage ends as it was. Said as "drawables: unstick #N after B ms: ..." (the first 8, then every 32nd).
+ */
+#include <os/lock.h>
+#include <stdatomic.h>
+
+static _Atomic uint64_t hmd_calls, hmd_got, hmd_nil, hmd_made, hmd_back, hmd_presented, hmd_empty, hmd_freed, hmd_held, hmd_waits,
+    hmd_longest_us, hmd_unstuck;
+static _Atomic uint64_t hmd_inflight_since;     /* mach time a -nextDrawable in progress began (0: none) */
+static _Atomic int hmd_inflight_main;
+static os_unfair_lock hmd_lock = OS_UNFAIR_LOCK_INIT;
+static uint32_t hmd_seen[256];
+static unsigned hmd_seen_count;
+static void *hmd_layer;                         /* the CAMetalLayer last asked (retained) */
+static IMP hmd_orig_next, hmd_orig_present, hmd_orig_present_at, hmd_orig_present_after, hmd_orig_dealloc;
+static ptrdiff_t hmd_layer_priv = -1, hmd_drawable_priv = -1;
+static bool hmd_known_build;                    /* 24A437: the private layouts below are known */
+static bool hmd_unstick_on = true;
+
+static uint64_t
+hmd_us(uint64_t ticks)
+{
+	static mach_timebase_info_data_t tb;
+
+	if (tb.denom == 0) mach_timebase_info(&tb);
+	return ticks * tb.numer / tb.denom / 1000;
+}
+
+static bool
+hmd_peek(uintptr_t at, void *out, size_t n)
+{
+	vm_size_t got = 0;
+
+	if (at < 0x100000000ull || (at & 3) != 0) return false;
+	return vm_read_overwrite(mach_task_self(), (vm_address_t)at, n, (vm_address_t)out, &got) == KERN_SUCCESS && got == n;
+}
+
+static uintptr_t
+hmd_peek_ptr(uintptr_t at)
+{
+	uint64_t p = 0;
+
+	return hmd_peek(at, &p, sizeof(p)) ? (uintptr_t)(p & 0xffffffffffull) : 0;
+}
+
+static uint32_t
+hmd_peek_u32(uintptr_t at, bool *ok)
+{
+	uint32_t v = 0;
+
+	if (!hmd_peek(at, &v, sizeof(v))) *ok = false;
+	return v;
+}
+
+struct hmd_queue {
+	bool ok;
+	uint32_t pool, max, entries, waiting, consumed, released, other;
+};
+
+/* the layer's pool and its image queue's entries (24A437: CAMetalLayer._priv +0x80 drawables, +0x84/+0x88 maxima, +0x10 the
+ * _CAImageQueue: +0x28 entries, +0x30 -> +0x18 the shared header, entries at +0x1e0 of 0xa0 bytes: +0x44 in use, +0x3c mark) */
+static struct hmd_queue
+hmd_queue_of(void *layer)
+{
+	struct hmd_queue s = {0};
+	bool ok = true;
+	uintptr_t lp, q, x, hdr;
+
+	if (!hmd_known_build || layer == NULL || hmd_layer_priv < 0) return s;
+	lp = hmd_peek_ptr((uintptr_t)layer + (uintptr_t)hmd_layer_priv);
+	if (lp == 0) return s;
+	s.pool = hmd_peek_u32(lp + 0x80, &ok);
+	{
+		uint32_t a = hmd_peek_u32(lp + 0x84, &ok), b = hmd_peek_u32(lp + 0x88, &ok);
+
+		s.max = a > b ? a : b;
+	}
+	q = hmd_peek_ptr(lp + 0x10);
+	x = q ? hmd_peek_ptr(q + 0x30) : 0;
+	hdr = x ? hmd_peek_ptr(x + 0x18) : 0;
+	s.entries = q ? hmd_peek_u32(q + 0x28, &ok) : 0;
+	if (!ok || hdr == 0 || s.entries > 32 || s.pool > 64) return s;
+	for (uint32_t i = 0; i < s.entries; i++) {
+		uintptr_t e = hdr + 0x1e0 + (uintptr_t)i * 0xa0;
+		uint32_t used = hmd_peek_u32(e + 0x44, &ok), mark = hmd_peek_u32(e + 0x3c, &ok);
+
+		if (!ok) return s;
+		if (used == 0) continue;
+		if (mark == 0x11111111u || mark == 0) s.waiting++;
+		else if (mark == 0x22222222u) s.consumed++;
+		else if (mark == 0x33333333u) s.released++;
+		else s.other++;
+	}
+	s.ok = true;
+	return s;
+}
+
+static IOSurfaceRef
+hmd_surface_of(id drawable)
+{
+	id texture = [drawable respondsToSelector:@selector(texture)] ? ((id (*)(id, SEL))objc_msgSend)(drawable, @selector(texture)) : nil;
+
+	return texture != nil && [texture respondsToSelector:@selector(iosurface)] ?
+	    ((IOSurfaceRef (*)(id, SEL))objc_msgSend)(texture, @selector(iosurface)) : NULL;
+}
+
+/*
+ * (hakios frames, 2026-11-28, second round) what writes the drawables' textures: every render pass with one of them (or a view
+ * of one) as a colour or resolve attachment, every blit into one. Counted on the drawables line ("into it: passes P (views V),
+ * blits B"); the first 8 passes and 8 blits said in full ("drawables: pass into drawable ...", "drawables: blit into drawable ...").
+ */
+static void *hmd_dtex[8];                       /* the textures of the last drawables handed out (compared, not retained) */
+static unsigned hmd_dtex_next;
+static _Atomic uint64_t hmd_passes_into, hmd_view_passes, hmd_blits_into;
+static IMP hmd_orig_rce, hmd_orig_blit_tt, hmd_orig_blit_bt;
+
+static void
+hmd_note_drawable_texture(id drawable)
+{
+	id t = [drawable respondsToSelector:@selector(texture)] ? ((id (*)(id, SEL))objc_msgSend)(drawable, @selector(texture)) : nil;
+
+	if (t == nil) return;
+	os_unfair_lock_lock(&hmd_lock);
+	{
+		bool known = false;
+
+		for (unsigned i = 0; i < 8 && !known; i++) known = hmd_dtex[i] == (void *)t;
+		if (!known) hmd_dtex[hmd_dtex_next++ % 8] = (void *)t;
+	}
+	os_unfair_lock_unlock(&hmd_lock);
+}
+
+/* 1: T is a drawable's texture, 2: a view of one, 0: neither */
+static int
+hmd_drawable_kind(id t)
+{
+	int kind = 0;
+
+	if (t == nil) return 0;
+	os_unfair_lock_lock(&hmd_lock);
+	for (unsigned i = 0; i < 8 && !kind; i++) kind = hmd_dtex[i] == (void *)t ? 1 : 0;
+	os_unfair_lock_unlock(&hmd_lock);
+	if (kind == 0 && [t respondsToSelector:@selector(parentTexture)]) {
+		id parent = ((id (*)(id, SEL))objc_msgSend)(t, @selector(parentTexture));
+
+		if (parent != nil && hmd_drawable_kind(parent) != 0) kind = 2;
+	}
+	return kind;
+}
+
+/*
+ * (hakios frames, third round: UNITY'S BLACK FRAMES) Unity begins its passes with MTLStoreActionUnknown (4) -- "set later" -- and
+ * names the real store action with -setColorStoreAction:atIndex: / -setDepthStoreAction: / -setStencilStoreAction: before
+ * -endEncoding. The frontend has none of those three: NBObject's -forwardInvocation: answers them as nothing (answerMissing),
+ * so the runtime ends the pass with Unknown, which it stores as DontCare (metal2vulkan-runtime kept_bytes.rs "Unknown, which stores
+ * as DontCare"): every colour Unity drew was thrown away (boot 23:27: its drawable read back 0 in all four channels after UI and
+ * text draws). Here an Unknown is made a store before the pass reaches the frontend -- Store, or StoreAndMultisampleResolve where
+ * the attachment has a resolve texture -- which holds whatever is named later (DontCare then costs only the write). The late
+ * calls are counted ("stores: unknown made store U, late set L" on the drawables line); boot-arg m2v_unknown_store=0: as before.
+ */
+static _Atomic uint64_t hmd_unknown_stores, hmd_late_stores;
+static bool hmd_store_fix = true;
+
+static MTLStoreAction
+hmd_known_store(MTLStoreAction a, id<MTLTexture> texture, id resolve)
+{
+	bool memoryless;
+
+	if (a != MTLStoreActionUnknown || texture == nil) return a;
+	atomic_fetch_add(&hmd_unknown_stores, 1);
+	/* (a memoryless attachment has nothing to store: resolved, or let go) */
+	memoryless = [texture storageMode] == MTLStorageModeMemoryless;
+	if (resolve != nil) return memoryless ? MTLStoreActionMultisampleResolve : MTLStoreActionStoreAndMultisampleResolve;
+	return memoryless ? MTLStoreActionDontCare : MTLStoreActionStore;
+}
+
+static MTLRenderPassDescriptor *
+hmd_store_fixed(MTLRenderPassDescriptor *d)
+{
+	bool unknown = d.depthAttachment.storeAction == MTLStoreActionUnknown || d.stencilAttachment.storeAction == MTLStoreActionUnknown;
+	MTLRenderPassDescriptor *c;
+
+	for (unsigned i = 0; i < 8 && !unknown; i++) unknown = d.colorAttachments[i].storeAction == MTLStoreActionUnknown;
+	if (!unknown) return d;
+	c = [[d copy] autorelease];
+	if (c == nil) return d;
+	for (unsigned i = 0; i < 8; i++) {
+		MTLRenderPassColorAttachmentDescriptor *a = c.colorAttachments[i];
+
+		a.storeAction = hmd_known_store(a.storeAction, a.texture, a.resolveTexture);
+	}
+	c.depthAttachment.storeAction = hmd_known_store(c.depthAttachment.storeAction, c.depthAttachment.texture, c.depthAttachment.resolveTexture);
+	c.stencilAttachment.storeAction = hmd_known_store(c.stencilAttachment.storeAction, c.stencilAttachment.texture,
+	    c.stencilAttachment.resolveTexture);
+	return c;
+}
+
+static void hmd_late_color(id self, SEL cmd, MTLStoreAction a, NSUInteger i) { (void)self; (void)cmd; (void)a; (void)i; atomic_fetch_add(&hmd_late_stores, 1); }
+static void hmd_late_one(id self, SEL cmd, MTLStoreAction a) { (void)self; (void)cmd; (void)a; atomic_fetch_add(&hmd_late_stores, 1); }
+static void hmd_late_options(id self, SEL cmd, MTLStoreActionOptions o, NSUInteger i) { (void)self; (void)cmd; (void)o; (void)i; }
+static void hmd_late_options_one(id self, SEL cmd, MTLStoreActionOptions o) { (void)self; (void)cmd; (void)o; }
+
+static id
+hmd_rce(id self, SEL cmd, MTLRenderPassDescriptor *d)
+{
+	if (d != nil && hmd_store_fix) {
+		d = hmd_store_fixed(d);
+	}
+	if (d != nil && hmd_dtex[0] != NULL) {
+		for (unsigned i = 0; i < 8; i++) {
+			MTLRenderPassColorAttachmentDescriptor *c = d.colorAttachments[i];
+			int kind = hmd_drawable_kind(c.texture), rkind = hmd_drawable_kind(c.resolveTexture);
+			uint64_t n;
+
+			if (kind == 0 && rkind == 0) continue;
+			n = atomic_fetch_add(&hmd_passes_into, 1);
+			if (kind == 2 || rkind == 2) atomic_fetch_add(&hmd_view_passes, 1);
+			if (n < 8) {
+				id<MTLTexture> t = c.texture, r = c.resolveTexture;
+				id<MTLTexture> p = kind == 2 ? [t parentTexture] : nil;
+
+				hm_print("drawables: pass into drawable #%llu: c%u %s fmt %lu %lux%lu samples %lu (drawable fmt %lu) load %lu store %lu"
+				    " clear %.2f,%.2f,%.2f,%.2f%s%s; rt %lux%lu, depth %s fmt %lu, c1 %s\n", (unsigned long long)n, i,
+				    kind == 1 ? "IS the drawable" : kind == 2 ? "is a VIEW of the drawable" : "resolves into the drawable",
+				    (unsigned long)[t pixelFormat], (unsigned long)[t width], (unsigned long)[t height], (unsigned long)[t sampleCount],
+				    (unsigned long)(p != nil ? [p pixelFormat] : [t pixelFormat]), (unsigned long)c.loadAction,
+				    (unsigned long)c.storeAction, c.clearColor.red, c.clearColor.green, c.clearColor.blue, c.clearColor.alpha,
+				    r != nil ? (rkind ? ", resolve = drawable" : ", resolve elsewhere") : "",
+				    t != nil && [t storageMode] == MTLStorageModeMemoryless ? ", MEMORYLESS" : "",
+				    (unsigned long)d.renderTargetWidth, (unsigned long)d.renderTargetHeight,
+				    d.depthAttachment.texture != nil ? "yes" : "no", (unsigned long)[d.depthAttachment.texture pixelFormat],
+				    d.colorAttachments[1].texture != nil ? "yes" : "no");
+			}
+		}
+	}
+	return ((id (*)(id, SEL, MTLRenderPassDescriptor *))hmd_orig_rce)(self, cmd, d);
+}
+
+static void
+hmd_blit_said(id s, id d, const char *how)
+{
+	uint64_t n = atomic_fetch_add(&hmd_blits_into, 1);
+
+	if (n < 8) {
+		id<MTLTexture> st = s != nil && [s respondsToSelector:@selector(textureType)] ? (id<MTLTexture>)s : nil;
+
+		hm_print("drawables: blit into drawable #%llu (%s): from %s fmt %lu %lux%lu, into %s fmt %lu\n", (unsigned long long)n, how,
+		    s != nil ? object_getClassName(s) : "?", st != nil ? (unsigned long)[st pixelFormat] : 0UL,
+		    st != nil ? (unsigned long)[st width] : 0UL, st != nil ? (unsigned long)[st height] : 0UL,
+		    hmd_drawable_kind(d) == 2 ? "a view" : "the texture", (unsigned long)[(id<MTLTexture>)d pixelFormat]);
+	}
+}
+
+static void
+hmd_blit_tt(id self, SEL cmd, id s, NSUInteger ss, NSUInteger sl, MTLOrigin so, MTLSize z, id d, NSUInteger ds, NSUInteger dl, MTLOrigin dO)
+{
+	if (hmd_drawable_kind(d) != 0) hmd_blit_said(s, d, "texture to texture");
+	((void (*)(id, SEL, id, NSUInteger, NSUInteger, MTLOrigin, MTLSize, id, NSUInteger, NSUInteger, MTLOrigin))hmd_orig_blit_tt)(self, cmd, s, ss,
+	    sl, so, z, d, ds, dl, dO);
+}
+
+static void
+hmd_blit_bt(id self, SEL cmd, id s, NSUInteger o, NSUInteger row, NSUInteger image, MTLSize z, id d, NSUInteger slice, NSUInteger level,
+    MTLOrigin dO)
+{
+	if (hmd_drawable_kind(d) != 0) hmd_blit_said(s, d, "buffer to texture");
+	((void (*)(id, SEL, id, NSUInteger, NSUInteger, NSUInteger, MTLSize, id, NSUInteger, NSUInteger, MTLOrigin))hmd_orig_blit_bt)(self, cmd, s, o,
+	    row, image, z, d, slice, level, dO);
+}
+
+static id
+hmd_next(id self, SEL cmd)
+{
+	uint64_t began = mach_absolute_time(), none = 0, us;
+	bool mine = atomic_compare_exchange_strong(&hmd_inflight_since, &none, began);
+	id drawable;
+
+	if (mine) atomic_store(&hmd_inflight_main, pthread_main_np());
+	os_unfair_lock_lock(&hmd_lock);
+	if (hmd_layer != (void *)self) {
+		void *old = hmd_layer;
+
+		hmd_layer = (void *)CFRetain((CFTypeRef)self);
+		if (old != NULL) CFRelease((CFTypeRef)old);
+	}
+	os_unfair_lock_unlock(&hmd_lock);
+	drawable = ((id (*)(id, SEL))hmd_orig_next)(self, cmd);
+	us = hmd_us(mach_absolute_time() - began);
+	if (mine) atomic_store(&hmd_inflight_since, 0);
+	atomic_fetch_add(&hmd_calls, 1);
+	if (us >= 4000) atomic_fetch_add(&hmd_waits, 1);
+	for (uint64_t longest = atomic_load(&hmd_longest_us); us > longest && !atomic_compare_exchange_weak(&hmd_longest_us, &longest, us);) {
+	}
+	if (drawable == nil) {
+		atomic_fetch_add(&hmd_nil, 1);
+		return drawable;
+	}
+	atomic_fetch_add(&hmd_got, 1);
+	{
+		IOSurfaceRef surface = hmd_surface_of(drawable);
+		uint32_t sid = surface != NULL ? IOSurfaceGetID(surface) : 0;
+		bool seen = false;
+
+		os_unfair_lock_lock(&hmd_lock);
+		for (unsigned i = 0; i < hmd_seen_count && !seen; i++) seen = hmd_seen[i] == sid;
+		if (!seen) {
+			if (hmd_seen_count == sizeof(hmd_seen) / sizeof(hmd_seen[0])) hmd_seen_count = 0;
+			hmd_seen[hmd_seen_count++] = sid;
+		}
+		os_unfair_lock_unlock(&hmd_lock);
+		atomic_fetch_add(seen ? &hmd_back : &hmd_made, 1);
+	}
+	hmd_note_drawable_texture(drawable);
+	return drawable;
+}
+
+/* a present: counted, and whether its surface reads all zero right now (5 pixels of a 4-byte format) */
+static void
+hmd_presenting(id self)
+{
+	IOSurfaceRef surface = hmd_surface_of(self);
+	static _Atomic int said_content;
+	uint64_t n = atomic_fetch_add(&hmd_presented, 1);
+
+	if (surface == NULL || IOSurfaceGetBytesPerElement(surface) != 4) return;
+	if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) return;
+	{
+		const uint8_t *b = (const uint8_t *)IOSurfaceGetBaseAddress(surface);
+		const size_t w = IOSurfaceGetWidth(surface), h = IOSurfaceGetHeight(surface), row = IOSurfaceGetBytesPerRow(surface);
+		const size_t at[5][2] = {{w / 2, h / 2}, {w / 4, h / 4}, {3 * w / 4, h / 4}, {w / 4, 3 * h / 4}, {3 * w / 4, 3 * h / 4}};
+		uint32_t any = 0, px = 0;
+
+		for (int k = 0; k < 5 && b != NULL; k++) {
+			memcpy(&px, b + at[k][1] * row + at[k][0] * 4, 4);
+			any |= px;
+		}
+		IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+		if (b == NULL) return;
+		if (any == 0) {
+			atomic_fetch_add(&hmd_empty, 1);
+		} else if (atomic_exchange(&said_content, 1) == 0) {
+			hm_print("drawables: present #%llu is the first with content (surface %u, middle pixel %08x)\n", (unsigned long long)n,
+			    IOSurfaceGetID(surface), px);
+		}
+	}
+}
+
+static void hmd_present(id self, SEL cmd) { hmd_presenting(self); ((void (*)(id, SEL))hmd_orig_present)(self, cmd); }
+static void hmd_present_at(id self, SEL cmd, CFTimeInterval t) { hmd_presenting(self); ((void (*)(id, SEL, CFTimeInterval))hmd_orig_present_at)(self, cmd, t); }
+static void hmd_present_after(id self, SEL cmd, CFTimeInterval t) { hmd_presenting(self); ((void (*)(id, SEL, CFTimeInterval))hmd_orig_present_after)(self, cmd, t); }
+
+/* (24A437: CAMetalDrawable._priv +0 the private's count: 2 while the image queue still holds it, 1 when this was the last) */
+static void
+hmd_dealloc(id self, SEL cmd)
+{
+	atomic_fetch_add(&hmd_freed, 1);
+	if (hmd_known_build && hmd_drawable_priv >= 0) {
+		uintptr_t priv = hmd_peek_ptr((uintptr_t)(__bridge void *)self + (uintptr_t)hmd_drawable_priv);
+		bool ok = true;
+		uint32_t count = priv ? hmd_peek_u32(priv, &ok) : 0;
+
+		if (ok && count >= 2 && count < 64) atomic_fetch_add(&hmd_held, 1);
+	}
+	((void (*)(id, SEL))hmd_orig_dealloc)(self, cmd);
+}
+
+static void
+hmd_say_queue(char *out, size_t size, struct hmd_queue s)
+{
+	if (!s.ok) {
+		snprintf(out, size, "pool ?, queue ?");
+	} else {
+		snprintf(out, size, "pool %u/%u, queue %u: waiting %u consumed %u released %u%s", s.pool, s.max, s.entries, s.waiting,
+		    s.consumed, s.released, s.other ? " (other marks)" : "");
+	}
+}
+
+/* the layer's own flush, as setTextureUsage: does it (a value of another kind, then the old one again) */
+static void
+hmd_unstick(void *layer, uint64_t blocked_ms)
+{
+	SEL get = @selector(textureUsage), set = @selector(setTextureUsage:);
+	id l = (__bridge id)layer;
+	struct hmd_queue before, after;
+	char a[160], b[160];
+	uint64_t n;
+
+	if (![l respondsToSelector:get] || ![l respondsToSelector:set]) return;
+	before = hmd_queue_of(layer);
+	{
+		NSUInteger usage = ((NSUInteger (*)(id, SEL))objc_msgSend)(l, get);
+
+		((void (*)(id, SEL, NSUInteger))objc_msgSend)(l, set, usage ^ MTLTextureUsagePixelFormatView);
+		((void (*)(id, SEL, NSUInteger))objc_msgSend)(l, set, usage);
+	}
+	after = hmd_queue_of(layer);
+	n = atomic_fetch_add(&hmd_unstuck, 1) + 1;
+	if (n <= 8 || n % 32 == 0) {
+		hmd_say_queue(a, sizeof(a), before);
+		hmd_say_queue(b, sizeof(b), after);
+		hm_print("drawables: unstick #%llu after %llu ms%s: %s -> %s\n", (unsigned long long)n, (unsigned long long)blocked_ms,
+		    atomic_load(&hmd_inflight_main) ? " (main thread)" : "", a, b);
+	}
+}
+
+static void
+hmd_tick(void)
+{
+	static unsigned ticks;
+	static char said[400];
+	static uint64_t last_unstick, said_bucket;
+	uint64_t since = atomic_load(&hmd_inflight_since), now = mach_absolute_time(), blocked_ms = 0, bucket = 0;
+	void *layer;
+	char line[400], queue[160];
+
+	os_unfair_lock_lock(&hmd_lock);
+	layer = hmd_layer != NULL ? (void *)CFRetain((CFTypeRef)hmd_layer) : NULL;
+	os_unfair_lock_unlock(&hmd_lock);
+	if (layer == NULL) return;
+	if (since != 0 && now > since) {
+		blocked_ms = hmd_us(now - since) / 1000;
+		for (uint64_t m = blocked_ms; m >= 1000; m >>= 1) bucket++;     /* 1, 2, 4, 8 ... s */
+	}
+	if (hmd_unstick_on && blocked_ms >= 400 && hmd_us(now - last_unstick) >= 1000000) {
+		last_unstick = now;
+		hmd_unstick(layer, blocked_ms);
+	}
+	if (++ticks % 4 == 0) {
+		hmd_say_queue(queue, sizeof(queue), hmd_queue_of(layer));
+		snprintf(line, sizeof(line), "drawables: made %llu, handed out %llu, nil %llu, presented %llu (empty %llu), back %llu, freed %llu "
+		    "(queue held %llu), waits %llu (longest %llu ms), into it: passes %llu (views %llu), blits %llu, stores: unknown made store "
+		    "%llu, late set %llu | %s",
+		    (unsigned long long)atomic_load(&hmd_made),
+		    (unsigned long long)atomic_load(&hmd_got), (unsigned long long)atomic_load(&hmd_nil),
+		    (unsigned long long)atomic_load(&hmd_presented), (unsigned long long)atomic_load(&hmd_empty),
+		    (unsigned long long)atomic_load(&hmd_back), (unsigned long long)atomic_load(&hmd_freed),
+		    (unsigned long long)atomic_load(&hmd_held), (unsigned long long)atomic_load(&hmd_waits),
+		    (unsigned long long)(atomic_load(&hmd_longest_us) / 1000), (unsigned long long)atomic_load(&hmd_passes_into),
+		    (unsigned long long)atomic_load(&hmd_view_passes), (unsigned long long)atomic_load(&hmd_blits_into),
+		    (unsigned long long)atomic_load(&hmd_unknown_stores), (unsigned long long)atomic_load(&hmd_late_stores), queue);
+		if (strcmp(line, said) != 0 || bucket != said_bucket) {
+			strlcpy(said, line, sizeof(said));
+			said_bucket = bucket;
+			if (bucket != 0) {
+				hm_print("%s, BLOCKED %llu ms%s%s\n", line, (unsigned long long)blocked_ms,
+				    atomic_load(&hmd_inflight_main) ? " (main thread)" : "", "");
+			} else if (atomic_load(&hmd_unstuck) != 0) {
+				hm_print("%s, unstuck %llu\n", line, (unsigned long long)atomic_load(&hmd_unstuck));
+			} else {
+				hm_print("%s\n", line);
+			}
+		}
+	}
+	CFRelease((CFTypeRef)layer);
+}
+
+/* in an application (not the window server) that was given the device: the counting above, and the 250 ms ticker */
+static void
+hmd_install(void)
+{
+	static bool done;
+	Class layer = objc_getClass("CAMetalLayer"), drawable = objc_getClass("CAMetalDrawable");
+	Method m;
+	char build[32] = "";
+	size_t size = sizeof(build) - 1;
+
+	if (done || layer == Nil || drawable == Nil) return;
+	done = true;
+	hmd_known_build = sysctlbyname("kern.osversion", build, &size, NULL, 0) == 0 && strcmp(build, "24A437") == 0;
+	hmd_unstick_on = hmd_known_build && !hm_boot_arg_set("m2v_unstick=0");
+	{
+		Ivar a = class_getInstanceVariable(layer, "_priv"), b = class_getInstanceVariable(drawable, "_priv");
+
+		if (a != NULL) hmd_layer_priv = ivar_getOffset(a);
+		if (b != NULL) hmd_drawable_priv = ivar_getOffset(b);
+	}
+	if ((m = class_getInstanceMethod(layer, @selector(nextDrawable))) == NULL) return;
+	hmd_orig_next = method_setImplementation(m, (IMP)hmd_next);
+	if ((m = class_getInstanceMethod(drawable, @selector(present))) != NULL) hmd_orig_present = method_setImplementation(m, (IMP)hmd_present);
+	if ((m = class_getInstanceMethod(drawable, @selector(presentAtTime:))) != NULL)
+		hmd_orig_present_at = method_setImplementation(m, (IMP)hmd_present_at);
+	if ((m = class_getInstanceMethod(drawable, @selector(presentAfterMinimumDuration:))) != NULL)
+		hmd_orig_present_after = method_setImplementation(m, (IMP)hmd_present_after);
+	if ((m = class_getInstanceMethod(drawable, sel_registerName("dealloc"))) != NULL)
+		hmd_orig_dealloc = method_setImplementation(m, (IMP)hmd_dealloc);
+	/* (second round) the frontend's command buffer and blit encoder: what writes into a drawable's texture */
+	{
+		Class cb = objc_getClass("NBCommandBuffer"), blit = objc_getClass("NBBlitEncoder");
+
+		if (cb != Nil && (m = class_getInstanceMethod(cb, @selector(renderCommandEncoderWithDescriptor:))) != NULL)
+			hmd_orig_rce = method_setImplementation(m, (IMP)hmd_rce);
+		if (blit != Nil && (m = class_getInstanceMethod(blit, sel_registerName("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:"
+		    "sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:"))) != NULL)
+			hmd_orig_blit_tt = method_setImplementation(m, (IMP)hmd_blit_tt);
+		if (blit != Nil && (m = class_getInstanceMethod(blit, sel_registerName("copyFromBuffer:sourceOffset:sourceBytesPerRow:"
+		    "sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:"))) != NULL)
+			hmd_orig_blit_bt = method_setImplementation(m, (IMP)hmd_blit_bt);
+		hm_print("drawables: writes watched (passes %s, blits %s/%s)\n", hmd_orig_rce ? "yes" : "no", hmd_orig_blit_tt ? "yes" : "no",
+		    hmd_orig_blit_bt ? "yes" : "no");
+	}
+	/* (third round) Unknown store actions made stores in hmd_rce; the late setters answered (and counted) instead of forwarded */
+	{
+		Class re = objc_getClass("NBRenderEncoder");
+		bool added = false;
+
+		hmd_store_fix = !hm_boot_arg_set("m2v_unknown_store=0");
+		if (re != Nil) {
+			added = class_addMethod(re, @selector(setColorStoreAction:atIndex:), (IMP)hmd_late_color, "v@:QQ");
+			class_addMethod(re, @selector(setDepthStoreAction:), (IMP)hmd_late_one, "v@:Q");
+			class_addMethod(re, @selector(setStencilStoreAction:), (IMP)hmd_late_one, "v@:Q");
+			class_addMethod(re, @selector(setColorStoreActionOptions:atIndex:), (IMP)hmd_late_options, "v@:QQ");
+			class_addMethod(re, @selector(setDepthStoreActionOptions:), (IMP)hmd_late_options_one, "v@:Q");
+			class_addMethod(re, @selector(setStencilStoreActionOptions:), (IMP)hmd_late_options_one, "v@:Q");
+		}
+		hm_print("drawables: Unknown store actions %s (m2v_unknown_store=0: not); late setters %s\n",
+		    hmd_store_fix && hmd_orig_rce ? "made stores" : "left as they are", added ? "answered here" : "NOT added");
+	}
+	{
+		dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+
+		dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), 250 * NSEC_PER_MSEC, 20 * NSEC_PER_MSEC);
+		dispatch_source_set_event_handler(timer, ^{ hmd_tick(); });
+		dispatch_resume(timer);
+	}
+	hm_print("drawables: counted (layouts of %s: %s; unstick %s)\n", build[0] ? build : "?", hmd_known_build ? "known" : "not known",
+	    hmd_unstick_on ? "on" : "off");
 }
 
 /*
@@ -2331,7 +2980,7 @@ hm_own_cache_dir(const char *dir)
 
 - (instancetype)initWithAcceleratorPort:(io_service_t)port
 {
-	/* (hakios) the window server is shown the device, and the processes of hm_shown(): every other client of this
+	/* (hakios) the window server is shown the device, and the processes of hm_shown(): every other system client of this
 	 * image's Metal (SpringBoard through SiriUICore, mediaserverd, ...) finds pipeline libraries made for Apple's GPUs
 	 * with no default.metallib beside them and aborts, while without a device it takes the road it takes today.
 	 * Boot-arg metal_all=1: all. */
@@ -2346,7 +2995,7 @@ hm_own_cache_dir(const char *dir)
 	}
 	/* (hakios) metal_m2v=1: the device is UniXNU's Metal on Vulkan instead (AdrenoMetal's frontend over metal2vulkan
 	 * over Turnip, tools/mk-m2v.sh; linked in by userland/userland/build.sh M2V=1): its own objects, from the device down */
-	if (native_bridge_metal_open != NULL && hm_boot_arg_set("metal_m2v=1")) {
+	if (native_bridge_metal_open != NULL && hm_boot_arg_set("metal_m2v=1") && !hm_native_wanted(getprogname())) {
 		/* boot-arg tu_debug=FLAGS[,FLAGS]: Turnip's TU_DEBUG in the window server (sysmem, gmem, forcebin, ...) */
 		{
 			char args[1024] = "", value[64] = "";
@@ -2358,6 +3007,75 @@ hm_own_cache_dir(const char *dir)
 				value[strcspn(value, " ")] = 0;
 				setenv("TU_DEBUG", value, 1);
 				hm_print("metal2vulkan: TU_DEBUG=%s\n", value);
+			}
+		}
+		/*
+		 * (gpu-perf 2026-11-24) the window server's GPU memory experiments, each a boot-arg, each off without it:
+		 *   m2v_block=N  metal2vulkan's pooled memory blocks of at most N MiB (4..64; 64 without it):
+		 *                METAL2VULKAN_BLOCK_MB. Each block is the kernel's to make (pages wired, zeroed, out of the cache,
+		 *                entered page by page into the GPU's tables under its one lock): a 64 MiB one took up to 107 ms
+		 *                (gpu2-rwtime m2), and 8 to 13 of them (512-832 MiB) were held when the phone ran out of memory.
+		 *   m2v_pools=N  at most N spare command pools kept (8 at least; every one, never released, without it):
+		 *                METAL2VULKAN_SPARE_COMMAND_POOLS. Each holds its command buffers' last Turnip command streams.
+		 *   tu_host=1    Turnip imports the program's own pages (Metal's no-copy buffers) through the kernel's kHakiosHost:
+		 *                TU_DARWIN_HOST_IMPORT=1. RISKY: the transport names EVERY live host import in EVERY submission
+		 *                and the kernel pushes each whole one out of the cache each time (BoardGPU.cpp submit, b->seen);
+		 *                past 512 of them one is named nowhere (rw.hosts[512]) and the GPU may read stale bytes. The
+		 *                16.5 run with it froze the phone a minute in. A test only.
+		 * (m2v_tele=S: the runtime's telemetry, in the status loop below)
+		 */
+		{
+			char args[1024] = "", value[16] = "";
+			size_t size = sizeof(args) - 1;
+			const char *at;
+
+			if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+				args[0] = 0;
+			}
+			if ((at = strstr(args, "m2v_block=")) != NULL) {
+				strlcpy(value, at + 10, sizeof(value));
+				value[strcspn(value, " ")] = 0;
+				setenv("METAL2VULKAN_BLOCK_MB", value, 1);
+				hm_print("metal2vulkan: METAL2VULKAN_BLOCK_MB=%s (m2v_block)\n", value);
+			}
+			if ((at = strstr(args, "m2v_pools=")) != NULL) {
+				strlcpy(value, at + 10, sizeof(value));
+				value[strcspn(value, " ")] = 0;
+				setenv("METAL2VULKAN_SPARE_COMMAND_POOLS", value, 1);
+				hm_print("metal2vulkan: METAL2VULKAN_SPARE_COMMAND_POOLS=%s (m2v_pools)\n", value);
+			}
+			/* (perf 2026-12-10) m2v_ml_inline=0: passes with a memoryless color record their first instance in a
+			 * secondary (no memoryless-write splits); measured 12-10: no faster, so inline (as 12-09) stays the default */
+			if (strstr(args, "m2v_ml_inline=0") != NULL) {
+				setenv("METAL2VULKAN_INLINE_MEMORYLESS", "0", 1);
+				hm_print("metal2vulkan: METAL2VULKAN_INLINE_MEMORYLESS=0 (m2v_ml_inline=0: memoryless passes not inline)\n");
+			}
+			if (strstr(args, "tu_host=1") != NULL) {
+				setenv("TU_DARWIN_HOST_IMPORT", "1", 1);
+				hm_print("metal2vulkan: TU_DARWIN_HOST_IMPORT=1 (tu_host=1: no-copy buffers imported, pushed out of the "
+				    "cache at every submission)\n");
+			} else if (strstr(args, "tu_host=0") == NULL && !hm_window_server() && hm_listed(HM_HOST_IMPORT, getprogname())) {
+				/* (2026-11-28, wallpaper) the programs of HM_HOST_IMPORT import their no-copy buffers (see HM_HOST_IMPORT) */
+				setenv("TU_DARWIN_HOST_IMPORT", "1", 1);
+				hm_print("metal2vulkan: TU_DARWIN_HOST_IMPORT=1 for %s (HM_HOST_IMPORT; tu_host=0: not)\n", getprogname());
+			}
+		}
+		/*
+		 * (hakios frames, 2026-11-28) an owner's app (/var/containers/Bundle): the runtime's refusals on stderr (its NBLOG goes to
+		 * os_log otherwise, which nobody reads here), and its own dump of two command buffers a while in (NATIVE_METAL_DUMP_CB:
+		 * every pass's attachments, load/store, its first draws with their state, and each target read back -- mean, black %,
+		 * an 8 x 32 grid). Unity's drawables were all zero at -present: this shows what its passes write. m2v_appdump=0: neither.
+		 */
+		if (!hm_window_server() && !hm_boot_arg_set("m2v_appdump=0")) {
+			const char *path = _dyld_get_image_name(0);
+
+			if (path != NULL && (strncmp(path, "/private/var/containers/Bundle/", 31) == 0 ||
+			    strncmp(path, "/var/containers/Bundle/", 23) == 0)) {
+				setenv("NMB_LOG_STDERR", "1", 0);
+				setenv("NATIVE_METAL_DUMP_CB", "300:2", 0);
+				setenv("NATIVE_METAL_DUMP_DRAWS", "1:2", 0);
+				hm_print("metal2vulkan: an owner's app: NMB_LOG_STDERR=1, NATIVE_METAL_DUMP_CB=%s (m2v_appdump=0: not)\n",
+				    getenv("NATIVE_METAL_DUMP_CB"));
 			}
 		}
 		/* Turnip's and the runtime's own messages (stderr) into this log: the first 200 lines */
@@ -2375,6 +3093,14 @@ hm_own_cache_dir(const char *dir)
 					int lines = 0;
 
 					while (in != NULL && fgets(line, sizeof(line), in) != NULL) {
+						/* (hakios frames) the runtime's command-buffer dump (NATIVE_METAL_DUMP_CB, an owner's app):
+						 * every line, the first 300, not folded as alike */
+						if (strncmp(line, "native-metal dump", 17) == 0) {
+							static int dumped;
+
+							if (dumped++ < 300) hm_print("stderr: %s", line);
+							continue;
+						}
 						/* each distinct line once (digits aside), at most 120 of them */
 						static uint32_t seen[512];
 						static int distinct;
@@ -2387,7 +3113,8 @@ hm_own_cache_dir(const char *dir)
 							if (seen[i] == h) { fresh = false; break; }
 						}
 						if (fresh && distinct < 512) seen[distinct++] = h;
-						if (fresh && (lines++ < 40 || ((strstr(line, "metal2vulkan:") != NULL || strstr(line, "TU: ") != NULL) && distinct < 160))) {
+						if (fresh && (lines++ < 40 || ((strstr(line, "metal2vulkan:") != NULL || strstr(line, "TU: ") != NULL ||
+						    strstr(line, "native-metal") != NULL) && distinct < 160))) {
 							hm_print("stderr: %s", line);
 						}
 						if (strcasestr(line, "error") || strcasestr(line, "refus") || strcasestr(line, "warn")) {
@@ -2405,12 +3132,40 @@ hm_own_cache_dir(const char *dir)
 		if (&native_bridge_metal_variant_hook != NULL) {
 			native_bridge_metal_variant_hook = hm_m2v_variant;
 		}
+		/* The compiled shaders. The window server's are in /private/var/db/m2v. Another process may not write there (an
+		 * app's sandbox; another user's files), and metal2vulkan then refuses the device itself ("ShaderCache ...
+		 * PermissionDenied", what made iconservicesagent crash on 16.5 as if it had none): it keeps its own below its
+		 * own temporary directory, and where even that fails every read and write of the cache is a miss. */
+		char own[1024] = "";
+		const char *cache = "/private/var/tmp/m2v";
+
+		/* (2026-12-07) only its owner (mobile, var.skel) uses it: a root process that opened a NEW metal2vulkan build first
+		 * made that build's directory root's, and the window server then refused its device for good -- no GPU, CA on
+		 * the CPU (all197). access() let root in; ownership does not. */
 		mkdir("/private/var/db/m2v", 0700);
-		id device = native_bridge_metal_open("/hakios/lib/libvulkan_freedreno.dylib",
-		    access("/private/var/db/m2v", W_OK) == 0 ? "/private/var/db/m2v" : "/private/var/tmp/m2v", 0, hm_m2v_missing);
+		if (hm_own_cache_dir("/private/var/db/m2v")) {
+			cache = "/private/var/db/m2v";
+		} else if (!hm_window_server()) {
+			setenv("METAL2VULKAN_SHADER_CACHE_OPTIONAL", "1", 0);
+			if (confstr(_CS_DARWIN_USER_TEMP_DIR, own, sizeof(own) - 8) > 0 && strlcat(own, "/m2v", sizeof(own)) < sizeof(own) &&
+			    (mkdir(own, 0700) == 0 || access(own, W_OK) == 0)) {
+				cache = own;
+			}
+		}
+		id device = native_bridge_metal_open("/hakios/lib/libvulkan_freedreno.dylib", cache, 0, hm_m2v_missing);
+		if (device == nil && getenv("METAL2VULKAN_SHADER_CACHE_OPTIONAL") == NULL) {
+			/* (2026-12-07) a cache directory it cannot write is no reason to have no GPU: once more, every cache read and
+			 * write then a miss (the window server compiles its pipelines again at this start) */
+			hm_print("no metal2vulkan device with the cache in %s: once more with the cache optional\n", cache);
+			setenv("METAL2VULKAN_SHADER_CACHE_OPTIONAL", "1", 1);
+			device = native_bridge_metal_open("/hakios/lib/libvulkan_freedreno.dylib", cache, 0, hm_m2v_missing);
+		}
 		if (device != nil) {
 			hm_print("device: %s (metal2vulkan over Turnip, class %s)\n", [[device name] UTF8String],
 				 object_getClassName(device));
+			if (!hm_window_server()) {
+				hmd_install();   /* (hakios frames) an application's CAMetalLayer drawables counted */
+			}
 			/* QuartzCore's pipeline library opened as for hakios-metal's device (this class's method, onto the
 			 * metal2vulkan device's class: it calls _MTLDevice's own, both devices' base): its pipelines then
 			 * carry the labels whose variants hm_m2v_variant() finds. Its cache wants the device's target, which
@@ -2434,10 +3189,58 @@ hm_own_cache_dir(const char *dir)
 			dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
 				for (;;) {
 					char status[600] = "", formats[300] = "";
-					sleep(5);
+					static char said[600];
+					const bool others = !hm_window_server() && !hm_boot_arg_set("m2v_tele=");
+					/* (another process is many of them: a wake-up every half minute, and a line only when it did
+					 * something since; cameracaptured wrote the same one every 5 s all day) */
+					sleep(others ? 30 : 5);
 					native_bridge_metal_status(status, sizeof(status));
+					if (others && strcmp(status, said) == 0) {
+						continue;
+					}
+					strlcpy(said, status, sizeof(said));
 					native_bridge_metal_formats(formats, sizeof(formats));
 					hm_print("metal2vulkan: %s | %s\n", status, formats);
+					/*
+					 * (gpu-perf 11-24) boot-arg m2v_tele=S: every S seconds (a multiple of this loop's 5) the frontend's
+					 * telemetry rows that say where the time and the memory go: MEM (MiB: pooled blocks (placed in them),
+					 * empty kept, dedicated, host imports, allocated so far | blocks pooled/dedicated, ...), PS and RM (passes
+					 * split, stand-ins and their MiB; GMEM or SYSMEM), H, G and J (frame GPU and encode times, waits, surface
+					 * cache pushes), V and T (pipeline makings), L (texture shadow copies), N (no-copy buffers)
+					 */
+					{
+						static int every = -1, tick;
+
+						if (every < 0) {
+							char args[1024] = "";
+							size_t size = sizeof(args) - 1;
+							const char *at;
+
+							every = 0;
+							if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 &&
+							    (at = strstr(args, "m2v_tele=")) != NULL && atoi(at + 9) > 0) {
+								every = atoi(at + 9) / 5 > 0 ? atoi(at + 9) / 5 : 1;
+							}
+						}
+						if (every > 0 && native_bridge_metal_telemetry != NULL && ++tick % every == 0) {
+							static char rows[8192];
+							static const char *const wanted[] = {"MEM ", "PS ", "RM ", "H ", "G ", "J ", "V ", "T ", "L ", "N ", "SH ", "ST ", "SC ", "SCb"};
+
+							rows[0] = 0;
+							native_bridge_metal_telemetry(rows, sizeof(rows));
+							for (char *row = rows, *next; row != NULL && *row != 0; row = next) {
+								if ((next = strchr(row, '\n')) != NULL) {
+									*next++ = 0;
+								}
+								for (size_t w = 0; w < sizeof(wanted) / sizeof(wanted[0]); w++) {
+									if (strncmp(row, wanted[w], strlen(wanted[w])) == 0) {
+										hm_print("m2v-tele %d: %s\n", tick * 5, row);
+										break;
+									}
+								}
+							}
+						}
+					}
 					if (hm_m2v_last_stderr[0] != 0) {
 						hm_print("metal2vulkan: last stderr: %s", hm_m2v_last_stderr);
 					}

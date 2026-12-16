@@ -78,6 +78,12 @@ HAKIOS_DEFINE_SAY(true)
 /* Where its blocks are, its registers and one transfer: board/spmi.h, shared with the other drivers of PMICs. */
 #include "spmi.h"
 
+/* (popsicle) volume up on a pin of the SoC, buttons { volume-up-tlmm }: low while pressed. 0: the PMIC GPIO instead */
+static vm_offset_t tlmm;
+#define HAKIOS_TLMM tlmm
+#include "tlmm.h"
+static unsigned volume_up_tlmm;
+
 static struct hakios_spmi arb;
 
 /*
@@ -237,6 +243,50 @@ now_text(char *text, size_t size, uint64_t now)
 	    (unsigned)(seconds / 3600 % 24), (unsigned)(seconds / 60 % 60), (unsigned)(seconds % 60), (unsigned)(micro / 1000));
 }
 
+/*
+ * (2026-11-25) The side button pressed while the display is off, and the display still off 3 s later: SpringBoard did not
+ * wake it (round 4: ten presses after the lock, no "hw.backlight.power = 1", SpringBoard silent from "authentication state 2").
+ * Then the threads of the watched processes (stacks=, else backboardd and SpringBoard) are written to the log, at most twice
+ * a run, by a thread call (loader_return.c): this thread goes on reading the keys. Says where SpringBoard waits.
+ */
+extern uint32_t hakios_backlight_power(void);
+extern void hk_stack_dark_screen(void);
+static uint64_t dark_press_at;
+static unsigned dark_dumps;
+
+static void
+dark_press(void)
+{
+	if (dark_press_at == 0 && dark_dumps < 2 && hakios_backlight_power() == 0) {
+		dark_press_at = mach_absolute_time();
+	}
+}
+
+static void
+dark_check(void)
+{
+	uint64_t ns;
+
+	if (dark_press_at == 0) {
+		return;
+	}
+	if (hakios_backlight_power() != 0) {
+		dark_press_at = 0;
+		return;
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time() - dark_press_at, &ns);
+	if (ns < 3 * NSEC_PER_SEC) {
+		return;
+	}
+	dark_press_at = 0;
+	dark_dumps++;
+	printf("buttons: power pressed 3 s ago and the display is still off: the threads of SpringBoard and backboardd follow "
+	    "(%u of 2)\n", dark_dumps);
+	hk_stack_dark_screen();
+}
+
+extern void hakios_dd_seam_key(void);
+
 static void
 button_look(struct button *b, bool pressed)
 {
@@ -264,6 +314,12 @@ button_look(struct button *b, bool pressed)
 		b->since = now;
 		b->presses++;
 		printf("buttons: %s PRESSED at %s\n", b->name, when);
+		if (b == &power) {
+			dark_press();
+		}
+		if (b == &volume_down) {
+			hakios_dd_seam_key();   /* (2026-12-10) dd_seam_keys=1: the middle's next variant (board/backlight.c) */
+		}
 	} else {
 		absolutetime_to_nanoseconds(now - b->since, &held);
 		printf("buttons: %s released at %s, after %llu ms\n", b->name, when, held / NSEC_PER_MSEC);
@@ -316,7 +372,9 @@ buttons_poll(void)
 			}
 		}
 	}
-	if (volume_up.usable) {
+	if (volume_up.usable && volume_up_tlmm != 0) {
+		button_look(&volume_up, !gpio_get(volume_up_tlmm));
+	} else if (volume_up.usable) {
 		problem = spmi_read(&pin, REG_RT_STATUS, &status, 1);
 		if (problem == NULL) {
 			pin.unread = 0;
@@ -478,14 +536,16 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 
 	printf("buttons: step 2: look through the arbiter's table for the channels of the two peripherals\n");
 	find_channel(&pon);
-	find_channel(&pin);
+	if (volume_up_tlmm == 0) {
+		find_channel(&pin);
+	}
 	if (steps < 3) {
 		goto out;
 	}
 
 	printf("buttons: step 3: the first transfers on the SPMI bus\n");
 	pon_known = pon_identify();
-	pin_known = identify(&pin, GPIO_TYPE, GPIO_SUBTYPE_LV, GPIO_SUBTYPE_MV_VIN3, NULL);
+	pin_known = volume_up_tlmm == 0 && identify(&pin, GPIO_TYPE, GPIO_SUBTYPE_LV, GPIO_SUBTYPE_MV_VIN3, NULL);
 	if (steps < 4) {
 		goto out;
 	}
@@ -496,6 +556,11 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 	}
 	if (pin_known) {
 		pin_input();
+	} else if (volume_up_tlmm != 0) {
+		volume_up.usable = true;
+		volume_up.last = !gpio_get(volume_up_tlmm);
+		printf("buttons: volume up is pin %u of the SoC: config %#x, level %s\n", volume_up_tlmm, rd(GPIO_CFG(volume_up_tlmm)),
+		    volume_up.last ? "LOW (held)" : "high (released)");
 	}
 	if (!power.usable && !volume_up.usable) {
 		printf("buttons: nothing that can be read: no buttons\n");
@@ -518,6 +583,7 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 	    volume_up.usable ? " volume-up" : "", volume_down.usable ? " volume-down" : "", POLL_MS);
 	for (unsigned tick = 1;; tick++) {
 		buttons_poll();
+		dark_check();
 		/* once early on as well: a short run is to say what the reads cost too */
 		if (tick % MINUTE_TICKS == 0 || tick == 10 * 1000 / POLL_MS) {
 			say_summary();
@@ -569,13 +635,17 @@ hakios_buttons_init(void)
 		printf("buttons: disabled: this board's board.dts lists no \"buttons-pmic\"\n");
 		return;
 	}
-	if (board->spmi.core == 0 || board->buttons.pon == 0 || board->buttons.volume_up == 0) {
+	if (board->spmi.core == 0 || board->buttons.pon == 0 || (board->buttons.volume_up == 0 && board->buttons.volume_up_tlmm == 0)) {
 		printf("buttons: disabled: no spmi { } in the SoC file or no buttons { } in the board file\n");
 		return;
 	}
 	/* buttons_thread still checks the arbiter's version and that each peripheral is of the kind taken for. */
 	pon.id = board->buttons.pon;
 	pin.id = board->buttons.volume_up;
+	if (board->buttons.volume_up_tlmm != 0 && board->pins.tlmm != 0) {
+		volume_up_tlmm = board->buttons.volume_up_tlmm;
+		tlmm = ml_io_map(board->pins.tlmm, TLMM_SIZE);
+	}
 	if (board->buttons.pon_name != NULL) {
 		pon.name = board->buttons.pon_name;
 	}

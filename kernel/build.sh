@@ -206,11 +206,21 @@ update $SL/include/kernel/os/firehose_types.defs < libdispatch/src/firehose/fire
 # the kernel. Without it the kernel has no radio, and wifi=1 says so.
 WIFI_OBJECT=$XNUDEPS/build/ath11k/out/ath11k.o
 [ -f "$WIFI_OBJECT" ] || WIFI_OBJECT=
+# (popsicle) the peach radio's runtime -- UniXNU's Ath12kWifi over Linux 7.0's ath12k, as dada's port runs it (external/
+# ath12k/build.sh makes it) -- whose board side is board/nw.c, linked beside when it is there. PEACH_OBJECT=FILE another
+# one; PEACH_OBJECT= (empty) none: board/nw.c's weak stand-ins then say so (nw=1: "the runtime's object is not in this kernel").
+PEACH_OBJECT=${PEACH_OBJECT-$XNUDEPS/external/ath12k/out/ath12k.o}
+[ -n "$PEACH_OBJECT" ] && [ -f "$PEACH_OBJECT" ] || PEACH_OBJECT=
 # (make does not know the kernel depends on it: an ath11k.o newer than the linked kernel would not be in it, the old
 # driver linked again from the link's leftovers. Those go, and the kernel is linked anew with it.)
 OBJECT=mach.$(printf '%s' "$KERNEL_CONFIG" | tr '[:upper:]' '[:lower:]').$(printf '%s' "$MACHINE_CONFIG" | tr '[:upper:]' '[:lower:]') # (mach.development.bcm2837)
 LINKED=$XNU_SRC/BUILD/obj/${KERNEL_CONFIG}_${ARCH_CONFIG}_${MACHINE_CONFIG}/$OBJECT
 if [ -n "$WIFI_OBJECT" ] && [ -e "$LINKED" ] && [ "$WIFI_OBJECT" -nt "$LINKED" ]; then
+	rm -rf "$LINKED"*
+fi
+# (... and the same for the runtime's object, or when the set of objects is not the one the kernel was linked with)
+if [ -e "$LINKED" ] && { { [ -n "$PEACH_OBJECT" ] && [ "$PEACH_OBJECT" -nt "$LINKED" ]; } ||
+	[ "$(cat "$LINKED.objects" 2> /dev/null)" != "$WIFI_OBJECT $PEACH_OBJECT" ]; }; then
 	rm -rf "$LINKED"*
 fi
 # The date in the kernel's version string, which config/newvers.pl takes from `date`: said in English and in UTC, so that
@@ -220,7 +230,7 @@ KERNEL_BUILD_DATE=${KERNEL_BUILD_DATE:-$(LC_ALL=C date -u)}
 export KERNEL_BUILD_DATE
 xnumake() {
 	HOST_CC="clang -include $XNUDEPS/hostinc/hostcompat.h -I$XNUDEPS/hostinc -Wno-unused-command-line-argument -Wno-error=implicit-function-declaration"
-	(cd "$XNU_SRC" && make DEFAULT_TARGET=build HAKIOS_OBJECTS="$WIFI_OBJECT" SDKROOT=iphoneos ARCH_CONFIGS="$ARCH_CONFIG" MACHINE_CONFIGS="$MACHINE_CONFIG" \
+	(cd "$XNU_SRC" && make DEFAULT_TARGET=build HAKIOS_OBJECTS="$WIFI_OBJECT $PEACH_OBJECT" SDKROOT=iphoneos ARCH_CONFIGS="$ARCH_CONFIG" MACHINE_CONFIGS="$MACHINE_CONFIG" \
 		KERNEL_CONFIGS="$KERNEL_CONFIG" ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG=$XNU_ARCH RC_DARWIN_KERNEL_VERSION=${UPSTREAM_TAG#xnu-} \
 		BUILD_WERROR="$BUILD_WERROR" BUILD_LTO="$BUILD_LTO" DO_CTFMERGE=0 BUILD_DSYM=0 PLUTIL=plutil \
 		HOST_CC="$HOST_CC" \
@@ -286,9 +296,10 @@ if [ "${XNU_WARNINGS:-0}" = 1 ]; then
 fi
 KF=$XNU_SRC/BUILD/obj/$OBJECT
 [ -f "$KF" ] || die "no $KF"
+[ ! -e "$LINKED" ] || echo "$WIFI_OBJECT $PEACH_OBJECT" > "$LINKED.objects"
 if [ "$HOST_OS" = Darwin ]; then
 	KERNEL_SIZE=$(stat -L -f %z "$KF")
 else
 	KERNEL_SIZE=$(stat -L -c %s "$KF")
 fi
-log "kernel: $KF ($KERNEL_SIZE bytes)${WIFI_OBJECT:+, with the Wi-Fi driver}, linked with $TOOLCHAIN's tools"
+log "kernel: $KF ($KERNEL_SIZE bytes)${WIFI_OBJECT:+, with the Wi-Fi driver}${PEACH_OBJECT:+, with the ath12k runtime (the Wi-Fi of popsicle)}, linked with $TOOLCHAIN's tools"

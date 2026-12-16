@@ -315,6 +315,11 @@
 		// uart-function = <1>;           // TLMM alternate function
 		// enable-ppid = <0x38a>;          // PMIC GPIO: (sid << 8) | (base >> 8)
 		// sw-ctrl = <18>;                // TLMM input, controller ready
+		// enable-bus = <0>;              // optional: enable-ppid's SPMI bus, 1 for a version 8 arbiter's second
+		//                                // (soc.dtsi spmi { } cnfg-bus1); 0 if left out
+		// wlan-en = <16>;                // optional: a TLMM pin raised before the enable GPIO (a combo chip's WLAN_EN)
+		// uart-pulls = <1 0 3 3>;        // optional: the UART pins' pulls, CTS RTS TX RX: 0 none 1 down 2 keeper 3 up
+		// uart-egpio;                    // optional: TLMM bit 12 (EGPIO_ENABLE) set on the UART pins (SM8850)
 		// supplies = "L2D_E0", "S2D_E0", "S4D_E0", "S4F_E0", "L3D_E0", "S3D_E0"; // RPMh VRM names, power order
 		// supply-mv = <1800 864 1840 1256 1200 2156>; // millivolts, same order
 		// rf-clock = "C1A_E0";            // VRM clock: enable register at resource address +4

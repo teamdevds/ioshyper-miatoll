@@ -96,6 +96,7 @@ enum hakios_sta_event {
 #ifdef KERNEL
 /* ---- the station side ---- */
 void     hakios_sta_attach(const struct hakios_sta_ops *ops);         /* NULL: it is going away (waits for a call under way) */
+void     hakios_sta_cycle_power(void);                              /* (12-08) told to Darwin as off, then on */
 void     hakios_sta_lost(int error);                                   /* the network joined is gone by itself */
 
 /* ---- who wants a network: each asks and returns; the outcome is an event. 0, or an errno ---- */

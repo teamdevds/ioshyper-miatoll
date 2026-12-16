@@ -50,8 +50,12 @@
 
 /* ---- what is sent when ------------------------------------------------------------------------------ */
 
+#ifndef MOTION_KERNEL_MS        /* (2026-12-02: the includer may say otherwise -- the sensor hub gives 50 a second) */
 #define MOTION_KERNEL_MS        100     /* how often the kernel reads the chip (drivers/board/imu.c, POLL_MS) */
+#endif
+#ifndef MOTION_LOOK_MS
 #define MOTION_LOOK_MS          50      /* how often its latest sample is looked at: twice as often */
+#endif
 #define MOTION_NOT_CONFIGURED   0xffffffffLL    /* a "ReportInterval" of this or more (or below 0): nobody has said */
 
 struct motion_feed {

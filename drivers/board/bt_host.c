@@ -20,6 +20,7 @@
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <miscfs/devfs/devfs.h>
@@ -46,8 +47,86 @@ HAKIOS_DEFINE_SAY(ml_get_interrupts_enabled())
 static const struct board_bt_controller *controller;
 static uint32_t quirks = BT_Q_DEFAULT;
 
+/* the first commands bluetoothd sends and how each went, for a log read afterwards: what is answered here, what the controller
+ * refuses (a refusal of something bluetoothd cannot do without ends it), what the controller never answers */
+static unsigned said_commands, said_answers, said_refusals;
+
+static void
+say_command(const uint8_t *p, unsigned n, bool here)
+{
+	unsigned *said = here ? &said_answers : &said_commands;
+
+	if (n >= 4 && p[0] == BT_H4_COMMAND && *said < (here ? 160 : 80)) {
+		(*said)++;
+		if ((bt_opcode(p, n) >> 10) == 1) {     /* (link control: the parameters begin with a device's address) */
+			say("bt: bluetoothd: command 0x%04x, %u bytes of parameters\n", bt_opcode(p, n), p[3]);
+			return;
+		}
+		say("bt: bluetoothd: command 0x%04x, %u bytes of parameters (%02x %02x %02x ..)%s\n", bt_opcode(p, n), p[3], n > 4 ? p[4] : 0,
+		    n > 5 ? p[5] : 0, n > 6 ? p[6] : 0, here ? ": answered here" : "");
+	}
+}
+
+static void
+say_refusal(const uint8_t *p, unsigned n)
+{
+	if (n < 4 || p[0] != BT_H4_EVENT || said_refusals >= 80) {
+		return;
+	}
+	if (n >= 7 && p[1] == 0x0e && p[6] != 0) {
+		said_refusals++;
+		say("bt: the controller refuses command 0x%04x: status %#x\n", p[4] | p[5] << 8, p[6]);
+	} else if (n >= 7 && p[1] == 0x0f && p[3] != 0) {
+		said_refusals++;
+		say("bt: the controller refuses command 0x%04x (status event): %#x\n", p[5] | p[6] << 8, p[3]);
+	} else if (p[1] == 0x10) {
+		said_refusals++;
+		say("bt: the controller says Hardware Error %#x\n", p[3]);
+	}
+}
+
+/* the sound's rate on the line, every 5 s while it flows (the 16.5 port's line: 115200 baud carries about 11000 bytes a second) */
+static void
+say_rate(const uint8_t *p, unsigned n)
+{
+	static uint64_t began, bytes;
+	static unsigned packets, largest, said;
+	uint64_t now, ns;
+
+	if (n < 1 || p[0] != BT_H4_ACL) {
+		return;
+	}
+	now = mach_absolute_time();
+	if (began == 0) {
+		began = now;
+	}
+	bytes += n;
+	packets++;
+	largest = n > largest ? n : largest;
+	absolutetime_to_nanoseconds(now - began, &ns);
+	if (ns >= 5 * NSEC_PER_SEC) {
+		if (bytes > 5000 && said++ < 120) {
+			say("bt: data to the controller: %llu bytes/s, %u packets in %llu ms (the largest %u)\n",
+			    (unsigned long long)(bytes * NSEC_PER_SEC / ns), packets, (unsigned long long)(ns / NSEC_PER_MSEC), largest);
+		}
+		began = now;
+		bytes = 0;
+		packets = largest = 0;
+	}
+}
+
 static LCK_GRP_DECLARE(bt_host_lck_grp, "board-bt");
 static LCK_MTX_DECLARE(bt_host_lock, &bt_host_lck_grp);
+
+/* the carrying thread sleeps between its looks at the controller: something of bluetoothd's wakes it (under bt_host_lock) */
+static bool carry_wanted;
+
+static void
+carry_wake_locked(void)
+{
+	carry_wanted = true;
+	thread_wakeup((event_t)&carry_wanted);
+}
 
 /* what bluetoothd wrote, not sent yet (a line: whole packets, perhaps the start of one more), and the whole packets for
  * bluetoothd not in the channel yet (a ring): board/bt_queue.h, under bt_host_lock */
@@ -65,6 +144,7 @@ static uintptr_t pipe_context;
 static kern_channel_ring_t tx_ring, rx_ring;
 static kern_pbufpool_t tx_pool, rx_pool;
 static bool channel_open;                       /* bluetoothd has the channel: what the controller says is queued for it */
+static bool check_begin;                        /* ... since a moment ago: the self-check's clock begins */
 static bool tx_waiting;                         /* a packet of bluetoothd's is left in the TX ring for want of room */
 
 static errno_t pipe_domain_init(__unused kern_nexus_domain_provider_t d) { return 0; }
@@ -91,6 +171,8 @@ pipe_connected(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, __unus
 	rx_ring_queue.head = rx_ring_queue.count = 0;
 	tx_line.count = 0;
 	channel_open = true;
+	check_begin = true;
+	carry_wake_locked();
 	lck_mtx_unlock(&bt_host_lock);
 	return 0;
 }
@@ -152,6 +234,7 @@ tx_put_locked(const uint8_t *bytes, size_t length)
 		tx_dropped += (uint32_t)length;
 		return false;
 	}
+	carry_wake_locked();
 	return true;
 }
 
@@ -181,6 +264,7 @@ pipe_sync_tx(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, kern_cha
 				if (length <= tx_line.size && length > tx_line.size - tx_line.count) {
 					room = false;
 					tx_waiting = true;
+					carry_wake_locked();
 				} else {
 					(void)tx_put_locked(base + kern_buflet_get_data_offset(buflet), length);
 				}
@@ -446,6 +530,7 @@ control_send(__unused kern_ctl_ref r, u_int32_t unit, __unused void *context, mb
 		for (mbuf_t part = m; part != NULL; part = mbuf_next(part)) {
 			(void)bt_line_put(&tx_line, mbuf_data(part), (unsigned)mbuf_len(part));
 		}
+		carry_wake_locked();
 	}
 	lck_mtx_unlock(&bt_host_lock);
 	mbuf_freem(m);
@@ -614,16 +699,218 @@ nodes_make(void)
 	return 0;
 }
 
+/* ---- the self-check: what a log needs to show where Bluetooth got to (no address, no name, no key is said) ------ */
+
+/* commands whose first answer is said, in about the order bluetoothd sends them */
+static const struct { uint16_t op; const char *what; } check_steps[] = {
+	{ 0x0c03, "HCI_Reset" }, { 0x1001, "its version read" }, { 0x1009, "its address read" }, { 0x0c13, "our name written" },
+	{ 0x0c56, "simple pairing on" }, { 0x0c1a, "scan enable (connectable / discoverable)" }, { 0x200c, "LE scan" },
+	{ 0x2042, "LE scan (extended)" }, { 0x200a, "LE advertising" }, { 0x2039, "LE advertising (extended)" },
+	{ 0x0401, "inquiry" }, { 0x0405, "connecting" }, { 0x0411, "authentication" }, { 0x0413, "encryption" },
+};
+#define CHECK_STEPS     (sizeof(check_steps) / sizeof(check_steps[0]))
+static bool check_said[CHECK_STEPS];
+/* events said the first few times each, by number: what they are, and where in the event (H4 byte first) its status or reason is */
+static const struct { uint8_t event, status; const char *what; } check_events[] = {
+	{ 0x01, 3, "inquiry complete" }, { 0x03, 3, "connection complete" }, { 0x05, 6, "disconnected, reason" },
+	{ 0x06, 3, "authentication complete" }, { 0x08, 3, "encryption change" }, { 0x10, 3, "HARDWARE ERROR" },
+	{ 0x17, 0, "link key asked for" }, { 0x18, 0, "link key given (a pairing to keep)" }, { 0x31, 0, "IO capability asked for" },
+	{ 0x33, 0, "confirmation asked for" }, { 0x36, 3, "simple pairing complete" },
+};
+#define CHECK_EVENTS    (sizeof(check_events) / sizeof(check_events[0]))
+static uint8_t check_event_count[CHECK_EVENTS];
+static struct { uint16_t op; uint64_t at; } check_open[8];      /* commands sent, not answered yet */
+static unsigned check_unanswered, check_le_reports, check_inquiry_results, check_acl_out, check_acl_in, check_looks;
+static uint64_t check_began;
+static unsigned check_next;                     /* the next summary's number (check_at) */
+static const uint32_t check_at[] = { 5, 30, 120, 600, 3600 };
+
+static uint64_t
+seconds_since(uint64_t then)
+{
+	uint64_t ns;
+
+	absolutetime_to_nanoseconds(mach_absolute_time() - then, &ns);
+	return ns / NSEC_PER_SEC;
+}
+
+/* (0x0c35, Host Number Of Completed Packets, has no answer) */
+static void
+check_out(const uint8_t *p, unsigned n)
+{
+	uint16_t op = bt_opcode(p, n);
+
+	if (n >= 1 && p[0] == BT_H4_ACL) {
+		check_acl_out++;
+	}
+	for (unsigned i = 0; op != 0 && op != 0x0c35 && i < 8; i++) {
+		if (check_open[i].op == 0) {
+			check_open[i].op = op;
+			check_open[i].at = mach_absolute_time();
+			return;
+		}
+	}
+}
+
+static void
+check_in(const uint8_t *p, unsigned n)
+{
+	uint16_t op = 0;
+	uint8_t status = 0;
+
+	if (n >= 1 && p[0] == BT_H4_ACL) {
+		check_acl_in++;
+		return;
+	}
+	if (n < 4 || p[0] != BT_H4_EVENT) {
+		return;
+	}
+	if (p[1] == 0x0e && n >= 7) {
+		op = (uint16_t)(p[4] | p[5] << 8);
+		status = p[6];
+	} else if (p[1] == 0x0f && n >= 7) {
+		op = (uint16_t)(p[5] | p[6] << 8);
+		status = p[3];
+	} else if (p[1] == 0x02 || p[1] == 0x22 || p[1] == 0x2f) {
+		if (check_inquiry_results++ == 0) {
+			say("bt: self-check: the first device found by inquiry\n");
+		}
+	} else if (p[1] == 0x3e && (p[3] == 0x02 || p[3] == 0x0d)) {
+		if (check_le_reports++ == 0) {
+			say("bt: self-check: the first LE advertising report: THE RADIO HEARS\n");
+		}
+	} else if (p[1] == 0x3e && (p[3] == 0x01 || p[3] == 0x0a) && n >= 5) {
+		say("bt: self-check: LE connection complete, status %#x\n", p[4]);
+	}
+	for (unsigned i = 0; i < CHECK_EVENTS; i++) {
+		if (check_events[i].event == p[1] && check_event_count[i] < 12 && n > check_events[i].status) {
+			check_event_count[i]++;
+			if (check_events[i].status != 0) {
+				say("bt: self-check: %s %#x\n", check_events[i].what, p[check_events[i].status]);
+			} else {
+				say("bt: self-check: %s\n", check_events[i].what);
+			}
+		}
+	}
+	if (op == 0) {
+		return;
+	}
+	for (unsigned i = 0; i < 8; i++) {
+		if (check_open[i].op == op) {
+			check_open[i].op = 0;
+			break;
+		}
+	}
+	for (unsigned i = 0; i < CHECK_STEPS; i++) {
+		if (check_steps[i].op == op && !check_said[i]) {
+			const char *more = "";
+
+			check_said[i] = true;
+			if (op == 0x1009 && status == 0 && n >= 13) {
+				uint8_t any = 0, all = 0xff;
+
+				for (unsigned k = 7; k < 13; k++) {
+					any |= p[k];
+					all &= p[k];
+				}
+				more = any == 0 || all == 0xff || (p[12] & 1) ? " (NOT A VALID ONE)" : " (a valid one)";
+			}
+			say("bt: self-check: %s: status %#x%s\n", check_steps[i].what, status, more);
+		}
+	}
+}
+
+/* now and then, from the carrying thread */
+static void
+check_now(void)
+{
+	lck_mtx_lock(&bt_host_lock);
+	if (check_begin) {
+		check_begin = false;
+		check_began = mach_absolute_time();
+		check_next = 0;
+		check_looks = 0;
+		bzero(check_open, sizeof(check_open));
+		bzero(check_said, sizeof(check_said));
+	}
+	lck_mtx_unlock(&bt_host_lock);
+	if (check_began == 0) {
+		return;
+	}
+	for (unsigned i = 0; i < 8; i++) {
+		if (check_open[i].op != 0 && seconds_since(check_open[i].at) >= 4) {
+			if (check_unanswered++ < 20) {
+				say("bt: self-check: command 0x%04x NOT ANSWERED within 4 s\n", check_open[i].op);
+			}
+			check_open[i].op = 0;
+		}
+	}
+	if (check_next < sizeof(check_at) / sizeof(check_at[0]) && seconds_since(check_began) >= check_at[check_next]) {
+		uint64_t s = seconds_since(check_began);
+
+		check_next++;
+		say("bt: self-check after %llu s: %u sent, %u received, %u answered here, %u refused, %u unanswered; dropped %u / %u; LE reports %u, "
+		    "found %u; ACL out %u in %u; %llu looks a second\n", (unsigned long long)s, sent, received, answered_here, said_refusals,
+		    check_unanswered, tx_dropped, rx_dropped, check_le_reports, check_inquiry_results, check_acl_out, check_acl_in,
+		    (unsigned long long)(check_looks / (s != 0 ? s : 1)));
+	}
+}
+
 /* ---- the thread that carries the packets --------------------------------------------------------------------- */
 
 static uint8_t to_controller[BT_H4_MOST], from_controller[BT_H4_MOST], answer[300];
 
+/*
+ * The controller does not take what it is sent any more (its driver gave up: a packet went out in part): bluetoothd is told of a
+ * hardware error, and the service goes, so that its next start finds no controller (and is the stand-in of
+ * components/bluetooth/inject_bt.m) instead of failing over and over on a dead one. The supplies stay as they are.
+ */
+static void
+controller_lost(void)
+{
+	static const uint8_t hardware_error[] = { BT_H4_EVENT, 0x10, 1, 0 };
+	static bool said;
+
+	if (said) {
+		return;
+	}
+	said = true;
+	say("bt: THE CONTROLLER IS LOST: the service \"bluetooth\" taken away, bluetoothd told; Bluetooth is off until a restart\n");
+	board_bt_unpublish();
+	deliver(hardware_error, sizeof(hardware_error));
+}
+
+/*
+ * How long until the next look at the controller: 3 ms while there is traffic (its receive FIFO holds 16 ms of the line, and its
+ * RTS holds the controller back beyond that), 10 ms for half a second after, then 40 ms -- 25 looks a second, where one look a
+ * millisecond was a thousand, all day. What bluetoothd writes wakes the thread at once.
+ */
+static uint32_t
+look_again_ms(uint64_t last)
+{
+	uint64_t ns;
+
+	absolutetime_to_nanoseconds(mach_absolute_time() - last, &ns);
+	return ns < 60 * NSEC_PER_MSEC ? 3 : ns < 500 * NSEC_PER_MSEC ? 10 : 40;
+}
+
 static void
 carry(__unused void *parameter, __unused wait_result_t result)
 {
+	uint64_t last = mach_absolute_time(), deadline;
+
 	for (;;) {
+		bool busy = false;
 		int length;
 
+		check_looks++;
+		/* (what the channel had no buffer for when it was told: told again) */
+		lck_mtx_lock(&bt_host_lock);
+		carry_wanted = false;
+		if (channel_open && rx_ring_queue.count > 0 && rx_ring != NULL) {
+			(void)kern_channel_notify(rx_ring, 0);
+		}
+		lck_mtx_unlock(&bt_host_lock);
 		/* what bluetoothd wrote: whole packets, to the controller or answered here */
 		for (;;) {
 			unsigned have;
@@ -645,26 +932,48 @@ carry(__unused void *parameter, __unused wait_result_t result)
 			if (n <= 0) {
 				break;
 			}
+			busy = true;
 			if ((length = (int)bt_answer_here(to_controller, (unsigned)n, quirks, answer, sizeof(answer))) > 0) {
 				answered_here++;
+				say_command(to_controller, (unsigned)n, true);
 				deliver(answer, (unsigned)length);
-			} else if (controller->send(to_controller, (unsigned)n) == 0) {
+				continue;
+			}
+			say_command(to_controller, (unsigned)n, false);
+			check_out(to_controller, (unsigned)n);
+			if (controller->send(to_controller, (unsigned)n) == 0) {
 				sent++;
+				say_rate(to_controller, (unsigned)n);
 			} else {
 				lck_mtx_lock(&bt_host_lock);
 				tx_dropped += (unsigned)n;
 				lck_mtx_unlock(&bt_host_lock);
+				controller_lost();
 			}
 		}
-		/* what the controller says, a few milliseconds' wait at most and a few packets at most, so that bluetoothd's
+		/* what the controller says, without a wait for a packet to begin and a few packets at most, so that bluetoothd's
 		 * packets are not kept waiting: an LE scan in a busy place has the controller send reports back to back, and a
 		 * command to stop it would wait behind them */
-		for (unsigned k = 0; k < 8 && (length = controller->receive(from_controller, sizeof(from_controller), 5)) > 0; k++) {
+		for (unsigned k = 0; k < 8 && (length = controller->receive(from_controller, sizeof(from_controller), 0)) > 0; k++) {
+			busy = true;
 			received++;
+			say_refusal(from_controller, (unsigned)length);
+			check_in(from_controller, (unsigned)length);
 			if ((length = (int)bt_rewrite(from_controller, (unsigned)length, quirks)) > 0) {
 				deliver(from_controller, (unsigned)length);
 			}
 		}
+		check_now();
+		if (busy) {
+			last = mach_absolute_time();
+			continue;
+		}
+		clock_interval_to_deadline(look_again_ms(last), NSEC_PER_MSEC, &deadline);
+		lck_mtx_lock(&bt_host_lock);
+		if (!carry_wanted) {
+			(void)lck_mtx_sleep_deadline(&bt_host_lock, LCK_SLEEP_DEFAULT, (event_t)&carry_wanted, THREAD_UNINT, deadline);
+		}
+		lck_mtx_unlock(&bt_host_lock);
 	}
 }
 

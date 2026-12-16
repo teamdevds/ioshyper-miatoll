@@ -60,9 +60,11 @@
  * Linux's remoteproc makes it; the SIM is not touched, no call is made, no data session opened.
  */
 #include <kern/clock.h>
+#include <mach/mach_time.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <kern/thread.h>
+#include <kern/sched_prim.h>    /* (12-07: the link's thread waits for a sender when quiet) */
 #include <libkern/libkern.h>
 #include <os/atomic_private.h>
 #include <mach/mach_types.h>
@@ -71,6 +73,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/kauth.h>
+#include <sys/proc.h>                   /* (2026-12-15) proc_selfname: who sets kern.hakios.cellular_mode */
 #include <sys/stat.h>
 #include <sys/systm.h>
 #include <sys/vnode.h>
@@ -84,6 +87,9 @@
 #include <sys/board/nas.h>
 #include <sys/board/qrtr.h>
 #include <sys/sysctl.h>
+#include <sys/conf.h>                   /* (2026-11-17) /dev/hakios-sms */
+#include <sys/uio.h>
+#include <miscfs/devfs/devfs.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
@@ -129,6 +135,51 @@ extern void loader_log_putc(char c);
 static LCK_MTX_DECLARE(say_lock, &mpss_lock_group);
 static bool quiet;
 
+/*
+ * (2026-11-17) Every line also into a ring of 256 KB, a time stamp (seconds since boot, ms) at each line's start, read by
+ * /dev/hakios-mpss (each read takes what is new; mpss_log_device() below): the loader's log fills up at 1.3 MB while iOS
+ * runs and loses lines -- Enable SMS (inside imagent) sends this ring to the PC as persist-live\mpss-log.txt instead.
+ */
+#define MPSS_RING               (256u * 1024u)
+static char mpss_ring[MPSS_RING];
+static uint64_t mpss_ring_head, mpss_ring_tail;         /* bytes written in all, and read */
+static bool mpss_ring_line_start = true;
+
+static void
+mpss_ring_put(const char *line)
+{
+	for (const char *c = line; *c != 0; c++) {
+		if (mpss_ring_line_start) {
+			uint64_t ns;
+			char stamp[24];
+
+			absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+			snprintf(stamp, sizeof(stamp), "[%llu.%03llu] ", ns / 1000000000ull, ns / 1000000ull % 1000);
+			for (const char *s = stamp; *s != 0; s++) {
+				mpss_ring[mpss_ring_head++ % MPSS_RING] = *s;
+			}
+			mpss_ring_line_start = false;
+		}
+		mpss_ring[mpss_ring_head++ % MPSS_RING] = *c;
+		mpss_ring_line_start = *c == '\n';
+	}
+	if (mpss_ring_head - mpss_ring_tail > MPSS_RING) {
+		mpss_ring_tail = mpss_ring_head - MPSS_RING;
+	}
+}
+
+static void say_line(const char *line, bool aloud);
+
+/* for the rest of the kernel (hakios.cell.c, hakios.adsp.c): a line into the ring only (/dev/hakios-mpss) */
+void hakios_mpss_note(const char *line);
+void
+hakios_mpss_note(const char *line)
+{
+	lck_mtx_lock(&say_lock);
+	mpss_ring_put(line);
+	lck_mtx_unlock(&say_lock);
+}
+
 static void
 say_line(const char *line, bool aloud)
 {
@@ -144,6 +195,7 @@ say_line(const char *line, bool aloud)
 			loader_log_putc(*c);
 		}
 	}
+	mpss_ring_put(line);
 	printf("%s", line);
 	lck_mtx_unlock(&say_lock);
 }
@@ -211,9 +263,23 @@ settle(void)
 static bool
 option(const char *name)
 {
+	/* (11-14) cell=1 holds the mobile-data switches (as hakios.adsp.c's option()) */
+	/* (2026-12-11 calls1b, owner: calls built in) "ims" too: VoLTE calls on with mobile data; ims=0 = off */
+	static const char *const cell_set[] = { "mpss", "mpss_ipa", "mpss_ipa_query", "mpss_ipa_after", "modem_no_nav", "modem_keep",
+		                                "ims" };
 	uint32_t value = 0;
 
-	return PE_parse_boot_argn(name, &value, sizeof(value)) && value != 0;
+	if (PE_parse_boot_argn(name, &value, sizeof(value))) {
+		return value != 0;
+	}
+	if (PE_parse_boot_argn("cell", &value, sizeof(value)) && value != 0) {
+		for (unsigned i = 0; i < sizeof(cell_set) / sizeof(cell_set[0]); i++) {
+			if (strcmp(name, cell_set[i]) == 0) {
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 /*
@@ -369,7 +435,22 @@ smem_peek(uint64_t offset, void *to, uint32_t size)
 	if (offset + size > SMEM_SIZE) {
 		return false;
 	}
-	for (uint32_t i = 0; i < size; i++) {
+	/*
+	 * (2026-12-14, heat) four bytes a load where both sides are aligned: the shared memory is mapped uncached, every load is
+	 * a trip to the DRAM, and the link's thread read the DSP's 340-byte SMP2P item a byte at a time up to a thousand times a
+	 * second -- ~50 us a look, 1.3-1.6 s of CPU in 30 (cputop: link_thread, the top of kernel_task). Same bytes, a quarter
+	 * of the loads; the rest a byte at a time as before.
+	 */
+	uint32_t i = 0;
+
+	if (((offset | (uintptr_t)to) & 3) == 0) {
+		for (; i + 4 <= size; i += 4) {
+			uint32_t word = *(const volatile uint32_t *)(const volatile void *)(smem + offset + i);
+
+			memcpy((uint8_t *)to + i, &word, sizeof(word));
+		}
+	}
+	for (; i < size; i++) {
 		((uint8_t *)to)[i] = smem[offset + i];
 	}
 	return true;
@@ -1224,6 +1305,7 @@ image_forget(void)
 
 static unsigned rmtfs_load(void);
 static void servreg_load(void);
+static void servreg_builtin(void);
 
 static bool
 step_firmware(void)
@@ -1354,8 +1436,48 @@ static bool stopped_by_its_word;
 static uint32_t our_item;
 static bool smp2p_agreed, smp2p_restart_acks, smp2p_restart_acked;
 
+static int32_t scm_unlocked(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uint64_t second, uint64_t third, uint64_t fourth,
+    uint64_t *answer);
+/* (12377) the one TrustZone lock of the modem's and the SM8850 DSPs' code (sm8850_dsp.c takes it too) */
+void hakios_scm_serialize(bool enter);
+static LCK_GRP_DECLARE(scm_lock_group, "hakios scm");
+static LCK_MTX_DECLARE(scm_lock, &scm_lock_group);
+static bool scm_lock_held;
+
+void
+hakios_scm_serialize(bool enter)
+{
+	if (!enter) {
+		if (scm_lock_held) {
+			scm_lock_held = false;
+			lck_mtx_unlock(&scm_lock);
+		}
+		return;
+	}
+	for (unsigned waited = 0; waited < 40000; waited += 5) {
+		if (lck_mtx_try_lock(&scm_lock)) {
+			scm_lock_held = true;
+			return;
+		}
+		delay_for_interval(5, NSEC_PER_MSEC);
+	}
+	printf("scm: the TrustZone lock was not free for 40 s: this call goes without it\n");
+}
+
 static int32_t
 scm(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uint64_t second, uint64_t third, uint64_t fourth,
+    uint64_t *answer)
+{
+	int32_t r;
+
+	hakios_scm_serialize(true);
+	r = scm_unlocked(what, function, arguments, first, second, third, fourth, answer);
+	hakios_scm_serialize(false);
+	return r;
+}
+
+static int32_t
+scm_unlocked(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uint64_t second, uint64_t third, uint64_t fourth,
     uint64_t *answer)
 {
 	uint64_t session = 0;
@@ -1365,7 +1487,9 @@ scm(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uin
 	    second, third);
 	snprintf(last_write, sizeof(last_write), "step %u asked TrustZone %#llx(%#llx, %#llx)", step, function, first, second);
 #if defined(__arm64__) || defined(__aarch64__)            /* (a host test has no TrustZone: never answered, as below) */
-	for (int i = 0; i < 100; i++) {
+	uint64_t scm_began = now_us();
+
+	for (int i = 0; i == 0 || now_us() - scm_began < 30000000ull; i++) {
 		register uint64_t x0 __asm__("x0") = i == 0 ? function : SCM_INTERRUPTED;
 		register uint64_t x1 __asm__("x1") = arguments;
 		register uint64_t x2 __asm__("x2") = first;
@@ -2017,6 +2141,173 @@ ipa_hardware_init(void)
 
 
 /*
+ * ---- popsicle's IPA, v5.5 (2026-11-14) -------------------------------------------------------------------------------
+ *
+ * Popsicle's IPA is v5.5 (DT qcom,ipa-hw-ver 0x18), not the v4.11 everything above is written for. Its registers are at
+ * 0x03f40000 (DT "ipa-base" 0x3e00000 + qcom,ipa-cfg-offset 0x140000; mainline SM8550's address too) and its local memory
+ * at 0x03f50000 (0xb000). What Linux does for v5.5 before the modem is told of the IPA (drivers/net/ipa, v6.12:
+ * ipa_data-v5.5.c ipa_mem_local_data / ipa_resource_data / ipa_qsb_data, reg/ipa_reg-v5.5.c, ipa_mem.c ipa_mem_setup(),
+ * ipa_resource.c, ipa_main.c ipa_hardware_config()): its local memory zeroed with the canaries before the regions that
+ * have them, the modem's processing contexts' base, the default route to the LAN receive endpoint (16), the resource
+ * groups' limits, the QSB limits and COMP_CFG's in-order bits. Called from hakios.adsp.c (boot-arg mpss_ipa=1) after the
+ * IPA's firmware is started and before the modem; ipa_v55 then has INIT_DRIVER give the modem v5.5's layout.
+ */
+static struct block ipa55_regs = { "ipa v5.5", 0x03f40000, 0x1000 };
+static struct block ipa55_sram = { "ipa v5.5 shared", 0x03f50000, 0xb000 };
+static bool ipa_v55;
+
+#define IPA55_COMP_CFG          0x048
+#define IPA55_ROUTE             0x054
+#define IPA55_SHARED_MEM_SIZE   0x05c
+#define IPA55_QSB_MAX_WRITES    0x070
+#define IPA55_QSB_MAX_READS     0x074
+#define IPA55_LOCAL_PKT_PROC    0x478
+#define IPA55_IDLE_INDICATION   0x4a8
+#define IPA55_SRC_RSRC(type, pair)      (0x500 + 0x20 * (type) + 4 * (pair))    /* pair 0: groups 0,1; 1: 2,3; 2: 4,5; 3: 6,7 */
+#define IPA55_DST_RSRC(type, pair)      (0x600 + 0x20 * (type) + 4 * (pair))
+
+void hakios_mpss_ipa55_prepare(void);
+
+void
+hakios_mpss_ipa55_prepare(void)
+{
+	/* ipa_data-v5.5.c ipa_mem_local_data: the regions with canaries (count 2 each) */
+	/*
+	 * (11-14 21:30) ANDROID'S v5.5 layout (dataipa ipa_5_5_mem_part + _ipa_init_sram_v3: canaries at R-8 and R-4 of each):
+	 * filters 0x408 0x488 0x508 0x588, routes 0x608 0x6a8 0x748 0x7e8, modem headers 0x888, modem proc ctx 0xcc0, Q6 quota
+	 * 0x19e8, the modem's region 0x2e78, PDN config 0x44c8 (end 0x4518). Mainline's (SM8550) layout was wrong here.
+	 */
+	static const uint16_t canaried[] = {
+		0x0408, 0x0488, 0x0508, 0x0588, 0x0608, 0x06a8, 0x0748, 0x07e8, 0x0888, 0x0cc0, 0x19e8, 0x2e78, 0x44c8,
+	};
+	/* the resource groups: X = the lower group of the pair, Y = the upper; min | max << 8 | min << 16 | max << 24 */
+	static const struct { uint8_t dst, type, pair, xmin, xmax, ymin, ymax; } limits[] = {
+		/* source: UL (0) / DL (1) in pair 0, URLLC (4) / U_RX_QC (5) in pair 2 */
+		{ 0, 0, 0, 3, 9, 4, 10 }, { 0, 0, 2, 1, 63, 0, 63 },          /* packet contexts */
+		{ 0, 1, 0, 9, 9, 12, 12 }, { 0, 1, 2, 10, 10, 0, 0 },         /* descriptor lists */
+		{ 0, 2, 0, 9, 9, 24, 24 }, { 0, 2, 2, 20, 20, 0, 0 },         /* descriptor buffers */
+		{ 0, 3, 0, 0, 63, 0, 63 }, { 0, 3, 2, 1, 63, 0, 63 },         /* HPS DMARs */
+		{ 0, 4, 0, 22, 22, 16, 16 }, { 0, 4, 2, 16, 16, 0, 0 },       /* ACK entries */
+		/* destination: UL (0) / DL (1) in pair 0, DRB_IP (6) as X of pair 3 */
+		{ 1, 0, 0, 6, 6, 5, 5 }, { 1, 0, 3, 39, 39, 0, 0 },           /* data sectors */
+		{ 1, 1, 0, 0, 3, 0, 3 },                                      /* DPS DMARs */
+		{ 1, 2, 0, 0, 63, 0, 63 },                                    /* ULSO segments */
+	};
+	uint32_t shared, offset, size, end = 0x4518;   /* (Android 5.5: PDN_CONFIG 0x44c8 + 0x50 = end_ofst) */
+	/*
+	 * (12:40: the first boot with this ended the phone at this step, log lost) mpss_ipa_slow=1: each access said first and
+	 * 8 s given before it, so that a log fetched meanwhile names the one that ends it; mpss_ipa_ro=1: reads only.
+	 */
+	const bool slow = option("mpss_ipa_slow"), ro = option("mpss_ipa_ro");
+#define IPA55_STEP(what) do { tell("mpss: ipa55: next: %s\n", what); if (slow) { sleep_ms(8000); } } while (0)
+
+	IPA55_STEP("map the registers at 0x03f40000");
+	need(&ipa55_regs);
+	IPA55_STEP("read SHARED_MEM_SIZE (0x03f4005c)");
+	shared = rd(ipa55_regs.base + IPA55_SHARED_MEM_SIZE);
+	tell("mpss: ipa55: SHARED_MEM_SIZE read: %#x\n", shared);
+	IPA55_STEP("map the local memory at 0x03f50000");
+	need(&ipa55_sram);
+	IPA55_STEP("read the local memory (the uC's words)");
+	offset = 8 * (shared >> 16);
+	size = 8 * (shared & 0xffff);
+	tell("mpss: ipa55: SHARED_MEM_SIZE %#x: the local memory at offset %#x, %#x bytes; uC words at +0x1000: %#x %#x %#x\n", shared,
+	    offset, size, rd(ipa55_sram.base + offset + 0x1000), rd(ipa55_sram.base + offset + 0x100c), rd(ipa55_sram.base + offset + 0x1014));
+	if (size == 0 || offset + end > 0xb000) {
+		printf("mpss: ipa55: the local memory is not as v5.5's layout needs (offset %#x + %#x): nothing set up\n", offset, end);
+		return;
+	}
+	ipa_mem_offset = offset;
+	if (ro) {
+		/* (13:35: read only, INIT_DRIVER with v4.11's values -> the modem asserted "num_indices >= rtng_tbl_max"; the v5.5
+		 * values are what this tests: INIT_DRIVER answered or not, nothing of ours written) */
+		ipa_v55 = true;
+		tell("mpss: ipa55: read only (mpss_ipa_ro=1): nothing written; INIT_DRIVER will carry v5.5's layout\n");
+		return;
+	}
+	/* (13:50: with all writes the phone reset once the modem used the IPA; read only, it did not) the two halves apart:
+	 * mpss_ipa_nomem=1 leaves the local memory alone, mpss_ipa_noregs=1 the registers */
+	if (option("mpss_ipa_nomem")) {
+		tell("mpss: ipa55: the local memory left alone (mpss_ipa_nomem=1)\n");
+	} else {
+		IPA55_STEP("zero the local memory and write the canaries");
+		/* (21:30) Android zeroes nothing (the tables get set by immediate commands); we clear from the filters (0x400) to the
+		 * end (0x4518), the uC's 0x0-0x400 left alone, and its descriptor RAM's first word 0 as Android writes it */
+		for (uint32_t at = 0x0400; at < end; at += 4) {
+			wr(ipa55_sram.base + offset + at, 0);
+		}
+		wr(ipa55_sram.base + offset + 0, 0);
+		for (unsigned r = 0; r < sizeof(canaried) / sizeof(canaried[0]); r++) {
+			wr(ipa55_sram.base + offset + canaried[r] - 4, 0xdeadbeef);
+			wr(ipa55_sram.base + offset + canaried[r] - 8, 0xdeadbeef);
+		}
+	}
+	if (option("mpss_ipa_noregs")) {
+		ipa_v55 = true;
+		tell("mpss: ipa55: the registers left alone (mpss_ipa_noregs=1)\n");
+		return;
+	}
+	IPA55_STEP("write the registers (proc ctx, route, resource groups, QSB, COMP_CFG)");
+	/*
+	 * (13:55: registers alone, memory untouched, still reset the phone) mpss_ipa_regmask=N picks which: 1 the processing
+	 * contexts' base, 2 the default route, 4 the resource groups, 8 QSB, 16 COMP_CFG, 32 idle, 64 the timers; default all (127)
+	 */
+	uint32_t mask = 127;
+
+	PE_parse_boot_argn("mpss_ipa_regmask", &mask, sizeof(mask));
+	tell("mpss: ipa55: registers written: mask %#x\n", mask);
+	if (mask & 1) {
+		wr(ipa55_regs.base + IPA55_LOCAL_PKT_PROC, offset + 0x0cc0);    /* the modem's processing contexts (Android 5.5: 0xcc0) */
+	}
+	if (mask & 2) {
+		/* the default route: pipe 16 (AP LAN RX), fragments to 16, header table 1, header retained */
+		/* (20:00) pipe 17 as Android (its live IPA_ROUTE 0x8001111: default 17, fragments 17, header table bit 27) */
+		wr(ipa55_regs.base + IPA55_ROUTE, 17u | 17u << 8 | 1u << 27);
+	}
+	for (unsigned t = 0; t < 5 && (mask & 4); t++) {  /* every register of the five source types and three destination types zeroed first */
+		for (unsigned p = 0; p < 4; p++) {
+			wr(ipa55_regs.base + IPA55_SRC_RSRC(t, p), 0);
+			if (t < 3) {
+				wr(ipa55_regs.base + IPA55_DST_RSRC(t, p), 0);
+			}
+		}
+	}
+	for (unsigned i = 0; i < sizeof(limits) / sizeof(limits[0]) && (mask & 4); i++) {
+		uint32_t value = limits[i].xmin | (uint32_t)limits[i].xmax << 8 | (uint32_t)limits[i].ymin << 16 | (uint32_t)limits[i].ymax << 24;
+
+		wr(ipa55_regs.base + (limits[i].dst ? IPA55_DST_RSRC(limits[i].type, limits[i].pair) : IPA55_SRC_RSRC(limits[i].type, limits[i].pair)),
+		    value);
+	}
+	/* QSB (ipa_qsb_data: DDR writes unlimited = 0, reads 12, beats 0); COMP_CFG GSI_MULTI_INORDER_RD/WR_DIS; idle after 256 */
+	if (mask & 8) {
+		wr(ipa55_regs.base + IPA55_QSB_MAX_WRITES, rd(ipa55_regs.base + IPA55_QSB_MAX_WRITES) & ~0xfu);
+		wr(ipa55_regs.base + IPA55_QSB_MAX_READS, (rd(ipa55_regs.base + IPA55_QSB_MAX_READS) & ~0x00ff000fu) | 12u);
+	}
+	if (mask & 16) {
+		wr(ipa55_regs.base + IPA55_COMP_CFG, rd(ipa55_regs.base + IPA55_COMP_CFG) | 1u << 7 | 1u << 8);
+	}
+	if (mask & 32) {
+		wr(ipa55_regs.base + IPA55_IDLE_INDICATION, 256);
+	}
+	/* the timers (ipa_qtime_config): the divider off; NAT timestamps (Linux's last write wins); pulse generators 100 us, 1 ms,
+	 * 10 ms, 10 ms (aggregation time limits count generator 0); the divider 192 (19.2 MHz -> 100 kHz), then on again */
+	if (mask & 64) {
+		wr(ipa55_regs.base + 0x4b0, 0);
+		wr(ipa55_regs.base + 0x4ac, 24u << 16);
+		wr(ipa55_regs.base + 0x4b4, 3u | 4u << 3 | 5u << 6 | 5u << 9);
+		wr(ipa55_regs.base + 0x4b0, 191);
+		wr(ipa55_regs.base + 0x4b0, 191u | 1u << 31);
+	}
+	settle();
+	ipa_v55 = true;
+	tell("mpss: ipa55: SET UP as Linux's v5.5: memory zeroed + canaries (offset %#x), proc ctx %#x, route %#x, src UL/DL pkt %#x, "
+	    "dst sectors %#x, QSB %#x/%#x, COMP_CFG %#x\n", offset, rd(ipa55_regs.base + IPA55_LOCAL_PKT_PROC), rd(ipa55_regs.base + IPA55_ROUTE),
+	    rd(ipa55_regs.base + IPA55_SRC_RSRC(0, 0)), rd(ipa55_regs.base + IPA55_DST_RSRC(0, 0)), rd(ipa55_regs.base + IPA55_QSB_MAX_WRITES),
+	    rd(ipa55_regs.base + IPA55_QSB_MAX_READS), rd(ipa55_regs.base + IPA55_COMP_CFG));
+}
+
+
+/*
  * The IPA reaches memory through the application processors' SMMU (dt of Linux: iommus 0x480 and
  * 0x482 of apps_smmu), where a stream nobody matches faults, and the hypervisor grants no bypass
  * (tried on 24 October: the S2CR stayed "fault"). So, as the Wi-Fi's radio has (hakios_wifi.c,
@@ -2040,6 +2331,8 @@ static uint32_t ipa_stream = IPA_STREAM_DEFAULT, ipa_stream_uc = IPA_STREAM_UC_D
 static uint64_t ipa_space_ddr = 0x80000000ull;  /* where DDR starts in the SoC's map (dt: memory): a gigabyte from here, as it is */
 #define IPA_IMEM_DEFAULT        0x14600000u   /* the 2 MB block that holds the SoC internal memory (dt: qcom,msm-imem) */
 static uint32_t ipa_imem = IPA_IMEM_DEFAULT;
+static bool ipa_space_wide;             /* (popsicle) the identity map over all of DDR up to 64 GB, not 8 GB */
+static bool ipa_space_narrow;           /* (modem_ipa_space_narrow=1) only SMEM, IMEM and the kernel's memory */
 static struct block apps_smmu = { "apps smmu", 0x15000000, 0x2000 };
 static struct block apps_smmu_second = { "apps smmu", 0, 0x1000 };
 static struct block apps_smmu_context = { "apps smmu, the IPA's context", 0, 0x1000 };
@@ -2104,16 +2397,173 @@ ipa_space_faults(const char *when)
 	wr(apps_smmu_context.base + SMMU_CB_FSR, SMMU_FSR_ALL);
 }
 
+/*
+ * (11-14, the resets with a running modem) the application SMMU's stream table as found: sCR0, and every valid stream
+ * match (SID/mask -> S2CR type and context; for a context its CBAR, whose low byte is the VMID of a stage-2 context).
+ * Read only. Which of the IPA's streams (0x4a0-0x4bf) someone else set up, and how.
+ */
+static void
+smmu_census(void)
+{
+	uint32_t idr0, matches, n = 0;
+	char line[360];
+	int at = 0;
+
+	need(&apps_smmu);
+	idr0 = rd(apps_smmu.base + SMMU_IDR0);
+	matches = idr0 & 0xff;
+	printf("mpss: smmu: sCR0 %#x (USFCFG %u, CLIENTPD %u), sGFSR %#x, IDR0 %#x: %u stream matches\n", rd(apps_smmu.base + SMMU_SCR0),
+	    (rd(apps_smmu.base + SMMU_SCR0) >> 10) & 1, rd(apps_smmu.base + SMMU_SCR0) & 1, rd(apps_smmu.base + SMMU_SGFSR), idr0, matches);
+	for (uint32_t i = 0; i < matches && i < 256; i++) {
+		uint32_t smr = rd(apps_smmu.base + SMMU_SMR(i)), s2cr = rd(apps_smmu.base + SMMU_S2CR(i)), type = (s2cr >> 16) & 3, cb = s2cr & 0xff;
+		uint32_t sid = smr & 0xffff, mask = (smr >> 16) & 0x7fff;
+		/* CBAR in the second page (GR1): only read with 4 KB pages, which our 0x2000 bytes of mapping cover */
+		uint32_t cbar = type == 0 && (rd(apps_smmu.base + SMMU_IDR1) >> 31) == 0 ? rd(apps_smmu.base + 0x1000 + SMMU_CBAR(cb)) : ~0u;
+
+		if ((smr & (1u << 31)) == 0) {
+			continue;
+		}
+		n++;
+		at += snprintf(line + at, sizeof(line) - at, " %u:%#x/%#x>%s%u(%#x)", i, sid, mask, type == 0 ? "cb" : type == 1 ? "BYP" : "FLT", cb, cbar);
+		if (at > 280) {
+			printf("mpss: smmu:%s\n", line);
+			at = 0;
+		}
+		if ((sid & ~mask & 0xffc0) == (0x4a0 & ~mask & 0xffc0) || (sid >= 0x480 && sid < 0x4c0)) {
+			printf("mpss: smmu: AN IPA-RANGE STREAM: match %u: SID %#x mask %#x, S2CR %#x (type %u, context %u), CBAR %#x\n", i, sid, mask,
+			    s2cr, type, cb, cbar);
+		}
+	}
+	if (at != 0) {
+		printf("mpss: smmu:%s\n", line);
+	}
+	printf("mpss: smmu: %u valid stream matches\n", n);
+}
+
+/*
+ * (15:40) the SMMU's global faults for `ms` milliseconds, every 10 ms: a line as soon as one is there (status, the stream
+ * in sGFSYNR1's low half), then cleared. Unmatched streams are faulted there (sCR0.USFCFG 1), not in a context.
+ */
+void hakios_mpss_smmu_watch(const char *when, unsigned ms);
+
+void
+hakios_mpss_smmu_watch(const char *when, unsigned ms)
+{
+	unsigned seen = 0;
+
+	need(&apps_smmu);
+	for (unsigned t = 0; t < ms; t += 10) {
+		uint32_t status = rd(apps_smmu.base + SMMU_SGFSR);
+
+		if (status != 0) {
+			uint32_t s0 = rd(apps_smmu.base + SMMU_SGFSYNR0), s1 = rd(apps_smmu.base + SMMU_SGFSYNR1);
+
+			if (seen++ < 8) {
+				tell("mpss: smmu: %s, +%u ms: A GLOBAL FAULT: sGFSR %#x, sGFSYNR0 %#x, sGFSYNR1 %#x (STREAM %#x), sGFAR %#x\n", when, t,
+				    status, s0, s1, s1 & 0xffff, rd(apps_smmu.base + 0x40));
+			}
+			wr(apps_smmu.base + SMMU_SGFSR, status);
+		}
+		if (t % 250 == 0) {
+			tell("mpss: smmu: %s: +%u ms, %u global faults so far\n", when, t, seen);
+		}
+		delay_for_interval(10, NSEC_PER_MSEC);
+	}
+	printf("mpss: smmu: %s: %u global faults in %u ms\n", when, seen, ms);
+}
+
+/*
+ * (15:55) the same, on a thread of its own for `seconds`: the SMMU's global faults and our context's every 10 ms (a line
+ * at once), and each second the IPA/GSI state (hakios.ipa.c) -- what the IPA did last before the phone went down while
+ * the modem booted with it (11-14 P: modem up, rmtfs served, tftp reads, then gone; no IPA QMI service yet).
+ */
+static uint32_t smmu_watch_seconds;
+
+static void
+smmu_watch_thread(__unused void *arg, __unused wait_result_t wr_)
+{
+	extern void hakios_ipa55_watch(const char *when);
+	unsigned seen = 0, seen_cb = 0;
+	char when[40];
+
+	for (uint32_t t = 0; t < smmu_watch_seconds * 1000; t += 10) {
+		uint32_t status = rd(apps_smmu.base + SMMU_SGFSR), cb = ipa_space.on ? rd(apps_smmu_context.base + SMMU_CB_FSR) : 0;
+
+		if (status != 0) {
+			if (seen++ < 16) {
+				uint32_t s1 = rd(apps_smmu.base + SMMU_SGFSYNR1);
+
+				tell("mpss: watch: +%u ms: A GLOBAL FAULT: sGFSR %#x, sGFSYNR0 %#x, sGFSYNR1 %#x (STREAM %#x), sGFAR %#x\n", t, status,
+				    rd(apps_smmu.base + SMMU_SGFSYNR0), s1, s1 & 0xffff, rd(apps_smmu.base + 0x40));
+			}
+			wr(apps_smmu.base + SMMU_SGFSR, status);
+		}
+		if ((cb & SMMU_FSR_ALL) != 0) {
+			if (seen_cb++ < 16) {
+				tell("mpss: watch: +%u ms: OUR CONTEXT FAULTED: FSR %#x, address %#llx, syndrome %#x\n", t, cb,
+				    (uint64_t)rd(apps_smmu_context.base + SMMU_CB_FAR + 4) << 32 | rd(apps_smmu_context.base + SMMU_CB_FAR),
+				    rd(apps_smmu_context.base + SMMU_CB_FSYNR0));
+			}
+			wr(apps_smmu_context.base + SMMU_CB_FSR, SMMU_FSR_ALL);
+		}
+		if (t % 1000 == 0) {
+			snprintf(when, sizeof(when), "watch +%u s (%u/%u faults)", t / 1000, seen, seen_cb);
+			hakios_ipa55_watch(when);
+		}
+		delay_for_interval(10, NSEC_PER_MSEC);
+	}
+	printf("mpss: watch: done after %u s: %u global faults, %u of our context\n", smmu_watch_seconds, seen, seen_cb);
+}
+
+void hakios_mpss_smmu_watch_start(unsigned seconds);
+
+void
+hakios_mpss_smmu_watch_start(unsigned seconds)
+{
+	thread_t thread;
+
+	need(&apps_smmu);
+	smmu_watch_seconds = seconds;
+	if (kernel_thread_start(smmu_watch_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+	}
+}
+
+void hakios_mpss_smmu_census(const char *when);
+
+void
+hakios_mpss_smmu_census(const char *when)
+{
+	printf("mpss: smmu: the stream table %s\n", when);
+	smmu_census();
+}
+
 static bool
 ipa_space_on(void)
 {
 	bool used[256] = { false };
-	uint32_t scr0, idr0, idr1, matches, contexts, sees = 1u << 31 | ipa_stream, sees_uc = 1u << 31 | ipa_stream_uc;
+	uint32_t scr0, idr0, idr1, matches, contexts, sees = 1u << 31 | ipa_stream, sees_uc = 1u << 31 | ipa_stream_uc, sid_mask = 0;
 	uint64_t *root, *ddr, *soc, ttbr;
 
 	if (ipa_space.on) {
 		return true;
 	}
+	/*
+	 * (15:40) modem_ipa_sid_mask=N: the AP stream's match ignores the SID bits in N (0x1f: 0x4a0-0x4bf all through our
+	 * context). The SMMU faults unmatched streams (sCR0.USFCFG 1) and nobody else maps the IPA's range, so any stream the
+	 * IPA uses for the modem's side was aborted. If the uC's stream is covered, its own match stays invalid (a stream
+	 * that two matches take is a fault too).
+	 */
+	PE_parse_boot_argn("modem_ipa_sid_mask", &sid_mask, sizeof(sid_mask));
+	if (sid_mask != 0) {
+		sees |= (sid_mask & 0x7fff) << 16;
+		if (((ipa_stream ^ ipa_stream_uc) & ~sid_mask & 0x7fff) == 0) {
+			sees_uc = 0;
+		}
+		printf("mpss: ipa: the IPA's streams %#x masked %#x through our context (the uC's match %s)\n", ipa_stream, sid_mask,
+		    sees_uc == 0 ? "left invalid: covered" : "as well");
+	}
+	smmu_census();
 	lck_mtx_lock(&hakios_smmu_lock);
 	need(&apps_smmu);
 	scr0 = rd(apps_smmu.base + SMMU_SCR0);
@@ -2170,15 +2620,46 @@ ipa_space_on(void)
 	ddr = (uint64_t *)(ipa_space.tables + 4096);
 	soc = (uint64_t *)(ipa_space.tables + 8192);
 	bzero(root, 3 * 4096);
-	for (unsigned i = 0; i < 512; i++) {
-		ddr[i] = (ipa_space_ddr + (uint64_t)i * 0x200000) | IPA_BLOCK;
+	/*
+	 * (16:10) modem_ipa_space_narrow=1: of the low gigabyte only SMEM (popsicle 0x81d00000, 2 MB: the IPA's item 497), and
+	 * of the rest only the kernel's own memory (from 0x8c0000000) -- what Android's IPA context reaches (its DMA pool, IMEM,
+	 * SMEM 497) -- so that a reach into a carve-out (the modem's, TrustZone's) faults here, visibly, instead of meeting the
+	 * memory protection, which resets the phone (11-14 P-R: gone with no SMMU fault, ~4 s into the modem's boot).
+	 */
+	{
+		uint32_t narrow = 0, smem_at = 0x81d00000u;
+
+		PE_parse_boot_argn("modem_ipa_space_narrow", &narrow, sizeof(narrow));
+		ipa_space_narrow = narrow == 1;         /* (narrow=2 keeps every gigabyte above the low one) */
+		if (narrow == 2) {
+			printf("mpss: ipa: the IPA's map: everything but the modem's memory (modem_ipa_space_narrow=2)\n");
+		}
+		for (unsigned i = 0; i < 512; i++) {
+			uint64_t at = ipa_space_ddr + (uint64_t)i * 0x200000;
+
+			/* (16:45) + the rmtfs buffer (0x9b500000, 4 MB): every narrow boot had TrustZone refuse to share it (S-V), every
+			 * wide one shared it (P-R) */
+			/*
+			 * (17:00) narrow=2: all of it but what the modem was given -- dsm_partition_1/2 (0x84a00000, 0x89f00000;
+			 * mpss_assign) and mpss_region (0x8aa00000-0x98200000), and the 2 MB block of the modem's dtb and the IPA's
+			 * firmware (0x99400000). narrow=1 made TrustZone refuse the rmtfs share every time (S-W; wide: X shared it).
+			 */
+			bool modem_owned = (at >= 0x84a00000ull && at < 0x98200000ull) || at == 0x99400000ull;
+
+			if (narrow == 2 ? !modem_owned : (!ipa_space_narrow || at == smem_at || (at >= 0x9b500000ull && at < 0x9b900000ull))) {
+				ddr[i] = at | IPA_BLOCK;
+			}
+		}
 	}
 	soc[(ipa_imem >> 21) & 0x1ff] = ipa_imem | IPA_BLOCK_DEVICE;
 	root[ipa_space_ddr >> 30] = kvtophys((vm_offset_t)ddr) | IPA_TABLE;
 	/* the rest of DDR (the phone has 6 or 8 GB from 0x80000000), as 1 GB blocks of the root: the data path's rings and
-	 * buffers (hakios_ipa.c) are wherever the kernel's memory is */
-	for (unsigned g = (ipa_space_ddr >> 30) + 1; g < (ipa_space_ddr >> 30) + 8; g++) {
-		root[g] = ((uint64_t)g << 30) | IPA_BLOCK;
+	 * buffers (ipa.c) are wherever the kernel's memory is */
+	/* (2026-11-14, popsicle: 16 GB, the kernel's own memory from 0x8c0000000) ipa_space_wide: every gigabyte up to 64 GB */
+	for (unsigned g = (ipa_space_ddr >> 30) + 1; g < (ipa_space_wide ? 64u : (unsigned)(ipa_space_ddr >> 30) + 8); g++) {
+		if (!ipa_space_narrow || ((uint64_t)g << 30) >= 0x8c0000000ull) {
+			root[g] = ((uint64_t)g << 30) | IPA_BLOCK;
+		}
 	}
 	root[ipa_imem >> 30] = kvtophys((vm_offset_t)soc) | IPA_TABLE;
 	FlushPoC_DcacheRegion(ipa_space.tables, 3 * 4096);
@@ -2234,6 +2715,39 @@ ipa_space_on(void)
 	tell("mpss: ipa: THE IPA'S STREAMS GO THROUGH CONTEXT %u OF THE SMMU, with our tables (match registers %u and %u)\n", ipa_space.context,
 	    ipa_space.match, ipa_space.match_uc);
 	return true;
+}
+
+/*
+ * (2026-11-14) popsicle's IPA streams through the application SMMU (0x15000000, as on the first phone): DT iommus of
+ * qcom,ipa@3e00000's cb nodes -- ipa-smmu-ap-cb 0x4a0, ipa-smmu-uc-cb 0x4a2. Without a context for them, the phone went
+ * down a few seconds after the modem came up with the IPA's firmware running (13:05, log lost). Called from hakios.adsp.c
+ * (mpss_ipa=1) before the IPA's firmware is started, as ipa_firmware_load() does for the first phone. The IMEM block
+ * 0x14600000 holds popsicle's IMEM too (DT additional-mapping 0x14683000).
+ */
+void hakios_mpss_ipa55_smmu(void);
+
+void
+hakios_mpss_ipa55_smmu(void)
+{
+	ipa_stream = 0x4a0;
+	ipa_stream_uc = 0x4a2;
+	ipa_space_wide = true;
+	PE_parse_boot_argn("modem_ipa_stream", &ipa_stream, sizeof(ipa_stream));
+	PE_parse_boot_argn("modem_ipa_stream_uc", &ipa_stream_uc, sizeof(ipa_stream_uc));
+	if (!ipa_space_on()) {
+		printf("mpss: ipa55: the IPA's SMMU context was NOT set up\n");
+		return;
+	}
+	ipa_space_faults("right after its context");
+}
+
+/* (2026-11-14) whether the SMMU refused the IPA anything since, for hakios.adsp.c's watch */
+void hakios_mpss_ipa55_faults(const char *when);
+
+void
+hakios_mpss_ipa55_faults(const char *when)
+{
+	ipa_space_faults(when);
 }
 
 static void
@@ -2800,8 +3314,19 @@ glink_peek(void *to, uint32_t offset, uint32_t count)
 {
 	uint32_t at = (smem_word(glink.descriptor + GLINK_THEIR_TAIL) + offset) % glink.theirs_size;
 
-	for (uint32_t i = 0; i < count; i++) {
-		((uint8_t *)to)[i] = smem[glink.theirs + (at + i) % glink.theirs_size];
+	/* (2026-12-14, heat) four bytes a load where aligned and not across the ring's end (see smem_peek()) */
+	for (uint32_t i = 0; i < count;) {
+		uint32_t pos = (at + i) % glink.theirs_size;
+
+		if (((glink.theirs + pos) & 3) == 0 && count - i >= 4 && pos + 4 <= glink.theirs_size) {
+			uint32_t word = *(const volatile uint32_t *)(const volatile void *)(smem + glink.theirs + pos);
+
+			memcpy((uint8_t *)to + i, &word, sizeof(word));
+			i += 4;
+		} else {
+			((uint8_t *)to)[i] = smem[glink.theirs + pos];
+			i++;
+		}
 	}
 }
 
@@ -2823,6 +3348,11 @@ glink_room(void)
 	return room < GLINK_RESERVE ? 0 : room - GLINK_RESERVE;
 }
 
+/* (2026-12-07) as the audio DSP's link (sm8850_dsp.c): every millisecond while busy, LINK_IDLE_US when quiet, woken by a sender */
+#define LINK_IDLE_ROUNDS        5       /* (heat3 had 100) */
+static uint32_t link_idle_us = 5000;
+static volatile uint32_t link_kick;
+
 static bool
 glink_put(const void *first, uint32_t first_length, const void *second, uint32_t second_length)
 {
@@ -2842,6 +3372,8 @@ glink_put(const void *first, uint32_t first_length, const void *second, uint32_t
 	settle();
 	wr(ipcc.base + IPCC_SEND, IPCC_MPSS << 16 | IPCC_GLINK);
 	glink.said++;
+	link_kick++;
+	thread_wakeup((event_t)&link_kick);
 	return true;
 }
 
@@ -3309,7 +3841,7 @@ struct hakios_qrtr_port {
 
 static LCK_MTX_DECLARE(qrtr_lock, &mpss_lock_group);    /* the tables below */
 static LCK_MTX_DECLARE(qrtr_calling, &mpss_lock_group); /* held by the link's thread around a callback */
-static struct hakios_qrtr_port qrtr_ports[16];
+static struct hakios_qrtr_port qrtr_ports[32];  /* (2026-11-17: 16 -> 32: with the IMS ports the 16 ran out and WMS got none) */
 static struct {
 	uint32_t service, instance, node, port;
 	bool there;
@@ -3322,7 +3854,8 @@ static thread_t link_thread_is;
 /* The name service's side: our servers, told of on hello and on lookup (the one there is: rmtfs, below). */
 static struct {
 	uint32_t service, instance, port;
-} our_servers[4];
+} our_servers[9];               /* (2026-11-17: + the IMS data service 0x302 and IMS RTP 0x28, "IMS" below; 12-10: + the
+                                 * modem's two diag sockets, modem_diag=1; sip5: + the audio DSP's state notifier) */
 static uint32_t rmtfs_requests, rmtfs_reads, rmtfs_writes, rmtfs_sectors_read, rmtfs_sectors_written, rmtfs_refused;
 static uint32_t tftp_requests, tftp_served, tftp_refused, servreg_requests;
 
@@ -3599,6 +4132,10 @@ qrtr_open(hakios_qrtr_receive_t receive, hakios_qrtr_server_t server, void *cont
 		}
 	}
 	lck_mtx_unlock(&qrtr_lock);
+	if (port == NULL) {
+		tell("mpss: qrtr: NO PORT LEFT (all %u in use): a client or service of ours does not start\n",
+		    (unsigned)(sizeof(qrtr_ports) / sizeof(qrtr_ports[0])));
+	}
 	return port;
 }
 
@@ -3674,12 +4211,36 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 	struct glink_packet *packet;
 	bool gave_up = false;
 
+	unsigned idle = 0;
+	uint32_t kicked = link_kick, rang;
+
 	bzero(&last, sizeof(last));
 	dsp_words(&last);
+	(void)PE_parse_boot_argn("link_idle_us", &link_idle_us, sizeof(link_idle_us));
 	while (link_wanted) {
-		sleep_us(1000);
+		/* (12-07) every millisecond while busy, every link_idle_us when quiet, woken by a sender either way */
+		if (idle < LINK_IDLE_ROUNDS || link_idle_us <= 1000 || link_kick != kicked) {
+			sleep_us(1000);
+		} else {
+			assert_wait_timeout((event_t)&link_kick, THREAD_UNINT, link_idle_us, NSEC_PER_USEC);
+			if (link_kick == kicked) {
+				(void)thread_block(THREAD_CONTINUE_NULL);
+			} else {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+			}
+		}
+		idle++;
+		if (link_kick != kicked) {
+			kicked = link_kick;
+			idle = 0;
+		}
+		rang = doorbell.glink + doorbell.smp2p;
 		doorbells();
+		if (doorbell.glink + doorbell.smp2p != rang) {
+			idle = 0;
+		}
 		if (dsp_words(&words) && memcmp(&words, &last, sizeof(words)) != 0) {
+			idle = 0;
 			last = words;
 			dsp_listen(&words);
 			if ((dsp_state(&words) & DSP_FATAL) && !gave_up) {
@@ -3702,6 +4263,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 			if (packet == NULL) {
 				break;
 			}
+			idle = 0;
 			lck_mtx_lock(&qrtr_calling);
 			qrtr_input(packet->data, packet->length);
 			lck_mtx_unlock(&qrtr_calling);
@@ -3784,7 +4346,9 @@ link_stop(void)
 #define RMTFS_VERSION           1
 #define RMTFS_INSTANCE          0
 #define RMTFS_SECTOR            512
-#define RMTFS_BUFFER_SIZE       0x280000u       /* dt: reg of qcom,rmtfs_sharedmem@0 */
+static uint32_t rmtfs_buffer_size = 0x280000u;  /* dt: reg of qcom,rmtfs_sharedmem@0 (popsicle: 0x400000) */
+#define RMTFS_BUFFER_SIZE       rmtfs_buffer_size
+static bool popsicle_attach;                    /* hakios_mpss_attach(): popsicle, booted by hakios.adsp.c */
 #define RMTFS_OPEN              1
 #define RMTFS_CLOSE             2
 #define RMTFS_RW_IOVEC          3
@@ -3822,6 +4386,57 @@ rmtfs_load(void)
 {
 	unsigned loaded = 0;
 
+	if (popsicle_attach) {
+		extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
+
+		for (unsigned f = 0; f < 4; f++) {
+			char name[24];
+			uint64_t size = 0, ours = 0;
+			const uint8_t *file;
+
+			snprintf(name, sizeof(name), "%s.img", rmtfs_files[f].partition);
+			file = hakios_image_file("fw", name, &size, NULL);
+			if (file == NULL) {
+				/* (popsicle 2026-11-27, rmtfs from the root too) root_apfs=: the system volume on the storage, not a RAM image */
+				file = root_file(name, &size);
+				ours = file != NULL ? size : 0;
+			}
+			if (file == NULL || size == 0 || size > (64u << 20)) {
+				if (ours != 0) {
+					void *copy = (void *)(uintptr_t)file;
+
+					kfree_data(copy, ours);
+				}
+				printf("mpss: %u: fw/%s: not there\n", step, name);
+				continue;
+			}
+			if (rmtfs_files[f].data == NULL || rmtfs_files[f].size != size) {
+				if (rmtfs_files[f].data != NULL) {
+					kfree_data(rmtfs_files[f].data, rmtfs_files[f].size);
+				}
+				rmtfs_files[f].data = kalloc_data(size, Z_WAITOK | Z_ZERO);
+				rmtfs_files[f].size = rmtfs_files[f].data == NULL ? 0 : size;
+			}
+			if (rmtfs_files[f].data == NULL) {
+				if (ours != 0) {
+					void *copy = (void *)(uintptr_t)file;
+
+					kfree_data(copy, ours);
+				}
+				continue;
+			}
+			memcpy(rmtfs_files[f].data, file, size);
+			if (ours != 0) {
+				void *copy = (void *)(uintptr_t)file;
+
+				kfree_data(copy, ours);
+			}
+			printf("mpss: %u: %s (%s): %llu bytes from fw/%s, kept in memory (nothing is written back)\n", step,
+			    rmtfs_files[f].partition, rmtfs_files[f].path, size, name);
+			loaded++;
+		}
+		return loaded;
+	}
 	for (unsigned f = 0; f < 4; f++) {
 		uint64_t size = 0;
 		int error = hakios_ufs_read_partition(rmtfs_files[f].partition, 0, NULL, 0, &size);
@@ -3869,7 +4484,16 @@ rmtfs_buffer_make(void)
 	if (rmtfs_window != NULL) {
 		return true;
 	}
-	rmtfs_buffer_pa = RMTFS_BUFFER_PA_DEFAULT;
+	rmtfs_buffer_pa = popsicle_attach ? 0x9b500000ull : RMTFS_BUFFER_PA_DEFAULT;    /* (popsicle: cdsp_region@9b500000) */
+	if (popsicle_attach) {          /* (12377) the loader's lowdma, 32 MB in, when it has room: never refused */
+		uint64_t low = 0;
+		uint32_t low_mb = 0;
+
+		if (PE_parse_boot_argn("lowdma", &low, sizeof(low)) && low != 0 && PE_parse_boot_argn("lowdma_mb", &low_mb, sizeof(low_mb)) &&
+		    low_mb >= 40) {
+			rmtfs_buffer_pa = ((low + 0x2000000ull) + 0xfffffull) & ~0xfffffull;   /* (1 MB aligned) */
+		}
+	}
 	PE_parse_boot_argn("modem_buffer", &rmtfs_buffer_pa, sizeof(rmtfs_buffer_pa));      /* (another region, to try) */
 	rmtfs_window = (volatile uint8_t *)ml_io_map_unmappable((vm_offset_t)rmtfs_buffer_pa, RMTFS_BUFFER_SIZE, VM_WIMG_WCOMB);
 	if (rmtfs_window == NULL) {
@@ -3950,6 +4574,38 @@ rmtfs_share(bool in)
 	    "read and write)" : "ask TrustZone to take the buffer back from the modem (assigned to HLOS alone)");
 	result = scm(in ? "to share the buffer with the modem" : "to take the buffer back", SCM_MP_ASSIGN, SCM_ASSIGN_ARGUMENTS, pa, 16,
 	    pa + 64, pa + 240, &answer);
+	/*
+	 * (2026-11-14) a boot that follows our own cold reset can find the buffer still shared by the one before (the
+	 * assignment outlives it): TrustZone then refuses HLOS alone as the source (-2, 0x56; logs/ipaG_2b.log) and the modem
+	 * dies at once ("rmts_api.c:1203: get_buffer on RMTS returned failure"). Asked once more with both owners as sources.
+	 */
+	/*
+	 * (16:25) TrustZone wants the current owners exactly. HyperOS shares this buffer with HLOS, MSS and NAV, and that
+	 * outlives a reboot into us; with modem_no_nav=1 the one retry offered HLOS+MSS only and was refused every time
+	 * (11-14 S, T: the modem dead at 7.5 s). Every plausible set of owners, in turn.
+	 */
+	{
+		static const uint32_t owners[][3] = {
+			{ VMID_HLOS, VMID_MSS_MSA, VMID_NAV }, { VMID_HLOS, VMID_MSS_MSA, 0 }, { VMID_MSS_MSA, VMID_NAV, 0 }, { VMID_MSS_MSA, 0, 0 },
+		};
+
+		for (unsigned o = 0; in && (result != 0 || answer != 0) && o < sizeof(owners) / sizeof(owners[0]); o++) {
+			sources = 0;
+			for (unsigned k = 0; k < 3 && owners[o][k] != 0; k++) {
+				page->sources[sources++] = owners[o][k];
+			}
+			printf("mpss: %u: refused (%d, %#llx): asked again with %u owner(s) as the sources (%#x %#x %#x)\n", step, result, answer,
+			    sources, owners[o][0], owners[o][1], owners[o][2]);
+			page->more[0] = sources * 4;
+			for (vm_offset_t line = memory; line < memory + PAGE_SIZE; line += 64) {
+				__asm__ volatile ("dc civac, %0" : : "r" (line));
+			}
+			settle();
+			answer = ~0ull;
+			result = scm("to share the buffer with the modem again", SCM_MP_ASSIGN, SCM_ASSIGN_ARGUMENTS, pa, 16, pa + 64, pa + 240,
+			    &answer);
+		}
+	}
 	kmem_free(kernel_map, memory, PAGE_SIZE);
 	if (result != 0 || answer != 0) {
 		printf("mpss: %u: TRUSTZONE DOES NOT %s: the call returns %d, its answer is %#llx\n", step, in ? "SHARE THE BUFFER" :
@@ -4213,6 +4869,14 @@ qrtr_announce_all(uint32_t node)
 
 static void tftp_receive(void *context, uint32_t node, uint32_t port, const void *data, size_t length);
 static void servreg_receive(void *context, uint32_t node, uint32_t port, const void *data, size_t length);
+static void ims_servers_start(void);
+static void ims_servers_stop(void);
+static void diag_servers_start(void);
+static void diag_servers_stop(void);
+static void ssctl_events_start(void);
+static void ssctl_events_stop(void);
+static void adsp_notifier_start(void);
+static void adsp_notifier_stop(void);
 static struct hakios_qrtr_port *tftp_port, *servreg_port;
 static bool ipa_qmi_start(void);
 static void ipa_qmi_stop(void);
@@ -4254,6 +4918,10 @@ rmtfs_start(void)
 			our_servers[3].port = ipa_host_port->number;
 		}
 	}
+	ims_servers_start();                    /* (2026-11-17: what the modem's IMS stack looks for on our side, "IMS" below) */
+	diag_servers_start();                   /* (2026-12-10: modem_diag=1, the SIP log, "diag" below) */
+	ssctl_events_start();                   /* (2026-12-10: the modem told the audio DSP is up, "ssctl" below) */
+	adsp_notifier_start();                  /* (2026-12-10 sip5: the audio DSP's state notifier stood in for, below) */
 	return true;
 }
 
@@ -4278,6 +4946,10 @@ rmtfs_stop(void)
 		servreg_port = NULL;
 	}
 	ipa_qmi_stop();
+	ims_servers_stop();
+	diag_servers_stop();
+	ssctl_events_stop();
+	adsp_notifier_stop();
 	tftp_stop_all();
 	for (unsigned f = 0; f < 4; f++) {
 		rmtfs_files[f].open = false;
@@ -4918,9 +5590,50 @@ servreg_load(void)
 			kfree_data(gone, size);
 		}
 	}
+	servreg_builtin();
 	printf("mpss: %u: the service registry: %u services of %u files\n", step, servreg_maps, (unsigned)(sizeof(files) / sizeof(files[0])));
 	for (unsigned i = 0; i < servreg_maps; i++) {
 		printf("mpss: %u:   %s at %s, instance %u\n", step, servreg_map[i].service, servreg_map[i].domain, servreg_map[i].instance);
+	}
+}
+
+/*
+ * (2026-12-10, sip5) Built in, as Linux's in-kernel pd-mapper (drivers/soc/qcom/qcom_pd_mapper.c, SM8550/8650 list:
+ * every domain also provides "tms/servreg"): the system image has no *.jsn, and none for the audio DSP at all, and on
+ * popsicle the modem is started without step 2 (no servreg_load()), so every question was answered "nowhere" -- among
+ * them "avs/audio" (asked once IMS is up, before any call): the suspect of every call ending "Internal Codec Failure".
+ * The instances are HyperOS's (qrtrls: 66 v1 inst 180 modem, 74 ADSP). Added where the files gave no such line; from
+ * servreg_load(), or on the modem's first question when that never ran. modem_no_pdmap=1: not added.
+ */
+static bool servreg_builtin_done;
+
+static void
+servreg_builtin(void)
+{
+	servreg_builtin_done = true;
+	if (!option("modem_no_pdmap")) {
+		static const struct { const char *service, *domain; uint32_t instance; } builtin[] = {
+			{ "tms/servreg", "msm/modem/root_pd", 180 }, { "gps/gps_service", "msm/modem/root_pd", 180 },
+			{ "tms/servreg", "msm/adsp/root_pd", 74 }, { "tms/servreg", "msm/adsp/audio_pd", 74 },
+			{ "avs/audio", "msm/adsp/audio_pd", 74 },
+		};
+		unsigned added = 0;
+
+		for (unsigned b = 0; b < sizeof(builtin) / sizeof(builtin[0]) && servreg_maps < sizeof(servreg_map) / sizeof(servreg_map[0]); b++) {
+			bool have = false;
+
+			for (unsigned i = 0; i < servreg_maps && !have; i++) {
+				have = strcmp(servreg_map[i].service, builtin[b].service) == 0 && strcmp(servreg_map[i].domain, builtin[b].domain) == 0;
+			}
+			if (!have) {
+				strlcpy(servreg_map[servreg_maps].service, builtin[b].service, sizeof(servreg_map[0].service));
+				strlcpy(servreg_map[servreg_maps].domain, builtin[b].domain, sizeof(servreg_map[0].domain));
+				servreg_map[servreg_maps].instance = builtin[b].instance;
+				servreg_maps++;
+				added++;
+			}
+		}
+		tell("mpss: servreg: %u of the built-in table added (as Linux's pd-mapper; avs/audio = msm/adsp/audio_pd)\n", added);
 	}
 }
 
@@ -4939,6 +5652,9 @@ servreg_receive(__unused void *context, uint32_t node, uint32_t port, const void
 	}
 	message = (uint16_t)(m[3] | m[4] << 8);
 	servreg_requests++;
+	if (!servreg_builtin_done) {
+		servreg_builtin();              /* (sip5: popsicle never ran servreg_load()) */
+	}
 	bzero(answer, sizeof(answer));
 	answer[0] = QMI_RESPONSE;
 	answer[1] = m[1];
@@ -5033,6 +5749,44 @@ static uint32_t ipa_modem_node, ipa_modem_port;         /* the modem's IPA servi
 static uint32_t ipa_register_node, ipa_register_port;   /* who asked for the indication */
 static bool ipa_indication_wanted, ipa_indication_sent, ipa_driver_ready, ipa_uc_ready;
 static uint16_t ipa_transaction;
+
+/*
+ * (2026-11-24, IMS) What HyperOS's IPA side sends the modem's IPA service besides INIT_DRIVER (imscap5, a modem restart):
+ *  - 0x4e {01: 1, 02: u32 6, 03: u32 0x1c, 04: u32 0x11} right after INIT_DRIVER (answered ok)
+ *  - INSTALL_FILTER_RULE_EX 0x37, the same 1039-byte rule list each time an IMS data connection comes up (68.7 s and 70.6 s,
+ *    with IMSA's "IMS PDN" indications): six rules -- IPv4 multicast, IPv6 link-local fe80::, site-local fec0::, multicast
+ *    ff00:: ... -- the IPv6 neighbour discovery / router advertisement traffic. Our IPv4-only data never needed them; the
+ *    IMS connection is IPv6, and its registration timed out (SIP 408) without them. modem_ipa_filters_off=1: neither.
+ */
+#include "ipa_filter_android.h"
+
+static void
+ipa_send_request(uint16_t message, const uint8_t *tlvs, size_t length, const char *what)
+{
+	static uint8_t packet[7 + sizeof(ipa_filter_ex_android)];
+
+	if (option("modem_ipa_filters_off") || ipa_client_port == NULL || ipa_modem_port == 0 || length > sizeof(packet) - 7) {
+		return;
+	}
+	ipa_transaction = (uint16_t)(ipa_transaction + 1 == 0 ? 1 : ipa_transaction + 1);
+	packet[0] = 0;
+	packet[1] = (uint8_t)ipa_transaction;
+	packet[2] = (uint8_t)(ipa_transaction >> 8);
+	packet[3] = (uint8_t)message;
+	packet[4] = (uint8_t)(message >> 8);
+	packet[5] = (uint8_t)length;
+	packet[6] = (uint8_t)(length >> 8);
+	memcpy(packet + 7, tlvs, length);
+	tell("mpss: ipa: %s (message %#x, %u bytes): %s\n", what, message, (unsigned)length,
+	    qrtr_send(ipa_client_port, ipa_modem_node, ipa_modem_port, packet, 7 + length) == 0 ? "sent" : "NOT SENT");
+}
+
+static void
+ipa_send_filters_ex(void)
+{
+	ipa_send_request(0x37, ipa_filter_ex_android, sizeof(ipa_filter_ex_android), "Android's filter rules (IPv6 link-local, "
+	    "multicast ...) for the IMS connection");
+}
 
 static unsigned
 qmi_put_u32(uint8_t *at, uint8_t type, uint32_t value)
@@ -5190,12 +5944,23 @@ ipa_client_receive(__unused void *context, uint32_t node, uint32_t port, const v
 	 * one sent before, to a service of the modem's that has gone and come back since, is not this one's)
 	 */
 	value = qmi_tlv(m, length, 2, &size);
+	if (((m[3] | m[4] << 8) == 0x37 || (m[3] | m[4] << 8) == 0x4e) && value != NULL && size == 4) {
+		tell("mpss: ipa: the modem answers %#x: result %u, error %u\n", m[3] | m[4] << 8, value[0] | value[1] << 8,
+		    value[2] | value[3] << 8);
+		return;
+	}
 	if ((m[3] | m[4] << 8) == IPA_QMI_INIT_DRIVER && (uint16_t)(m[1] | m[2] << 8) == ipa_transaction && value != NULL && size == 4) {
 		uint16_t result = (uint16_t)(value[0] | value[1] << 8), error = (uint16_t)(value[2] | value[3] << 8);
 
 		tell("mpss: ipa: the modem %s our INIT_DRIVER (result %u, error %u)\n", result == 0 ? "ACCEPTS" : "REFUSES", result, error);
 		ipa_driver_ready = result == 0;
 		ipa_init_complete();
+		if (result == 0) {
+			static const uint8_t android_4e[] = { 0x01, 1, 0, 1, 0x02, 4, 0, 6, 0, 0, 0, 0x03, 4, 0, 0x1c, 0, 0, 0,
+				0x04, 4, 0, 0x11, 0, 0, 0 };
+
+			ipa_send_request(0x4e, android_4e, sizeof(android_4e), "Android's 0x4e after INIT_DRIVER");
+		}
 	}
 }
 
@@ -5208,7 +5973,27 @@ ipa_init_driver(void)
 	uint32_t routes = 8;                    /* the route tables' entries the modem may use: indices 0..7 of 15 (Android's driver:
 	                                         * v4_modem_rt_index_hi 7; its log "num_indices 7"); modem_ipa_routes=N */
 	const uint32_t o = ipa_mem_offset;
+	/* (2026-11-14) the regions: v4.11's (Android's ipa_4_11_mem_part), or popsicle's v5.5 (Linux ipa_data-v5.5.c, ipa_qmi.c) */
+	/*
+	 * (11-14 21:30) v5.5 = ANDROID'S ipa_5_5_mem_part (dataipa ipa_utils.c), NOT mainline's (SM8550's) layout, which put
+	 * every region elsewhere (headers 0x1708, routes 0x1528.., modem 0x3898, proc ctx 0x1b40): the modem was told wrong
+	 * places for all of them. Filters (hash/not) v4 0x408/0x488, v6 0x508/0x588; routes v4 0x608/0x6a8, v6 0x748/0x7e8;
+	 * modem headers 0x888 (0x240); modem proc ctx 0xcc0 (0xb20); quota 0x19e8 (0x60); FnR stats 0x1e50; drop 0x2e50 (0x20);
+	 * the modem's region 0x2e78 (0xd48).
+	 */
+	const uint32_t hdr = ipa_v55 ? 0x0888 : 0x0688, hdr_size = 0x0240,
+	    v4_route = ipa_v55 ? 0x06a8 : 0x0508, v6_route = ipa_v55 ? 0x07e8 : 0x0608,
+	    v4_filter = ipa_v55 ? 0x0488 : 0x0308, v6_filter = ipa_v55 ? 0x0588 : 0x0408,
+	    modem = ipa_v55 ? 0x2e78 : 0x27d8, modem_size = ipa_v55 ? 0x0d48 : 0x0800,
+	    ctrl_endpoint = ipa_v55 ? 24 : 16,         /* (20:00) Android's APPS_WAN_CONS on 5.5 is 24, not mainline's 23 */
+	    proc = ipa_v55 ? 0x0cc0 : 0x0ad0, proc_size = ipa_v55 ? 0x0b20 : 0x0ac0,
+	    v4_hash_route = ipa_v55 ? 0x0608 : 0x0488, v6_hash_route = ipa_v55 ? 0x0748 : 0x0588,
+	    v4_hash_filter = ipa_v55 ? 0x0408 : 0x0288, v6_hash_filter = ipa_v55 ? 0x0508 : 0x0388,
+	    quota = ipa_v55 ? 0x19e8 : 0x1d00, quota_size = ipa_v55 ? 0x60 : 0x30;
 
+	if (ipa_v55) {
+		routes = 11;                    /* ipa_data-v5.5.c modem_route_count */
+	}
 	PE_parse_boot_argn("modem_ipa_routes", &routes, sizeof(routes));
 
 	ipa_transaction = (uint16_t)(ipa_transaction + 1 == 0 ? 1 : ipa_transaction + 1);
@@ -5218,13 +6003,20 @@ ipa_init_driver(void)
 	packet[3] = IPA_QMI_INIT_DRIVER;
 	packet[4] = 0;
 	at += qmi_put_u32(packet + at, 0x10, 3);                                /* platform: 3 = MSM Android (Android's log: "platform_type 3"; 1 is a data card) */
-	at += qmi_put_pair(packet + at, 0x11, o + 0x0688, o + 0x0688 + 0x0240 - 1); /* the modem's headers */
-	at += qmi_put_pair(packet + at, 0x12, o + 0x0508, routes - 1);          /* IPv4 routes */
-	at += qmi_put_pair(packet + at, 0x13, o + 0x0608, routes - 1);          /* IPv6 routes */
-	at += qmi_put_u32(packet + at, 0x14, o + 0x0308);                       /* IPv4 filters */
-	at += qmi_put_u32(packet + at, 0x15, o + 0x0408);                       /* IPv6 filters */
-	at += qmi_put_pair(packet + at, 0x16, o + 0x27d8, 0x800);               /* the modem's own region (Android: modem_ofst 0x27d8, 0x800) */
-	at += qmi_put_u32(packet + at, 0x17, 16);                               /* our endpoint for its control messages (AP_MODEM_RX) */
+	at += qmi_put_pair(packet + at, 0x11, o + hdr, o + hdr + hdr_size - 1); /* the modem's headers */
+	at += qmi_put_pair(packet + at, 0x12, o + v4_route, routes - 1);        /* IPv4 routes */
+	at += qmi_put_pair(packet + at, 0x13, o + v6_route, routes - 1);        /* IPv6 routes */
+	at += qmi_put_u32(packet + at, 0x14, o + v4_filter);                    /* IPv4 filters */
+	at += qmi_put_u32(packet + at, 0x15, o + v6_filter);                    /* IPv6 filters */
+	at += qmi_put_pair(packet + at, 0x16, o + modem, modem_size);           /* the modem's own region (v4.11 Android: 0x27d8, 0x800) */
+	/*
+	 * (14:25) modem_ipa_noctrl=1 leaves this out: every boot whose IPA could process reset the phone once the modem used it;
+	 * suspected: the modem sends its control messages to our endpoint 23 at once, whose GSI channel (1) this side has not set
+	 * up -- a transfer to a ring that is not there.
+	 */
+	if (!option("modem_ipa_noctrl")) {
+		at += qmi_put_u32(packet + at, 0x17, ctrl_endpoint);            /* our endpoint for its control messages (AP_MODEM_RX) */
+	}
 	{
 		/*
 		 * TLV 0x18 is "is_ssr_bootup" to Android's driver (skip_uc_load to Linux's): whether the modem is
@@ -5242,15 +6034,31 @@ ipa_init_driver(void)
 			packet[at++] = 1;
 		}
 	}
-	at += qmi_put_pair(packet + at, 0x19, o + 0x0ad0, o + 0x0ad0 + 0x0ac0 - 1); /* the modem's processing contexts (Android: 0xad0, 0xac0) */
-	at += qmi_put_pair(packet + at, 0x1b, o + 0x0488, routes - 1);          /* hashed IPv4 routes */
-	at += qmi_put_pair(packet + at, 0x1c, o + 0x0588, routes - 1);          /* hashed IPv6 routes */
-	at += qmi_put_u32(packet + at, 0x1d, o + 0x0288);                       /* hashed IPv4 filters */
-	at += qmi_put_u32(packet + at, 0x1e, o + 0x0388);                       /* hashed IPv6 filters */
-	at += qmi_put_u32(packet + at, 0x1f, o + 0x1d00);                       /* the modem's quota statistics (Android: stats_quota_q6 0x1d00, 0x30) */
-	at += qmi_put_u32(packet + at, 0x20, 0x30);
-	at += qmi_put_u32(packet + at, 0x21, o + 0x27b0);                       /* drop statistics (Android: stats_drop 0x27b0, 0x20) */
+	at += qmi_put_pair(packet + at, 0x19, o + proc, o + proc + proc_size - 1); /* the modem's processing contexts (v4.11: 0xad0, 0xac0) */
+	at += qmi_put_pair(packet + at, 0x1b, o + v4_hash_route, routes - 1);   /* hashed IPv4 routes */
+	at += qmi_put_pair(packet + at, 0x1c, o + v6_hash_route, routes - 1);   /* hashed IPv6 routes */
+	at += qmi_put_u32(packet + at, 0x1d, o + v4_hash_filter);               /* hashed IPv4 filters */
+	at += qmi_put_u32(packet + at, 0x1e, o + v6_hash_filter);               /* hashed IPv6 filters */
+	at += qmi_put_u32(packet + at, 0x1f, o + quota);                        /* the modem's quota statistics (v4.11: 0x1d00, 0x30) */
+	at += qmi_put_u32(packet + at, 0x20, quota_size);
+	at += qmi_put_u32(packet + at, 0x21, o + (ipa_v55 ? 0x2e50 : 0x27b0)); /* drop statistics (v4.11 Android: 0x27b0; v5.5 Android: 0x2e50), 0x20 */
 	at += qmi_put_u32(packet + at, 0x22, 0x20);
+	if (ipa_v55) {
+		/* 0x23: the FnR (filter) statistics: start 0x1e50, 191 * 16 bytes, the modem's indices 64..254 (Android ipa_qmi_service.c) */
+		packet[at++] = 0x23;
+		packet[at++] = 10;
+		packet[at++] = 0;
+		for (unsigned b = 0; b < 4; b++) {
+			packet[at++] = (uint8_t)(0x1e50u >> (8 * b));
+		}
+		for (unsigned b = 0; b < 4; b++) {
+			packet[at++] = (uint8_t)((191u * 16) >> (8 * b));
+		}
+		packet[at++] = 64;
+		packet[at++] = 64 + 191 - 1;
+		/* 0x24: smem_info: the size of the IPA's SMEM item 497 (DT qcom,ipa-q6-smem-size 0x19000), start 0 as Android's */
+		at += qmi_put_pair(packet + at, 0x24, 0, 0x19000);
+	}
 	packet[5] = (uint8_t)(at - 7);
 	packet[6] = (uint8_t)((at - 7) >> 8);
 	printf("mpss: ipa: about to ask the modem's IPA driver (node %u port %u) to initialize with the IPA's memory layout (%u bytes, "
@@ -5457,6 +6265,9 @@ step_qrtr(void)
 #define QMI_NAS                 3
 #define DMS_SET_OPERATING_MODE  0x002e
 #define DMS_GET_OPERATING_MODE  0x002d
+#define DMS_GET_REVISION        0x0023  /* (2026-12-15) the modem's firmware revision, for Settings' About */
+#define DMS_GET_IDS             0x0025  /* (2026-12-15) the IMEI (TLV 0x11), for Settings' About */
+#define DMS_BIND_SUBSCRIPTION   0x0054  /* (2026-12-15) a DMS client bound to subscription 2 (TLV 1: 32 bits, 1 primary, 2 secondary) */
 #define DMS_ONLINE              0
 
 static struct hakios_nas_client nas;
@@ -5469,9 +6280,14 @@ static uint16_t dms_transaction;
 static uint32_t dms_waited_message;      /* the message whose answer dms_set_mode() waits for */
 static int cellular_up, cellular_registered, cellular_bars, cellular_dbm, cellular_radio;
 static char cellular_operator[40];               /* "MCC MNC name" of the serving network; "" when none */
+static int cellular_mcc, cellular_mnc;          /* (2026-11-24) the serving network's code; 0 when none */
 static char cellular_ip[20], cellular_gateway[20], cellular_dns[44];  /* the data session's addresses; "" until it is up */
 static int cellular_data, cellular_mtu;         /* 1 once the data session is up */
 static uint32_t nas_polls, nas_changes;
+static void call_probe_again(void);    /* (2026-12-15) late_registration_ims */
+static bool ims_option(void);
+static volatile bool nas_boot_done;     /* step_nas's wait for the registration is over */
+static volatile bool voice_ims_registered;      /* (defined with the IMSA's code below) */
 
 SYSCTL_DECL(_kern_hakios);
 SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_up, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_up, 0,
@@ -5479,8 +6295,41 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_up, CTLFLAG_RD | CTLFLAG_LOCKED, &ce
 SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_registered, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_registered, 0,
     "registered with a network");
 SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_bars, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_bars, 0, "signal, 0 to 4 bars");
+/* (2026-12-15) the modem's firmware revision (QMI DMS 0x23, TLV 1), for Settings > General > About > Modem Firmware */
+static char cellular_fw[96];
+SYSCTL_STRING(_kern_hakios, OID_AUTO, cellular_fw, CTLFLAG_RD | CTLFLAG_LOCKED, cellular_fw, sizeof(cellular_fw),
+    "the modem's firmware revision as it gives it (DMS Get Device Revision); empty until read");
+/*
+ * (2026-12-15) Settings > General > About's Available SIMs and EID: the phone's IMEI, the active SIM's ICCID and the eUICC's
+ * EID, as the modem gives them. They identify the phone and its owner: readable by root and Settings (Preferences) only --
+ * not by apps -- and never written to the log.
+ */
+static char cellular_imei[24], cellular_imei2[24], cellular_iccid[24], cellular_eid[40];
+
+static int
+sysctl_cellular_ident SYSCTL_HANDLER_ARGS
+{
+	char who[32] = "";
+
+	proc_selfname(who, sizeof(who));
+	if (!kauth_cred_issuser(kauth_cred_get()) && strcmp(who, "Preferences") != 0) {
+		return EPERM;
+	}
+	return sysctl_handle_string(oidp, arg1, arg2, req);
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, cellular_imei, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, cellular_imei, sizeof(cellular_imei),
+    sysctl_cellular_ident, "A", "the IMEI (root and Settings only)");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, cellular_imei2, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, cellular_imei2, sizeof(cellular_imei2),
+    sysctl_cellular_ident, "A", "the second IMEI, of subscription 2 (root and Settings only)");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, cellular_iccid, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, cellular_iccid, sizeof(cellular_iccid),
+    sysctl_cellular_ident, "A", "the active SIM's ICCID (root and Settings only)");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, cellular_eid, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, cellular_eid, sizeof(cellular_eid),
+    sysctl_cellular_ident, "A", "the eSIM chip's EID (root and Settings only)");
 SYSCTL_STRING(_kern_hakios, OID_AUTO, cellular_operator, CTLFLAG_RD | CTLFLAG_LOCKED, cellular_operator, 0,
     "the serving network: its name as the modem gives it; empty when none");
+SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_mcc, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_mcc, 0,
+    "the serving network's MCC (0: not registered)");
+SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_mnc, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_mnc, 0, "the serving network's MNC");
 SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_data, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_data, 0, "1: the data session is up");
 SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_mtu, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_mtu, 0, "the data session's MTU");
 SYSCTL_STRING(_kern_hakios, OID_AUTO, cellular_ip, CTLFLAG_RD | CTLFLAG_LOCKED, cellular_ip, 0, "the data session's IPv4 address");
@@ -5489,6 +6338,69 @@ SYSCTL_STRING(_kern_hakios, OID_AUTO, cellular_dns, CTLFLAG_RD | CTLFLAG_LOCKED,
 SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_dbm, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_dbm, 0, "signal, dBm; 0: none read");
 SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_radio, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_radio, 0,
     "the radio (QMI NAS): 4 GSM, 5 UMTS, 8 LTE, 12 NR");
+
+/*
+ * (2026-12-15, a tester: airplane mode left the phone ringing, and the Cellular Data switch did not turn mobile data off)
+ * What iOS's two switches ask of the modem, set by components/cellular/cellular.m (SpringBoard, Settings):
+ * kern.hakios.cellular_mode, bit 0 = mobile data off, bit 1 = airplane mode. The modem's thread (nas_thread, below)
+ * carries it out -- never the writer, as DMS waits for the modem's answers:
+ *   airplane mode    the data session stopped, the modem put in low power (DMS 0x2e, mode 1: no calls, texts or data),
+ *                    the IMS connection let go; off again: the modem online, and the registration, the data session and
+ *                    IMS come back as after a late registration (nas_changed asks IMS again, the modem its IMS PDN)
+ *   mobile data off  the data session (WDS, mux 1) stopped and not started again until it is on; IMS keeps its own
+ *                    connection (its own WDS client, mux 2), so calls and texts go on
+ * 0 (nothing asked) is what the phone did before: nothing here acts then. Written by root, SpringBoard or Settings only.
+ */
+#define MODE_DATA_OFF           1
+#define MODE_AIRPLANE           2
+#define DMS_LOW_POWER           1
+static volatile int cellular_mode;              /* what iOS asks (bits above) */
+static volatile int cellular_mode_applied;      /* what the modem's thread has done: 0, MODE_DATA_OFF or MODE_AIRPLANE */
+static int sysctl_cellular_mode SYSCTL_HANDLER_ARGS;
+SYSCTL_PROC(_kern_hakios, OID_AUTO, cellular_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_cellular_mode, "I", "iOS's switches: bit 0 mobile data off, bit 1 airplane mode");
+SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_mode_applied, CTLFLAG_RD | CTLFLAG_LOCKED, (int *)&cellular_mode_applied, 0,
+    "what the modem was told: 0 normal, 1 mobile data off, 2 airplane mode (low power)");
+
+/* the mode the bits ask for: airplane mode over mobile data off */
+static int
+cellular_mode_effective(int bits)
+{
+	return (bits & MODE_AIRPLANE) ? MODE_AIRPLANE : (bits & MODE_DATA_OFF) ? MODE_DATA_OFF : 0;
+}
+
+static int
+sysctl_cellular_mode SYSCTL_HANDLER_ARGS
+{
+	int value = cellular_mode, error;
+	char who[32] = "";
+
+	error = sysctl_handle_int(oidp, &value, 0, req);
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (value < 0 || value > (MODE_DATA_OFF | MODE_AIRPLANE)) {
+		return EINVAL;
+	}
+	proc_selfname(who, sizeof(who));
+	if (!kauth_cred_issuser(kauth_cred_get()) && strcmp(who, "SpringBoard") != 0 && strcmp(who, "Preferences") != 0) {
+		tell("mpss: mode: %d asked by %s: REFUSED (root, SpringBoard or Settings only)\n", value, who);
+		return EPERM;
+	}
+	if (value != cellular_mode) {
+		tell("mpss: mode: %s asks for %d (mobile data %s, airplane mode %s); was %d\n", who, value,
+		    (value & MODE_DATA_OFF) ? "OFF" : "on", (value & MODE_AIRPLANE) ? "ON" : "off", cellular_mode);
+	}
+	cellular_mode = value;
+	return 0;
+}
+
+/* a data session may be started (or kept): nothing asks it off, and the modem's thread has done what was asked */
+static bool
+data_wanted(void)
+{
+	return cellular_mode_effective(cellular_mode) == 0 && cellular_mode_applied == 0;
+}
 
 static const char *
 radio_name(uint8_t radio)
@@ -5507,14 +6419,61 @@ nas_changed(__unused void *context, const struct hakios_nas_state *state)
 	nas_changes++;
 	cellular_registered = state->registered;
 	snprintf(cellular_operator, sizeof(cellular_operator), "%s", state->registered ? state->operator_name : "");
+	cellular_mcc = state->registered ? state->mcc : 0;
+	cellular_mnc = state->registered ? state->mnc : 0;
+	if (state->registered && state->operator_name[0] == 0 && state->mcc != 0) {
+		/*
+		 * (11-23) no name with the network (usual on LTE / NR). (2026-11-24, the user: detect it, don't write it in) the
+		 * name the MODEM gives for this network (Get PLMN Name: the SIM's service provider name or the network's own),
+		 * else "MCC MNC" -- 11-23's table of Swiss names is gone.
+		 */
+		if (state->plmn_name[0] != 0 && state->plmn_mcc == state->mcc && state->plmn_mnc == state->mnc) {
+			snprintf(cellular_operator, sizeof(cellular_operator), "%s", state->plmn_name);
+		} else {
+			snprintf(cellular_operator, sizeof(cellular_operator), "%u %02u", state->mcc, state->mnc);
+		}
+	}
 	cellular_bars = state->bars;
 	cellular_dbm = state->has_signal ? state->dbm : 0;
 	cellular_radio = state->has_signal ? state->radio_interface : 0;
 	wds_registered = state->registered;
 	wds_advance();          /* bind once, start the session once registered, retry if refused */
+	{
+		/*
+		 * (2026-12-15, late_registration_ims) IMS settings and the IMSA questions were sent only from the boot-time
+		 * step_nas loop, when the phone registered within its 90 s. On China Mobile registration can arrive minutes
+		 * after boot (weak signal: "-128 dBm, 0 bars" at 16:41, registered at 16:45 in the tester's run): the modem
+		 * never asked for the IMS data connection, "IMS settings sent" never appeared, IMS never came up and every
+		 * call ended "before the modem numbered it". Do it now, whenever the registration (re)appears.
+		 */
+		static bool was_registered;
+
+		/*
+		 * (only once step_nas's own wait is over: within it, the loop sends them itself at the registration, and the same
+		 * questions twice, or before the loop has opened what they go through, are not wanted on a phone where it worked)
+		 */
+		if (state->registered && !was_registered && nas_boot_done && !voice_ims_registered && ims_option()) {
+			call_probe_again();
+		}
+		was_registered = state->registered;
+	}
 	tell("mpss: nas: %s%s%s (%u-%u); signal %s%d dBm (%s): %u bars\n", state->registered ? "REGISTERED WITH A NETWORK" : "not registered",
 	    state->operator_name[0] ? ", network " : "", state->operator_name, state->mcc, state->mnc,
 	    state->has_signal ? "" : "none read, ", state->has_signal ? state->dbm : 0, radio_name(state->radio_interface), state->bars);
+}
+
+/*
+ * (2026-12-06) what NAS says now, for cell.c's line every ten seconds: the loader's log keeps its start and its end, and a
+ * registration that changed in between was lost with the middle (owner: no bars, "No SIM", no data after Wi-Fi off).
+ */
+void hakios_cell_nas_summary(char *out, size_t size);
+void
+hakios_cell_nas_summary(char *out, size_t size)
+{
+	snprintf(out, size, "NAS %s%s, %s %d dBm, %d bars, network \"%s\", %u changes, asked %u answered %u, data session %s",
+	    nas_opened ? "" : "(closed) ", nas.connected ? (cellular_registered ? "registered" : "NOT REGISTERED") : "NOT THERE",
+	    radio_name((uint8_t)cellular_radio), cellular_dbm, cellular_bars, cellular_operator, nas_changes, nas_polls, nas.answers,
+	    wds_registered ? "allowed" : "not allowed");
 }
 
 /* A datagram for our DMS port: the answer to our one question. From the link's thread. */
@@ -5537,6 +6496,52 @@ dms_receive(__unused void *context, __unused uint32_t node, __unused uint32_t po
 		at += 3 + size;
 	}
 	printf("mpss: dms: < message %#x, transaction %u: result %u, error %u\n", m[3] | m[4] << 8, m[1] | m[2] << 8, result, error);
+	if ((m[3] | m[4] << 8) == DMS_GET_IDS && result == 0) {
+		/* TLV 0x11: the IMEI, digits without an end (not logged: only how many) */
+		for (size_t at = 7; at + 3 <= length;) {
+			uint16_t size = (uint16_t)(m[at + 1] | m[at + 2] << 8);
+
+			if (at + 3 + size > length) {
+				break;
+			}
+			if (m[at] == 0x11 && size >= 1) {
+				size_t k = 0;
+
+				for (size_t i = 0; i < size && k < sizeof(cellular_imei) - 1; i++) {
+					if (m[at + 3 + i] >= '0' && m[at + 3 + i] <= '9') {
+						cellular_imei[k++] = (char)m[at + 3 + i];
+					}
+				}
+				cellular_imei[k] = 0;
+				tell("mpss: dms: the IMEI is known (%u digits)\n", (unsigned)k);
+			}
+			at += 3 + size;
+		}
+	}
+	if ((m[3] | m[4] << 8) == DMS_GET_REVISION && result == 0) {
+		/* TLV 1: the revision, characters without an end */
+		for (size_t at = 7; at + 3 <= length;) {
+			uint16_t size = (uint16_t)(m[at + 1] | m[at + 2] << 8);
+
+			if (at + 3 + size > length) {
+				break;
+			}
+			if (m[at] == 1 && size >= 1) {
+				size_t n = size < sizeof(cellular_fw) - 1 ? size : sizeof(cellular_fw) - 1, k = 0;
+
+				for (size_t i = 0; i < n; i++) {
+					uint8_t c = m[at + 3 + i];
+
+					if (c >= 0x20 && c < 0x7f) {
+						cellular_fw[k++] = (char)c;
+					}
+				}
+				cellular_fw[k] = 0;
+				tell("mpss: dms: the modem's firmware revision: %s\n", cellular_fw);
+			}
+			at += 3 + size;
+		}
+	}
 	if ((m[3] | m[4] << 8) == DMS_GET_OPERATING_MODE) {
 		/* the mode (TLV 1: 0 online, 1 low power, 3 offline, 6 persistent low power, 7 mode-only low power), why offline (TLV 0x10,
 		 * bits: host image, PRI image, PRI version, memory full), and whether the hardware restricts it (TLV 0x11) */
@@ -5586,6 +6591,141 @@ dms_server(__unused void *context, bool arrived, uint32_t service, __unused uint
 		dms_port_number = port;
 	} else if (node == dms_node && port == dms_port_number) {
 		dms_node = dms_port_number = 0;
+	}
+}
+
+/*
+ * (2026-12-15) the second IMEI: a DMS client of its own (dms2), bound to subscription 2, asked for its IDs (TLV 0x11), then
+ * closed. The main DMS client (the operating mode) is never bound. Six tries at most.
+ */
+static struct hakios_qrtr_port *dms2_port;
+static uint32_t dms2_node, dms2_port_number;
+static volatile int dms2_step;          /* 0 not open, 1 bind asked, 2 bound: IDs asked, 3 done */
+
+static void
+dms2_receive(__unused void *context, __unused uint32_t node, __unused uint32_t port, const void *data, size_t length)
+{
+	const uint8_t *m = data;
+	uint32_t result = ~0u, error = ~0u;
+	uint16_t size = 0;
+	const uint8_t *v;
+
+	if (length < 7 || m[0] != 2) {
+		return;
+	}
+	if ((v = qmi_tlv(m, length, 2, &size)) != NULL && size >= 4) {
+		result = (uint32_t)(v[0] | v[1] << 8);
+		error = (uint32_t)(v[2] | v[3] << 8);
+	}
+	if ((m[3] | m[4] << 8) == DMS_BIND_SUBSCRIPTION) {
+		tell("mpss: dms2: bound to subscription 2: result %u, error %u\n", result, error);
+		dms2_step = result == 0 ? 2 : 3;
+	} else if ((m[3] | m[4] << 8) == DMS_GET_IDS) {
+		if (result == 0 && (v = qmi_tlv(m, length, 0x11, &size)) != NULL) {
+			size_t k = 0;
+
+			for (size_t i = 0; i < size && k < sizeof(cellular_imei2) - 1; i++) {
+				if (v[i] >= '0' && v[i] <= '9') {
+					cellular_imei2[k++] = (char)v[i];
+				}
+			}
+			cellular_imei2[k] = 0;
+		}
+		tell("mpss: dms2: the second IMEI is %s (result %u, error %u)\n",
+		    cellular_imei2[0] == 0 ? "NOT GIVEN" : strcmp(cellular_imei2, cellular_imei) == 0 ? "THE SAME as the first (not kept)" : "known",
+		    result, error);
+		if (strcmp(cellular_imei2, cellular_imei) == 0) {
+			cellular_imei2[0] = 0;
+		}
+		dms2_step = 3;
+	}
+}
+
+static void
+dms2_server(__unused void *context, bool arrived, uint32_t service, __unused uint32_t version, __unused uint32_t instance,
+    uint32_t node, uint32_t port)
+{
+	if (service != QMI_DMS) {
+		return;
+	}
+	if (arrived) {
+		dms2_node = node;
+		dms2_port_number = port;
+	} else if (node == dms2_node && port == dms2_port_number) {
+		dms2_node = dms2_port_number = 0;
+	}
+}
+
+static void
+dms_ask_imei2(void)
+{
+	static uint64_t asked_at;
+	static unsigned tries;
+	uint64_t now = now_us();
+
+	if (cellular_imei[0] == 0 || tries >= 6 || (asked_at != 0 && now - asked_at < 10000000ull)) {
+		return;
+	}
+	if (dms2_step == 3) {
+		if (dms2_port != NULL) {
+			qrtr_close(dms2_port);
+			dms2_port = NULL;
+			dms2_node = dms2_port_number = 0;
+		}
+		return;
+	}
+	if (dms2_port == NULL) {
+		dms2_port = qrtr_open(dms2_receive, dms2_server, NULL);
+		if (dms2_port == NULL || qrtr_lookup(dms2_port, QMI_DMS, 0, 0) != 0) {
+			tries = 6;
+			tell("mpss: dms2: no port for the second IMEI\n");
+			return;
+		}
+		return;         /* (the service's address comes to dms2_server(); asked at the next turn) */
+	}
+	if (dms2_port_number == 0) {
+		return;
+	}
+	asked_at = now;
+	tries++;
+	if (dms2_step < 2) {
+		uint8_t bind[14] = { 0, 0x61, 0, DMS_BIND_SUBSCRIPTION & 0xff, DMS_BIND_SUBSCRIPTION >> 8, 7, 0, 1, 4, 0, 2, 0, 0, 0 };
+
+		dms2_step = 1;
+		(void)qrtr_send(dms2_port, dms2_node, dms2_port_number, bind, sizeof(bind));
+	} else {
+		uint8_t ids[7] = { 0, 0x62, 0, DMS_GET_IDS & 0xff, DMS_GET_IDS >> 8, 0, 0 };
+
+		(void)qrtr_send(dms2_port, dms2_node, dms2_port_number, ids, sizeof(ids));
+	}
+}
+
+/* (2026-12-15) the firmware revision asked (no wait: dms_receive() keeps it); again every 10 s until it is known */
+static void
+dms_ask_revision(void)
+{
+	static uint64_t asked_at;
+	uint8_t question[7] = { 0, 0, 0, DMS_GET_REVISION & 0xff, DMS_GET_REVISION >> 8, 0, 0 };
+	uint64_t now = now_us();
+
+	if ((cellular_fw[0] != 0 && cellular_imei[0] != 0) || dms_port == NULL || dms_port_number == 0 ||
+	    (asked_at != 0 && now - asked_at < 10000000ull)) {
+		return;
+	}
+	asked_at = now;
+	if (cellular_fw[0] == 0) {
+		dms_transaction = (uint16_t)(dms_transaction + 1 == 0 ? 1 : dms_transaction + 1);
+		question[1] = (uint8_t)dms_transaction;
+		question[2] = (uint8_t)(dms_transaction >> 8);
+		(void)qrtr_send(dms_port, dms_node, dms_port_number, question, sizeof(question));
+	}
+	if (cellular_imei[0] == 0) {
+		uint8_t ids[7] = { 0, 0, 0, DMS_GET_IDS & 0xff, DMS_GET_IDS >> 8, 0, 0 };
+
+		dms_transaction = (uint16_t)(dms_transaction + 1 == 0 ? 1 : dms_transaction + 1);
+		ids[1] = (uint8_t)dms_transaction;
+		ids[2] = (uint8_t)(dms_transaction >> 8);
+		(void)qrtr_send(dms_port, dms_node, dms_port_number, ids, sizeof(ids));
 	}
 }
 
@@ -5673,6 +6813,7 @@ dms_online(void)
 static bool keep;                       /* (defined below: the DSP and the link stay up with modem=1) */
 #define QMI_WDS                 0x01
 #define WDS_START_NETWORK_INTERFACE 0x0020
+#define WDS_STOP_NETWORK_INTERFACE 0x0021
 #define WDS_GET_CURRENT_SETTINGS 0x002d
 #define WDS_BIND_MUX_DATA_PORT  0x00a2
 #define WDS_SET_IP_FAMILY       0x004d
@@ -5692,6 +6833,7 @@ static volatile bool wds_bind_sent, wds_start_pending;
 static uint64_t wds_last_try;           /* when the bind or the session was last sent, for the retry */
 static uint32_t wds_handle;
 static void wds_send_start(void);
+static void data_session_stop(const char *why);
 
 /*
  * Before the session, the modem is told where its data goes and how it is framed, in the order
@@ -5864,6 +7006,13 @@ wds_receive(__unused void *context, __unused uint32_t node, __unused uint32_t po
 					    0x10, 0xa3, 0, 0 };      /* DNS, the address, the gateway, the MTU, the IP family */
 
 			wds_handle = (uint32_t)(v[0] | v[1] << 8 | v[2] << 16 | v[3] << 24);
+			if (!data_wanted()) {
+				/* (2026-12-15) mobile data was turned off (or airplane mode on) while the start was on its way */
+				tell("mpss: wds: the data session started (handle %#x) after mobile data was turned off: stopped again\n",
+				    wds_handle);
+				data_session_stop("started late");
+				return;
+			}
 			tell("mpss: wds: THE DATA SESSION IS STARTED (handle %#x); its settings asked for\n", wds_handle);
 			qrtr_send(wds_port, wds_node, wds_port_number, ask, sizeof(ask));
 		} else {
@@ -5898,6 +7047,15 @@ wds_receive(__unused void *context, __unused uint32_t node, __unused uint32_t po
 			error = (uint32_t)(v[2] | v[3] << 8);
 		}
 		tell("mpss: wds: the IP family (IPv4) %s (result %u, error %u)\n", result == 0 ? "is set" : "is not set", result, error);
+	} else if (m[0] == 2 && message == WDS_STOP_NETWORK_INTERFACE) {
+		uint32_t result = ~0u, error = ~0u;
+
+		if ((v = qmi_tlv(m, length, 2, &size)) != NULL && size >= 4) {
+			result = (uint32_t)(v[0] | v[1] << 8);
+			error = (uint32_t)(v[2] | v[3] << 8);
+		}
+		tell("mpss: wds: the modem %s the data session's stop (result %u, error %u)\n", result == 0 ? "takes" : "REFUSES", result,
+		    error);
 	} else if (m[0] == 2 && message == WDS_GET_CURRENT_SETTINGS) {
 		uint32_t ip = 0, gw = 0, mask = 0, dns1 = 0, dns2 = 0, mtu = 0;
 		char a[20], g[20], d1[20], d2[20], mk[20];
@@ -5913,6 +7071,11 @@ wds_receive(__unused void *context, __unused uint32_t node, __unused uint32_t po
 		ip4_string(mk, sizeof(mk), mask);
 		ip4_string(d1, sizeof(d1), dns1);
 		ip4_string(d2, sizeof(d2), dns2);
+		if (ip != 0 && !data_wanted()) {
+			/* (2026-12-15) the settings of a session stopped since (mobile data off, airplane mode): not used */
+			tell("mpss: wds: the data session's settings came after mobile data was turned off: not used (address %s)\n", a);
+			return;
+		}
 		if (ip != 0) {
 			snprintf(cellular_ip, sizeof(cellular_ip), "%s", a);
 			snprintf(cellular_gateway, sizeof(cellular_gateway), "%s", g);
@@ -6009,6 +7172,23 @@ wds_advance(void)
 		return;
 	}
 	/* start the session only once registered, and retry while it is refused */
+	/*
+	 * (2026-11-14, popsicle IPA v5.5) not before the modem's IPA driver has taken INIT_DRIVER: started earlier, the modem
+	 * asserted "ipa_sio.c:3776: ipa_ipfltr.init_done == TRUE failed: Init message from A7 not yet received, failing SIO
+	 * config" (logs/ipaB_last.log).
+	 */
+	if (ipa_v55 && !ipa_driver_ready) {
+		static bool said;
+
+		if (wds_registered && !said) {
+			said = true;
+			printf("mpss: wds: registered; the session waits for the modem's IPA driver to take INIT_DRIVER\n");
+		}
+		return;
+	}
+	if (!data_wanted()) {
+		return;                 /* (2026-12-15) mobile data off or airplane mode (kern.hakios.cellular_mode) */
+	}
 	if (wds_registered && !wds_start_pending && now_us() - wds_last_try >= WDS_RETRY_US) {
 		if (__atomic_exchange_n(&wds_start_pending, true, __ATOMIC_SEQ_CST)) {
 			return;                 /* (the other thread is starting it) */
@@ -6072,6 +7252,35 @@ wds_close(void)
 }
 
 /*
+ * (2026-12-15) The data session stopped (WDS Stop Network Interface on its handle) and en1 taken down, the WDS client and its
+ * bind kept: wds_advance() starts a session again once data_wanted() says so (after WDS_RETRY_US). Also for a session not
+ * (or no longer) up, so a start on its way is not left half done. From the modem's thread, or the link's for a late start.
+ */
+static void
+data_session_stop(const char *why)
+{
+	uint32_t handle = wds_handle;
+	bool was_up = cellular_data != 0 || wds_up;
+
+	if (handle != 0 && wds_port != NULL && wds_port_number != 0) {
+		uint8_t stop[7 + 7] = { 0, 0x47, 0, WDS_STOP_NETWORK_INTERFACE & 0xff, WDS_STOP_NETWORK_INTERFACE >> 8, 7, 0,
+			0x01, 4, 0, (uint8_t)handle, (uint8_t)(handle >> 8), (uint8_t)(handle >> 16), (uint8_t)(handle >> 24) };
+
+		qrtr_send(wds_port, wds_node, wds_port_number, stop, sizeof(stop));
+	}
+	wds_handle = 0;
+	wds_up = false;
+	wds_start_pending = false;
+	wds_last_try = now_us();
+	if (cellular_data) {
+		hakios_cell_session(false, 0, 0, 0, 0, 0, 0);
+	}
+	cellular_data = 0;
+	cellular_ip[0] = cellular_gateway[0] = cellular_dns[0] = 0;
+	tell("mpss: mode: THE DATA SESSION IS STOPPED (%s; it was %s, handle %#x)\n", why, was_up ? "up" : "not up", handle);
+}
+
+/*
  * ---- the SIM and the network selection, looked at once the modem is online ----
  *
  * Online (cycle 29, 24 October) the modem reported no registration and no search: "registration 0,
@@ -6085,6 +7294,7 @@ wds_close(void)
 #define UIM_GET_CARD_STATUS     0x002f
 #define UIM_SWITCH_SLOT         0x0046
 #define UIM_CHANGE_PROVISIONING_SESSION 0x0038
+#define UIM_GET_SLOT_STATUS     0x0047  /* (2026-12-15) the ICCID and the EID, for Settings' About */
 static volatile uint32_t sim_slot_ready;        /* the physical slot whose card is READY, found by uim_receive(); 0: none yet */
 static volatile bool sim_slot_switched, sim_provisioned, sim_register_again;
 #define NAS_INITIATE_NETWORK_REGISTER 0x0022
@@ -6115,6 +7325,84 @@ probe_dump(const char *who, const uint8_t *m, size_t length)
 	printf("%s\n", length > 64 ? " ..." : "");
 }
 
+/*
+ * (2026-12-15) n BCD bytes as digits: the ICCID's way (low nibble first) or the other; the one that starts with 89 (every ICCID
+ * and every EID does), 0xf ends it
+ */
+static void
+bcd_digits(const uint8_t *b, size_t n, char *out, size_t size)
+{
+	for (int order = 0; order < 2; order++) {
+		size_t k = 0;
+
+		for (size_t i = 0; i < n && k + 1 < size; i++) {
+			uint8_t d[2] = { (uint8_t)(order == 0 ? b[i] & 0xf : b[i] >> 4), (uint8_t)(order == 0 ? b[i] >> 4 : b[i] & 0xf) };
+
+			for (int j = 0; j < 2 && k + 1 < size; j++) {
+				if (d[j] > 9) {
+					goto done;
+				}
+				out[k++] = (char)('0' + d[j]);
+			}
+		}
+done:
+		out[k] = 0;
+		if (k >= 2 && out[0] == '8' && out[1] == '9') {
+			return;
+		}
+	}
+	out[0] = 0;
+}
+
+/*
+ * (2026-12-15) UIM Get Slot Status: TLV 0x10 per physical slot: the card's state (32 bits: 0 unknown, 1 absent, 2 present), the
+ * slot's (32 bits: 0 inactive, 1 active), the logical slot, the ICCID (a length, then BCD); TLV 0x12 per slot: the EID (a length,
+ * then BCD), for an eUICC. The ICCID of the active slot with a card, the first EID. Only whether they are known is logged.
+ */
+static void
+uim_slot_status(const uint8_t *m, size_t length)
+{
+	uint16_t size = 0;
+	const uint8_t *v;
+	if ((v = qmi_tlv(m, length, 0x10, &size)) != NULL && size >= 1) {
+		unsigned at = 1;
+
+		for (unsigned slot = 0; slot < v[0] && at + 10 <= size; slot++) {
+			uint32_t card = (uint32_t)(v[at] | v[at + 1] << 8 | v[at + 2] << 16 | (uint32_t)v[at + 3] << 24);
+			uint32_t state = (uint32_t)(v[at + 4] | v[at + 5] << 8 | v[at + 6] << 16 | (uint32_t)v[at + 7] << 24);
+			unsigned n = v[at + 9];
+
+			if (at + 10 + n > size) {
+				break;
+			}
+			if (card == 2 && state == 1 && n > 0 && cellular_iccid[0] == 0) {
+				bcd_digits(v + at + 10, n, cellular_iccid, sizeof(cellular_iccid));
+				tell("mpss: uim: the SIM's ICCID is %s (physical slot %u)\n", cellular_iccid[0] ? "known" : "NOT READABLE", slot + 1);
+			}
+			at += 10 + n;
+		}
+	}
+	if ((v = qmi_tlv(m, length, 0x12, &size)) != NULL && size >= 1) {
+		unsigned at = 1;
+
+		for (unsigned slot = 0; slot < v[0] && at + 1 <= size; slot++) {
+			unsigned n = v[at];
+
+			if (at + 1 + n > size) {
+				break;
+			}
+			if (n > 0 && cellular_eid[0] == 0) {
+				bcd_digits(v + at + 1, n, cellular_eid, sizeof(cellular_eid));
+				tell("mpss: uim: the eSIM's EID is %s (physical slot %u)\n", cellular_eid[0] ? "known" : "NOT READABLE", slot + 1);
+			}
+			at += 1 + n;
+		}
+	}
+	if (cellular_eid[0] == 0) {
+		tell("mpss: uim: slot status answered: %s EID\n", qmi_tlv(m, length, 0x12, &size) != NULL ? "no readable" : "no");
+	}
+}
+
 static void
 uim_receive(__unused void *context, __unused uint32_t node, __unused uint32_t port, const void *data, size_t length)
 {
@@ -6123,6 +7411,10 @@ uim_receive(__unused void *context, __unused uint32_t node, __unused uint32_t po
 	const uint8_t *v;
 
 	if (length < 7) {
+		return;
+	}
+	if ((m[3] | m[4] << 8) == UIM_GET_SLOT_STATUS) {
+		uim_slot_status(m, length);     /* (not dumped: it holds the ICCID and the EID) */
 		return;
 	}
 	probe_dump("uim", m, length);
@@ -6325,6 +7617,24 @@ sim_probe_open(void)
 	}
 }
 
+/* (2026-12-15) the slot status asked (the ICCID and the EID: uim_slot_status()), every 10 s until the ICCID is known, 6 times at most */
+static void
+uim_ask_slots(void)
+{
+	static uint64_t asked_at;
+	static unsigned asked;
+	uint8_t question[7] = { 0, 0x47, 0, UIM_GET_SLOT_STATUS & 0xff, UIM_GET_SLOT_STATUS >> 8, 0, 0 };
+	uint64_t now = now_us();
+
+	if (cellular_iccid[0] != 0 || asked >= 6 || uim_port == NULL || uim_port_number == 0 ||
+	    (asked_at != 0 && now - asked_at < 10000000ull)) {
+		return;
+	}
+	asked_at = now;
+	asked++;
+	(void)qrtr_send(uim_port, uim_node, uim_port_number, question, sizeof(question));
+}
+
 /* The three questions, sent; the answers come to uim_receive() and nas2_receive(). */
 static void
 sim_probe(void)
@@ -6363,6 +7673,2979 @@ sim_probe_close(void)
 	sim_slot_switched = sim_provisioned = sim_register_again = false;
 }
 
+/*
+ * ---- text messages (WMS, QMI service 5), 2026-11-17: received messages read and logged ----
+ *
+ * When the modem's WMS comes up: new-message notices are asked for (Set Event Report 0x01, TLV 0x10 = 1), and the
+ * messages already stored are listed (List Messages 0x31) on the SIM (storage 0) and in the modem (storage 1), GW
+ * mode (1). Every message found or announced (Event Report indication: TLV 0x10 = storage + index, or 0x11 = the PDU
+ * itself when the route is "transfer") is read (Raw Read 0x22) and its PDU logged as "mpss: wms: PDU ..." in hex, for
+ * work/sms-decode.py on the PC. A message passed on with "ack wanted" is acknowledged (Send Ack 0x37): without it the
+ * network delivers the same message again and again and holds the next ones back (11-17 10:38, four copies).
+ *
+ * For iOS, /dev/hakios-sms (0666):
+ *   read  -> the messages received since the last read, one line each: "R <unix time> <TPDU in hex>\n" (no SMSC address;
+ *            GSM 03.40 SMS-DELIVER), nothing when there is none (no blocking: poll it)
+ *   write <- "S <TPDU in hex>\n" (an SMS-SUBMIT without the SMSC: the SIM's message centre is used) -> Raw Send 0x20
+ * kern.hakios.sms_received / sms_sent / sms_send_failed count them. Nothing is deleted. modem_sms_off=1: none of it.
+ */
+#define QMI_WMS                 0x05
+#define WMS_SET_EVENT_REPORT    0x0001
+#define WMS_RAW_SEND            0x0020
+#define WMS_RAW_READ            0x0022
+#define WMS_LIST_MESSAGES       0x0031
+#define WMS_SET_ROUTES          0x0032
+#define WMS_SEND_ACK            0x0037
+static struct hakios_qrtr_port *wms_port;
+static uint32_t wms_node, wms_port_number;
+static uint16_t wms_transaction = 0x200;
+static uint32_t wms_pdus;
+
+#define SMS_QUEUE               32
+#define SMS_PDU_MAX             184
+static LCK_MTX_DECLARE(sms_lock, &mpss_lock_group);
+static struct sms_entry {
+	uint32_t time;
+	uint16_t size;
+	uint8_t pdu[SMS_PDU_MAX];
+} sms_queue[SMS_QUEUE];
+static unsigned sms_head, sms_tail;     /* head: where the next one goes; tail: the next one read; equal: empty */
+static uint32_t sms_received, sms_sent, sms_send_failed, sms_reference;
+static int sms_major = -1;
+
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_UINT(_kern_hakios, OID_AUTO, sms_received, CTLFLAG_RD | CTLFLAG_LOCKED, &sms_received, 0, "text messages received");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, sms_sent, CTLFLAG_RD | CTLFLAG_LOCKED, &sms_sent, 0, "text messages the network took");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, sms_reference, CTLFLAG_RD | CTLFLAG_LOCKED, &sms_reference, 0,
+    "the reference (TP-MR) of the last text the network took: its delivery report names it");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, sms_send_failed, CTLFLAG_RD | CTLFLAG_LOCKED, &sms_send_failed, 0,
+    "text messages the modem or the network refused");
+
+static void wms_request(uint16_t message, const uint8_t *tlvs, size_t length);
+static bool ims_option(void);
+static void ims_give_up(void);
+
+/*
+ * Texts being sent, 2026-11-25: until the modem answers, so that one it gives up on without a word from the network can be
+ * tried once more. What was found (work/agents-1125/sms/REPORT.md): the only send that ever worked (16.5, 11-17 14:31) was on
+ * a kernel without the IMS services below; every one that failed ("error 56", after about 70 s, no RP cause = the network
+ * never answered) had the IMS data connection up and IMS never registered. HyperOS's capture (imscap5) shows why that matters:
+ * the moment the IMS connection is up, the modem's WMS says it has an IMS transport (0x49) whose registration is "in process"
+ * (0x4a / 0x4b = 1) -- "full service" (4) only comes with IMS registered, which never happens here. So IMS is off unless
+ * ims=1, and texts go the 16.5 way (LTE signalling, SGs).
+ */
+#define WMS_INDICATION_REGISTER 0x0047
+#define WMS_TRANSPORT_LAYER     0x0048
+#define WMS_TRANSPORT_LAYER_IND 0x0049
+#define WMS_TRANSPORT_NW        0x004a
+#define WMS_TRANSPORT_NW_IND    0x004b
+#define WMS_BIND_SUBSCRIPTION   0x004c
+#define WMS_SERVICE_READY       0x005c
+#define WMS_SERVICE_READY_IND   0x005d
+#define WMS_ERROR_DELIVERY      56      /* "message delivery failure" */
+#define SMS_PENDING             8
+static struct sms_out {
+	bool used, again;
+	uint16_t transaction;
+	uint8_t size;                   /* of the TPDU */
+	uint64_t sent;
+	uint8_t tpdu[SMS_PDU_MAX];
+} sms_out[SMS_PENDING];
+static uint8_t wms_ims_layer = 0xff;    /* the modem's IMS transport for texts: 0 none, 1 there, 0xff not told */
+static uint8_t wms_ims_state = 0xff;    /* its registration: 0 no service, 1 in process, 2 failed, 3 limited, 4 full service */
+
+/* a received TPDU, kept for /dev/hakios-sms (the oldest one goes when the queue is full) */
+static void
+sms_keep(const uint8_t *tpdu, unsigned size)
+{
+	clock_sec_t s;
+	clock_usec_t us;
+
+	if (size == 0 || size > SMS_PDU_MAX) {
+		return;
+	}
+	clock_get_calendar_microtime(&s, &us);
+	lck_mtx_lock(&sms_lock);
+	sms_queue[sms_head].time = (uint32_t)s;
+	sms_queue[sms_head].size = (uint16_t)size;
+	memcpy(sms_queue[sms_head].pdu, tpdu, size);
+	sms_head = (sms_head + 1) % SMS_QUEUE;
+	if (sms_head == sms_tail) {
+		sms_tail = (sms_tail + 1) % SMS_QUEUE;
+	}
+	sms_received++;
+	lck_mtx_unlock(&sms_lock);
+}
+
+/* the network told the message arrived (or not): transaction from the indication; on IMS too when it came that way */
+static void
+wms_ack(uint32_t transaction, bool on_ims)
+{
+	uint8_t t[3 + 6 + 4] = { 0x01, 6, 0, (uint8_t)transaction, (uint8_t)(transaction >> 8), (uint8_t)(transaction >> 16),
+				 (uint8_t)(transaction >> 24), 1 /* GSM/WCDMA */, 1 /* success */, 0x12, 1, 0, 1 };
+
+	wms_request(WMS_SEND_ACK, t, on_ims ? sizeof(t) : sizeof(t) - 4);
+}
+
+static void
+wms_request(uint16_t message, const uint8_t *tlvs, size_t length)
+{
+	uint8_t q[7 + 40];
+
+	if (wms_port == NULL || wms_port_number == 0 || length > sizeof(q) - 7) {
+		return;
+	}
+	wms_transaction++;
+	q[0] = 0;
+	q[1] = (uint8_t)wms_transaction; q[2] = (uint8_t)(wms_transaction >> 8);
+	q[3] = (uint8_t)message; q[4] = (uint8_t)(message >> 8);
+	q[5] = (uint8_t)length; q[6] = (uint8_t)(length >> 8);
+	memcpy(q + 7, tlvs, length);
+	qrtr_send(wms_port, wms_node, wms_port_number, q, 7 + length);
+}
+
+static void
+wms_read(uint8_t storage, uint32_t index)
+{
+	uint8_t t[3 + 5 + 3 + 1] = { 0x01, 5, 0, storage, (uint8_t)index, (uint8_t)(index >> 8), (uint8_t)(index >> 16),
+				     (uint8_t)(index >> 24), 0x10, 1, 0, 1 };
+
+	wms_request(WMS_RAW_READ, t, sizeof(t));
+}
+
+/* one PDU in the log, 100 bytes a line: "mpss: wms: PDU <n> <part>/<parts>: <hex>" */
+static void
+wms_log_pdu(const char *where, unsigned format, unsigned tag, const uint8_t *pdu, unsigned size)
+{
+	unsigned parts = (size + 99) / 100;
+
+	wms_pdus++;
+	tell("mpss: wms: MESSAGE %u (%s): format %u (6: GSM/WCDMA point-to-point), tag %u (0 read, 1 not read, 2 sent, 3 to send), "
+	    "%u bytes\n", wms_pdus, where, format, tag, size);
+	for (unsigned p = 0; p < parts; p++) {
+		static const char digits[] = "0123456789abcdef";
+		char hex[201];
+		unsigned n = size - p * 100 < 100 ? size - p * 100 : 100;
+
+		for (unsigned i = 0; i < n; i++) {
+			hex[2 * i] = digits[pdu[p * 100 + i] >> 4];
+			hex[2 * i + 1] = digits[pdu[p * 100 + i] & 15];
+		}
+		hex[2 * n] = 0;
+		tell("mpss: wms: PDU %u %u/%u: %s\n", wms_pdus, p + 1, parts, hex);
+	}
+}
+
+/*
+ * One SMS-SUBMIT to the modem (Raw Send), kept until it is answered. route: -1 no word about it (as 16.5, the modem chooses),
+ * 0 not over IMS, 1 over IMS (TLV 0x13, libqmi's "SMS on IMS"). again: the second try of one (its TPDU set up by the caller).
+ */
+static int
+sms_transmit(const uint8_t *tpdu, unsigned size, int route, bool again)
+{
+	uint8_t q[7 + 3 + 3 + 1 + SMS_PDU_MAX + 4];
+	struct sms_out *o = NULL;
+	unsigned n = 7;
+	uint16_t transaction;
+
+	if (wms_port == NULL || wms_port_number == 0) {
+		return ENXIO;
+	}
+	lck_mtx_lock(&sms_lock);
+	transaction = ++wms_transaction;
+	for (unsigned i = 0; i < SMS_PENDING; i++) {
+		if (!sms_out[i].used) {
+			o = &sms_out[i];
+			break;
+		}
+		if (o == NULL || sms_out[i].sent < o->sent) {
+			o = &sms_out[i];        /* (all taken: the oldest one is never tried again, its answer is still counted) */
+		}
+	}
+	o->used = true;
+	o->again = again;
+	o->transaction = transaction;
+	o->size = (uint8_t)size;
+	o->sent = now_us();
+	memcpy(o->tpdu, tpdu, size);
+	lck_mtx_unlock(&sms_lock);
+
+	q[0] = 0;
+	q[1] = (uint8_t)transaction; q[2] = (uint8_t)(transaction >> 8);
+	q[3] = WMS_RAW_SEND & 0xff; q[4] = WMS_RAW_SEND >> 8;
+	q[n++] = 0x01; q[n++] = (uint8_t)(3 + 1 + size); q[n++] = (uint8_t)((3 + 1 + size) >> 8);
+	q[n++] = 6;                             /* GSM/WCDMA point-to-point */
+	q[n++] = (uint8_t)(1 + size); q[n++] = (uint8_t)((1 + size) >> 8);
+	q[n++] = 0;                             /* no SMSC address given: the SIM's is used */
+	memcpy(q + n, tpdu, size);
+	n += size;
+	if (route >= 0) {
+		q[n++] = 0x13; q[n++] = 1; q[n++] = 0; q[n++] = (uint8_t)route;
+	}
+	q[5] = (uint8_t)(n - 7); q[6] = (uint8_t)((n - 7) >> 8);
+	tell("mpss: wms: SENDING a message of %u bytes (TPDU %u)%s, transaction %u, way: %s; IMS connection %s, WMS's IMS way %d, "
+	    "its registration %d; %s, %s, %d dBm\n", size + 1, size, again ? " AGAIN" : "", transaction,
+	    route < 0 ? "the modem's choice" : route ? "IMS" : "not IMS", ims_option() ? "on (ims=1)" : "off",
+	    wms_ims_layer == 0xff ? -1 : wms_ims_layer, wms_ims_state == 0xff ? -1 : wms_ims_state,
+	    nas.state.registered ? "registered" : "NOT REGISTERED", radio_name(nas.state.radio_interface),
+	    nas.state.has_signal ? nas.state.dbm : 0);
+	return qrtr_send(wms_port, wms_node, wms_port_number, q, n);
+}
+
+/* the modem's answer to a Raw Send: counted, or (no word from the network) the text tried once more */
+static void
+sms_answer(const uint8_t *m, size_t length)
+{
+	uint16_t size = 0, transaction = (uint16_t)(m[1] | m[2] << 8);
+	uint32_t result = ~0u, error = ~0u, id = ~0u, rp = ~0u, tp = ~0u, type = ~0u, waited = 0;
+	const uint8_t *v;
+	struct sms_out o = { 0 };
+
+	if ((v = qmi_tlv(m, length, 0x02, &size)) != NULL && size >= 4) {
+		result = (uint32_t)(v[0] | v[1] << 8);
+		error = (uint32_t)(v[2] | v[3] << 8);
+	}
+	if ((v = qmi_tlv(m, length, 0x01, &size)) != NULL && size >= 2) {
+		id = (uint32_t)(v[0] | v[1] << 8);
+	}
+	if ((v = qmi_tlv(m, length, 0x12, &size)) != NULL && size >= 3) {
+		rp = (uint32_t)(v[0] | v[1] << 8);      /* the network's own words: RP cause, TP cause */
+		tp = v[2];
+	}
+	if ((v = qmi_tlv(m, length, 0x13, &size)) != NULL && size >= 1) {
+		type = v[0];
+	}
+	lck_mtx_lock(&sms_lock);
+	for (unsigned i = 0; i < SMS_PENDING; i++) {
+		if (sms_out[i].used && sms_out[i].transaction == transaction) {
+			o = sms_out[i];
+			sms_out[i].used = false;
+			break;
+		}
+	}
+	lck_mtx_unlock(&sms_lock);
+	if (o.used) {
+		waited = (uint32_t)((now_us() - o.sent) / 1000);
+	}
+	if (result != 0 && o.again && tp == 0xc5) {
+		result = 0;                             /* ("duplicate rejected": the first try had arrived) */
+	}
+	tell("mpss: wms: SENT: %s (result %u, error %u, RP cause %d, TP cause %d, failure type %d (0 temporary, 1 permanent), "
+	    "message id %d, after %u ms%s)\n", result == 0 ? "THE NETWORK TOOK IT" : rp != ~0u ? "REFUSED" : "NO WORD FROM THE NETWORK",
+	    result, error, (int)rp, (int)tp, (int)type, (int)id, waited, o.again ? ", the second try" : "");
+	if (result == 0) {
+		sms_reference = id & 0xff;
+		sms_sent++;
+		return;
+	}
+	if (o.used && !o.again && rp != ~0u && (o.tpdu[0] & 0x20) != 0) {
+		/* refused in so many words, and a delivery report was asked for (2026-11-25): once more without asking */
+		o.tpdu[0] &= (uint8_t)~0x20;
+		if (sms_transmit(o.tpdu, o.size, -1, true) == 0) {
+			return;
+		}
+	}
+	if (o.used && !o.again && error == WMS_ERROR_DELIVERY && rp == ~0u && type != 1 && o.size >= 2) {
+		/*
+		 * Once more, as HyperOS's RIL does after a temporary failure (the same reference, TP-RD set: the message centre
+		 * drops it if the first one did arrive), with our client bound to the first SIM as HyperOS's (WMS 0x4c {01: 0}) and
+		 * the IMS way ruled out: an IMS connection that never registered is given back first (ims=1 only).
+		 */
+		static const uint8_t bind[] = { 0x01, 1, 0, 0 };
+
+		o.tpdu[0] |= 0x04;
+		if (id != ~0u) {
+			o.tpdu[1] = (uint8_t)id;
+		}
+		if (wms_ims_state != 4) {
+			ims_give_up();
+		}
+		wms_request(WMS_BIND_SUBSCRIPTION, bind, sizeof(bind));
+		if (sms_transmit(o.tpdu, o.size, 0, true) == 0) {
+			return;
+		}
+	}
+	sms_send_failed++;
+}
+
+static void
+wms_receive(__unused void *context, __unused uint32_t node, __unused uint32_t port, const void *data, size_t length)
+{
+	const uint8_t *m = data;
+	uint16_t size = 0, message;
+	const uint8_t *v;
+
+	if (length < 7) {
+		return;
+	}
+	message = (uint16_t)(m[3] | m[4] << 8);
+	probe_dump("wms", m, length);
+	if (message == WMS_SET_EVENT_REPORT && m[0] == 4) {
+		/* a new message: where it was stored, or (route "transfer") the message itself */
+		if ((v = qmi_tlv(m, length, 0x10, &size)) != NULL && size >= 5) {
+			uint32_t index = (uint32_t)(v[1] | v[2] << 8 | v[3] << 16 | v[4] << 24);
+
+			tell("mpss: wms: A NEW MESSAGE, stored in %s at %u: read\n", v[0] == 0 ? "the SIM" : "the modem", index);
+			wms_read(v[0], index);
+		}
+		if ((v = qmi_tlv(m, length, 0x11, &size)) != NULL && size >= 8) {
+			/* ack indicator (0: the network waits for our ack), transaction, format, the TPDU (no SMSC address) */
+			unsigned n = (unsigned)(v[6] | v[7] << 8);
+			uint32_t transaction = (uint32_t)(v[1] | v[2] << 8 | v[3] << 16 | v[4] << 24);
+			uint16_t ims_size = 0;
+			const uint8_t *ims = qmi_tlv(m, length, 0x1a, &ims_size);
+
+			if (8 + n <= size) {
+				wms_log_pdu("passed on, not stored", v[5], 1, v + 8, n);
+				if (n >= 19 && (v[8] & 3) == 2 && 8u + 4 + (v[10] + 1u) / 2 + 14 < 8 + n) {
+					/* SMS-STATUS-REPORT: type, reference, address, two times, status */
+					unsigned status = v[8 + 4 + (v[10] + 1) / 2 + 14];
+
+					tell("mpss: wms: DELIVERY REPORT for reference %u: status %#x: %s\n", v[9], status, status < 0x20 ?
+					    "DELIVERED" : status < 0x40 ? "not yet, the message centre keeps trying" : "NOT DELIVERED, given up");
+				}
+				sms_keep(v + 8, n);
+			}
+			if (v[0] == 0) {
+				tell("mpss: wms: acknowledged (transaction %u%s)\n", transaction, ims != NULL && ims_size >= 1 && ims[0] ? ", on IMS" : "");
+				wms_ack(transaction, ims != NULL && ims_size >= 1 && ims[0] != 0);
+			}
+		}
+	} else if (message == WMS_SET_EVENT_REPORT) {
+		tell("mpss: wms: the modem answers the event report setting (new messages will be announced)\n");
+	} else if (message == WMS_LIST_MESSAGES && (v = qmi_tlv(m, length, 0x01, &size)) != NULL && size >= 4) {
+		uint32_t count = (uint32_t)(v[0] | v[1] << 8 | v[2] << 16 | v[3] << 24);
+		/* (which storage this answers: the transaction's low byte says, 0x10 the SIM's, 0x11 the modem's) */
+		uint8_t storage = (uint8_t)(((m[1] | m[2] << 8) & 0xff) == 0x11);
+
+		tell("mpss: wms: %u stored message(s) in %s\n", count, storage == 0 ? "the SIM" : "the modem");
+		for (uint32_t i = 0; i < count && 4 + 5 * i + 5 <= size && i < 64; i++) {
+			const uint8_t *e = v + 4 + 5 * i;
+
+			wms_read(storage, (uint32_t)(e[0] | e[1] << 8 | e[2] << 16 | e[3] << 24));
+		}
+	} else if (message == WMS_RAW_READ && (v = qmi_tlv(m, length, 0x01, &size)) != NULL && size >= 4) {
+		unsigned n = (unsigned)(v[2] | v[3] << 8);
+
+		if (4 + n <= size) {
+			wms_log_pdu("stored", v[1], v[0], v + 4, n);
+			/* a received one (tag 0 or 1) for iOS, without its SMSC address (the first byte is that address's length) */
+			if (v[0] <= 1 && n > 0 && 1u + v[4] < n) {
+				sms_keep(v + 4 + 1 + v[4], n - 1 - v[4]);
+			}
+		}
+	} else if (message == WMS_RAW_SEND && m[0] == 2) {
+		sms_answer(m, length);
+	} else if (message == WMS_TRANSPORT_LAYER || message == WMS_TRANSPORT_LAYER_IND) {
+		/* answer: 10 there u8, 11 {type 0 IMS, capability}; indication: 01 there u8, 10 {type, capability} (imscap5) */
+		if ((v = qmi_tlv(m, length, message == WMS_TRANSPORT_LAYER ? 0x10 : 0x01, &size)) != NULL && size >= 1) {
+			wms_ims_layer = v[0];
+			tell("mpss: wms: the IMS way for texts: %s\n", v[0] ? "THERE" : "not there (LTE signalling is used)");
+		}
+	} else if (message == WMS_TRANSPORT_NW || message == WMS_TRANSPORT_NW_IND) {
+		if ((v = qmi_tlv(m, length, message == WMS_TRANSPORT_NW ? 0x10 : 0x01, &size)) != NULL && size >= 1) {
+			wms_ims_state = v[0];
+			tell("mpss: wms: the IMS way's registration: %u (0 no service, 1 in process, 2 failed, 3 limited, 4 full service)\n",
+			    v[0]);
+		}
+	} else if (message == WMS_SERVICE_READY || message == WMS_SERVICE_READY_IND) {
+		if ((v = qmi_tlv(m, length, message == WMS_SERVICE_READY ? 0x11 : 0x01, &size)) != NULL && size >= 4) {
+			tell("mpss: wms: text service ready: %u (0 none, 1 GSM/LTE)\n",
+			    (unsigned)(v[0] | v[1] << 8 | v[2] << 16 | v[3] << 24));
+		}
+	} else if (message == WMS_SEND_ACK) {
+		tell("mpss: wms: the modem answers the acknowledgement\n");
+	}
+}
+
+/* /dev/hakios-sms: see "text messages" above */
+static int
+sms_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+{
+	static const char digits[] = "0123456789abcdef";
+	char line[2 + 11 + 1 + 2 * SMS_PDU_MAX + 2];
+	int error = 0;
+
+	for (;;) {
+		unsigned n;
+
+		lck_mtx_lock(&sms_lock);
+		if (sms_tail == sms_head) {
+			lck_mtx_unlock(&sms_lock);
+			break;
+		}
+		n = (unsigned)snprintf(line, sizeof(line), "R %u ", sms_queue[sms_tail].time);
+		for (unsigned i = 0; i < sms_queue[sms_tail].size; i++) {
+			line[n++] = digits[sms_queue[sms_tail].pdu[i] >> 4];
+			line[n++] = digits[sms_queue[sms_tail].pdu[i] & 15];
+		}
+		line[n++] = '\n';
+		if (uio_resid(uio) < (user_ssize_t)n) {
+			lck_mtx_unlock(&sms_lock);
+			break;
+		}
+		sms_tail = (sms_tail + 1) % SMS_QUEUE;
+		lck_mtx_unlock(&sms_lock);
+		if ((error = uiomove(line, (int)n, uio)) != 0) {
+			break;
+		}
+	}
+	return error;
+}
+
+static int
+sms_hex(char c)
+{
+	return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+}
+
+static int
+sms_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+{
+	char text[4 + 2 * SMS_PDU_MAX + 4];
+	uint8_t tpdu[SMS_PDU_MAX];
+	user_ssize_t want = uio_resid(uio);
+	unsigned size = 0;
+	int error;
+
+	if (want <= 0 || want >= (user_ssize_t)sizeof(text)) {
+		return EINVAL;
+	}
+	if ((error = uiomove(text, (int)want, uio)) != 0) {
+		return error;
+	}
+	text[want] = 0;
+	if (text[0] != 'S' || text[1] != ' ') {
+		return EINVAL;
+	}
+	/* the TPDU in hex */
+	for (const char *c = text + 2; sms_hex(c[0]) >= 0 && sms_hex(c[1]) >= 0 && size < SMS_PDU_MAX - 1; c += 2) {
+		tpdu[size++] = (uint8_t)(sms_hex(c[0]) << 4 | sms_hex(c[1]));
+	}
+	if (size < 7) {
+		return EINVAL;
+	}
+	/* (the modem's own choice as on 16.5; over IMS, as HyperOS, only when WMS says its IMS way is in full service) */
+	return sms_transmit(tpdu, size, wms_ims_state == 4 ? 1 : -1, false);
+}
+
+static int
+sms_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
+{
+	return 0;
+}
+
+static const struct cdevsw sms_cdevsw = {
+	.d_open = sms_open, .d_close = sms_open, .d_read = sms_read, .d_write = sms_write,
+	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
+	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
+};
+
+/* /dev/hakios-mpss: what the ring above holds that has not been read yet ("mpss_ring_put") */
+static int
+mpss_log_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+{
+	char chunk[2048];
+	int error = 0;
+
+	while (uio_resid(uio) > 0) {
+		uint32_t n = 0;
+
+		lck_mtx_lock(&say_lock);
+		while (n < sizeof(chunk) && n < (uint64_t)uio_resid(uio) && mpss_ring_tail < mpss_ring_head) {
+			chunk[n++] = mpss_ring[mpss_ring_tail++ % MPSS_RING];
+		}
+		lck_mtx_unlock(&say_lock);
+		if (n == 0 || (error = uiomove(chunk, (int)n, uio)) != 0) {
+			break;
+		}
+	}
+	return error;
+}
+
+static const struct cdevsw mpss_log_cdevsw = {
+	.d_open = sms_open, .d_close = sms_open, .d_read = mpss_log_read, .d_write = eno_rdwrt,
+	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
+	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
+};
+
+static void
+mpss_log_device(void)
+{
+	static int major = -1;
+
+	if (major >= 0) {
+		return;
+	}
+	major = cdevsw_add(-1, &mpss_log_cdevsw);
+	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0644, "hakios-mpss") == NULL) {
+		tell("mpss: /dev/hakios-mpss cannot be made\n");
+	}
+}
+
+static void
+sms_device(void)
+{
+	mpss_log_device();
+	if (sms_major >= 0) {
+		return;
+	}
+	sms_major = cdevsw_add(-1, &sms_cdevsw);
+	if (sms_major < 0 || devfs_make_node(makedev(sms_major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-sms") == NULL) {
+		tell("mpss: wms: /dev/hakios-sms cannot be made\n");
+		return;
+	}
+	tell("mpss: wms: /dev/hakios-sms ready\n");
+}
+
+static void
+wms_server(__unused void *context, bool arrived, uint32_t service, __unused uint32_t version, __unused uint32_t instance, uint32_t node,
+    uint32_t port)
+{
+	static const uint8_t report[] = { 0x10, 1, 0, 1 };
+
+	if (service != QMI_WMS) {
+		return;
+	}
+	if (!arrived) {
+		if (node == wms_node && port == wms_port_number) {
+			wms_node = wms_port_number = 0;
+		}
+		return;
+	}
+	wms_node = node;
+	wms_port_number = port;
+	tell("mpss: wms: the text message service is there (node %u port %u): new messages announced, stored ones listed\n", node, port);
+	wms_request(WMS_SET_EVENT_REPORT, report, sizeof(report));
+	/*
+	 * (2026-11-25) HyperOS's own routes (imscap5, WMS 0x32): received texts passed on (class 2: kept in the SIM and announced),
+	 * and delivery reports passed on (10: 1), which inject_sms.m asks for.
+	 */
+	static const uint8_t routes[] = { 0x01, 26, 0, 6, 0, 0, 0, 0xff, 2, 0, 1, 0xff, 2, 0, 2, 0, 1, 0, 3, 0xff, 2, 0, 4, 0xff, 2,
+		0, 5, 0xff, 2, 0x10, 1, 0, 1 };
+	wms_request(WMS_SET_ROUTES, routes, sizeof(routes));
+	for (uint8_t storage = 0; storage < 2; storage++) {
+		uint8_t list[] = { 0x01, 1, 0, storage, 0x12, 1, 0, 1 };
+
+		/* the transaction's low byte tells the answer's storage (0x10 the SIM, 0x11 the modem) */
+		wms_transaction = (uint16_t)((wms_transaction & 0xff00) + 0x100 + 0x0f + storage);
+		wms_request(WMS_LIST_MESSAGES, list, sizeof(list));
+	}
+	/* (2026-11-24) sends on 27 come back "delivery failure, temporary" after ~70 s: what the modem says about the
+	 * ways a text can leave -- the domain preference (0x40: CS / PS preferred), the transport layer (0x48: is the
+	 * IMS one there and registered) and the transport's network registration (0x4a). The answers are dumped. */
+	static const uint8_t none[1] = { 0 };
+	/* (2026-11-25) ... and told of every change (HyperOS's own set, imscap5), so a send's line can say which ways there were */
+	static const uint8_t changes[] = { 0x10, 1, 0, 1, 0x11, 1, 0, 1, 0x13, 1, 0, 1, 0x15, 1, 0, 1 };
+	wms_ims_layer = wms_ims_state = 0xff;
+	wms_request(WMS_INDICATION_REGISTER, changes, sizeof(changes));
+	wms_request(0x0040, none, 0);
+	wms_request(WMS_TRANSPORT_LAYER, none, 0);
+	wms_request(WMS_TRANSPORT_NW, none, 0);
+	wms_request(WMS_SERVICE_READY, none, 0);
+}
+
+static void
+wms_open(void)
+{
+	if (wms_port == NULL && !option("modem_sms_off")) {
+		wms_port = qrtr_open(wms_receive, wms_server, NULL);
+		if (wms_port != NULL) {
+			qrtr_lookup(wms_port, QMI_WMS, 0, 0);
+		}
+		sms_device();
+	}
+}
+
+static void
+wms_close(void)
+{
+	if (wms_port != NULL) {
+		qrtr_close(wms_port);
+		wms_port = NULL;
+	}
+	wms_node = wms_port_number = 0;
+}
+
+/*
+ * ---- IMS (VoLTE), 2026-11-17: the services the modem's IMS stack wants on our side, and its "ims" data connection ----
+ *
+ * Swiss networks carry calls over VoLTE only. The modem runs IMS itself, but it is a CLIENT of a service the phone's
+ * side hosts, QMI 0x302 (on HyperOS: imsdaemon; captured 11-17, logs\android-ims\, STATUS.md "VoLTE BRING-UP RECIPE"):
+ *   modem REQ 0x20 {01: APN length + "ims" + its parameters, 10: sequence u32, ...}
+ *     -> we answer RSP {02 ok, 10: our handle u8, 11: the sequence, 12: u32 1}, open the PDN with a WDS client of our own
+ *        (as imsdaemon: Bind Mux Data Port 0xa2 {ep 4 / iface 1, mux 2}, Set IP Family 0x4d {6}, Start Network Interface
+ *        0x20 {19: 6, 31: profile 3, 32: 0xff, 35: 1}, Get Current Settings 0x2d) and send IND 0x20 {02 ok, 01: handle,
+ *        10: sequence, 11: u32 1 + u8 length + the IPv6 address as text, 12: u32 1}
+ *   modem REQ 0x21 {01: handle} = release -> RSP {02 ok, 10: 0xfa, 11: u32 1}, the PDN stopped, IND 0x20 {02 0/0x0d, 01, 10, 12}
+ *   anything else (0x23, 0x2e, 0x34 ...) -> RSP {02 ok}
+ * and 0x28 (ims_rtp_daemon on HyperOS): REQ 0x20 -> RSP ok + IND 0x20 {01: 0, 10: 0, 11: the request's TLV 1}.
+ * Then the modem registers with the network ("sip:+41...@ims.mnc001.mcc228.3gppnetwork.org") -- IMSA says so (probe below).
+ * The PDN's packets are the modem's own (SIP is sent by the modem); mux 2 is not carried to iOS.
+ * (2026-11-25) OFF unless ims=1: it never registers here (SIP 408), and while it tries, texts cannot be sent ("sms_out" above).
+ */
+static void call_probe_again(void);
+static void ims_nd_claim(const uint8_t *address);   /* (12-09 ims7) */
+static void ims_nd_start(const uint8_t *address, const char *text);   /* (12-09 ims8) */
+static bool ims_nd_want;
+static uint8_t ims_nd_pending[16];
+/* (2026-12-15) the APN the modem asks for in its IMS REQ 0x20 (TLV 01: "ims" here, China Mobile too); the IMS PDN
+ * is opened to this name instead of the captured Swiss profile 3 -- on a China Mobile SIM profile 3 is CMNET. */
+static char ims_apn[64];
+#define IMS_DCM_SERVICE         0x302
+#define IMS_RTP_SERVICE         0x28
+#define IMS_HANDLE              0x15
+#define WDS_GET_PROFILE_SETTINGS 0x002b
+static struct hakios_qrtr_port *imsdcm_port, *imsrtp_port, *imswds_port;
+static uint32_t imswds_node, imswds_number, imswds_handle;
+static uint32_t ims_client_node, ims_client_port, ims_sequence, ims_ind_txn;
+static volatile bool ims_wanted, ims_up, ims_starting, ims_given_up;
+static volatile bool voice_ims_registered;      /* (12-09 ims11) the IMSA's last registration indication */
+static uint16_t imswds_txn = 0x500;
+
+static bool
+ims_option(void)
+{
+	return option("ims") && !option("modem_ims_off");
+}
+
+static void
+ims_answer(struct hakios_qrtr_port *from, uint32_t node, uint32_t port, uint8_t type, uint16_t txn, uint16_t message,
+    const uint8_t *tlvs, size_t length)
+{
+	uint8_t q[7 + 96];
+
+	if (from == NULL || length > sizeof(q) - 7) {
+		return;
+	}
+	q[0] = type;
+	q[1] = (uint8_t)txn; q[2] = (uint8_t)(txn >> 8);
+	q[3] = (uint8_t)message; q[4] = (uint8_t)(message >> 8);
+	q[5] = (uint8_t)length; q[6] = (uint8_t)(length >> 8);
+	if (length) {
+		memcpy(q + 7, tlvs, length);
+	}
+	qrtr_send(from, node, port, q, 7 + length);
+}
+
+static void
+imswds_request(uint16_t message, const uint8_t *tlvs, size_t length)
+{
+	if (imswds_port == NULL || imswds_number == 0) {
+		return;
+	}
+	ims_answer(imswds_port, imswds_node, imswds_number, 0, ++imswds_txn, message, tlvs, length);
+}
+
+/* the PDN, as imsdaemon opens it: bind (the rest follows each answer, imswds_receive) */
+static void
+ims_pdn_start(void)
+{
+	static const uint8_t bind[] = { 0x10, 8, 0, DATA_ENDPOINT_EMBEDDED, 0, 0, 0, DATA_ENDPOINT_INTERFACE, 0, 0, 0, 0x11, 1, 0, 2 };
+
+	if (imswds_number == 0) {
+		tell("mpss: ims: the PDN is wanted; WDS is not there yet (started when it comes)\n");
+		return;
+	}
+	ims_starting = true;
+	tell("mpss: ims: THE MODEM WANTS ITS IMS DATA CONNECTION: WDS bind (mux 2), IPv6, profile 3\n");
+	imswds_request(WDS_BIND_MUX_DATA_PORT, bind, sizeof(bind));
+}
+
+static void
+ims_pdn_stop(void)
+{
+	if (imswds_handle != 0) {
+		uint8_t stop[] = { 0x01, 4, 0, (uint8_t)imswds_handle, (uint8_t)(imswds_handle >> 8), (uint8_t)(imswds_handle >> 16),
+				   (uint8_t)(imswds_handle >> 24) };
+
+		imswds_request(WDS_STOP_NETWORK_INTERFACE, stop, sizeof(stop));
+		tell("mpss: ims: the IMS data connection is stopped (handle %#x)\n", imswds_handle);
+	}
+	imswds_handle = 0;
+	ims_up = ims_starting = false;
+}
+
+/* IND 0x20 to the modem's client: the connection's address (text), or that it has gone (address NULL) */
+static void
+ims_indicate(const char *address)
+{
+	uint8_t t[64 + 24];
+	size_t n = 0, a = address ? strlen(address) : 0;
+
+	if (imsdcm_port == NULL || ims_client_port == 0 || a > 60) {
+		return;
+	}
+	t[n++] = 0x02; t[n++] = 4; t[n++] = 0;
+	t[n++] = 0; t[n++] = 0; t[n++] = address ? 0 : 0x0d; t[n++] = 0;
+	t[n++] = 0x01; t[n++] = 1; t[n++] = 0; t[n++] = IMS_HANDLE;
+	t[n++] = 0x10; t[n++] = 4; t[n++] = 0;
+	t[n++] = (uint8_t)ims_sequence; t[n++] = (uint8_t)(ims_sequence >> 8); t[n++] = (uint8_t)(ims_sequence >> 16);
+	t[n++] = (uint8_t)(ims_sequence >> 24);
+	if (address) {
+		t[n++] = 0x11; t[n++] = (uint8_t)(5 + a); t[n++] = 0;
+		t[n++] = 1; t[n++] = 0; t[n++] = 0; t[n++] = 0;
+		t[n++] = (uint8_t)a;
+		memcpy(t + n, address, a);
+		n += a;
+	}
+	t[n++] = 0x12; t[n++] = 4; t[n++] = 0; t[n++] = 1; t[n++] = 0; t[n++] = 0; t[n++] = 0;
+	ims_answer(imsdcm_port, ims_client_node, ims_client_port, 4, (uint16_t)++ims_ind_txn, 0x20, t, n);
+	tell("mpss: ims: the modem told: %s%s\n", address ? "THE IMS CONNECTION IS UP, address " : "the IMS connection has gone",
+	    address ? address : "");
+	if (address) {
+		call_probe_again();     /* (IMSA's registration and services asked again, now that the PDN is up) */
+	}
+}
+
+/* (ims=1) a text could not be sent while IMS was trying to register: its connection given back, not opened again this boot */
+static void
+ims_give_up(void)
+{
+	if (!ims_option() || ims_given_up) {
+		return;
+	}
+	ims_given_up = true;
+	ims_wanted = false;
+	tell("mpss: ims: GIVEN UP: not registered, and a text got no answer: the connection is closed\n");
+	ims_pdn_stop();
+	ims_indicate(NULL);
+}
+
+static void
+imsdcm_receive(__unused void *context, uint32_t node, uint32_t port, const void *data, size_t length)
+{
+	const uint8_t *m = data;
+	uint16_t size = 0, message, txn;
+	const uint8_t *v;
+	static const uint8_t ok[] = { 0x02, 4, 0, 0, 0, 0, 0 };
+
+	if (length < 7) {
+		return;
+	}
+	message = (uint16_t)(m[3] | m[4] << 8);
+	txn = (uint16_t)(m[1] | m[2] << 8);
+	probe_dump("ims", m, length);
+	if (m[0] != 0) {
+		return;
+	}
+	if (message == 0x20) {
+		char apn[40] = "?";
+		uint8_t r[] = { 0x02, 4, 0, 0, 0, 0, 0, 0x10, 1, 0, IMS_HANDLE, 0x11, 4, 0, 0, 0, 0, 0, 0x12, 4, 0, 1, 0, 0, 0 };
+
+		if ((v = qmi_tlv(m, length, 0x01, &size)) != NULL && size >= 1 && v[0] < sizeof(apn) && 1u + v[0] <= size) {
+			memcpy(apn, v + 1, v[0]);
+			apn[v[0]] = 0;
+			snprintf(ims_apn, sizeof(ims_apn), "%s", apn);
+		}
+		if ((v = qmi_tlv(m, length, 0x10, &size)) != NULL && size >= 4) {
+			ims_sequence = (uint32_t)(v[0] | v[1] << 8 | v[2] << 16 | v[3] << 24);
+		}
+		memcpy(r + 14, &ims_sequence, 4);
+		ims_client_node = node;
+		ims_client_port = port;
+		ims_answer(imsdcm_port, node, port, 2, txn, message, r, sizeof(r));
+		tell("mpss: ims: the modem asks for the data connection to APN \"%s\" (sequence %#x)\n", apn, ims_sequence);
+		if (ims_given_up) {
+			tell("mpss: ims: not opened: given up for the texts' sake\n");
+			return;
+		}
+		ims_wanted = true;
+		if ((cellular_mode & MODE_AIRPLANE) || cellular_mode_applied == MODE_AIRPLANE) {
+			/* (2026-12-15) opened when airplane mode is off again (cellular_mode_apply) */
+			tell("mpss: ims: not opened now: airplane mode\n");
+			return;
+		}
+		if (!ims_up && !ims_starting) {
+			ims_pdn_start();
+		}
+	} else if (message == 0x21) {
+		static const uint8_t r[] = { 0x02, 4, 0, 0, 0, 0, 0, 0x10, 1, 0, 0xfa, 0x11, 4, 0, 1, 0, 0, 0 };
+
+		ims_answer(imsdcm_port, node, port, 2, txn, message, r, sizeof(r));
+		tell("mpss: ims: the modem lets the data connection go\n");
+		ims_wanted = false;
+		ims_pdn_stop();
+		ims_indicate(NULL);
+	} else {
+		ims_answer(imsdcm_port, node, port, 2, txn, message, ok, sizeof(ok));
+	}
+}
+
+static void
+imsrtp_receive(__unused void *context, uint32_t node, uint32_t port, const void *data, size_t length)
+{
+	const uint8_t *m = data;
+	uint16_t size = 0, message, txn;
+	const uint8_t *v;
+	static const uint8_t ok[] = { 0x02, 4, 0, 0, 0, 0, 0 };
+
+	if (length < 7) {
+		return;
+	}
+	message = (uint16_t)(m[3] | m[4] << 8);
+	txn = (uint16_t)(m[1] | m[2] << 8);
+	probe_dump("ims-rtp", m, length);
+	if (m[0] != 0) {
+		return;
+	}
+	ims_answer(imsrtp_port, node, port, 2, txn, message, ok, sizeof(ok));
+	if (message == 0x20 && (v = qmi_tlv(m, length, 0x01, &size)) != NULL && size == 4) {
+		uint8_t i[] = { 0x01, 4, 0, 0, 0, 0, 0, 0x10, 1, 0, 0, 0x11, 4, 0, v[0], v[1], v[2], v[3] };
+
+		ims_answer(imsrtp_port, node, port, 4, 1, 0x20, i, sizeof(i));
+	}
+}
+
+static void
+ipv6_text(char *out, size_t n, const uint8_t *a)
+{
+	size_t at = 0;
+
+	for (unsigned g = 0; g < 8 && at < n; g++) {
+		at += (size_t)snprintf(out + at, n - at, g ? ":%x" : "%x", a[2 * g] << 8 | a[2 * g + 1]);
+	}
+}
+
+/* two APN names alike, case left aside (APNs are case-insensitive) */
+static bool
+apn_same(const char *a, const char *b)
+{
+	for (; *a != 0 && *b != 0; a++, b++) {
+		char x = (*a >= 'A' && *a <= 'Z') ? (char)(*a + 32) : *a, y = (*b >= 'A' && *b <= 'Z') ? (char)(*b + 32) : *b;
+
+		if (x != y) {
+			return false;
+		}
+	}
+	return *a == *b;
+}
+
+/*
+ * Start Network Interface for the IMS PDN: IPv6, and profile 3 (the captured Swiss flow) or the APN the modem asked for by
+ * name (TLV 0x14, as modem_apn's session does); the rest of the captured request is kept either way: no 3GPP2 profile, call
+ * type 1, embedded.
+ */
+static void
+ims_wds_start(bool by_apn)
+{
+	uint8_t start[4 + 3 + 64 + 8];
+	unsigned at = 0;
+
+	start[at++] = 0x19; start[at++] = 1; start[at++] = 0; start[at++] = 6;      /* IPv6 */
+	if (by_apn && ims_apn[0] != 0) {
+		size_t n = strlen(ims_apn);
+
+		if (n > 60) {
+			n = 60;
+		}
+		start[at++] = 0x14; start[at++] = (uint8_t)n; start[at++] = 0;
+		memcpy(start + at, ims_apn, n);
+		at += n;
+		tell("mpss: ims: START to APN \"%s\"\n", ims_apn);
+	} else {
+		start[at++] = 0x31; start[at++] = 1; start[at++] = 0; start[at++] = 3;
+		tell("mpss: ims: START (profile 3)\n");
+	}
+	start[at++] = 0x32; start[at++] = 1; start[at++] = 0; start[at++] = 0xff;
+	start[at++] = 0x35; start[at++] = 1; start[at++] = 0; start[at++] = 1;
+	imswds_request(WDS_START_NETWORK_INTERFACE, start, at);
+}
+
+static void
+imswds_receive(__unused void *context, __unused uint32_t node, __unused uint32_t port, const void *data, size_t length)
+{
+	const uint8_t *m = data;
+	uint16_t size = 0, message;
+	const uint8_t *v;
+	uint32_t result = ~0u, error = ~0u;
+
+	if (length < 7 || m[0] != 2) {
+		return;
+	}
+	message = (uint16_t)(m[3] | m[4] << 8);
+	probe_dump("ims-wds", m, length);
+	if ((v = qmi_tlv(m, length, 2, &size)) != NULL && size >= 4) {
+		result = (uint32_t)(v[0] | v[1] << 8);
+		error = (uint32_t)(v[2] | v[3] << 8);
+	}
+	if (message == WDS_BIND_MUX_DATA_PORT) {
+		/* (2026-11-24, imscap5: every Android WDS client binds a subscription, 0xaf {01: u32 1} = the first SIM) */
+		static const uint8_t subscription[] = { 0x01, 4, 0, 1, 0, 0, 0 };
+
+		tell("mpss: ims: WDS bound to mux 2: result %u, error %u; subscription 1 next\n", result, error);
+		imswds_request(0x00af, subscription, sizeof(subscription));
+	} else if (message == 0x00af) {
+		static const uint8_t family[] = { 0x01, 1, 0, 6 };
+
+		tell("mpss: ims: WDS bound to subscription 1: result %u, error %u\n", result, error);
+		imswds_request(WDS_SET_IP_FAMILY, family, sizeof(family));
+	} else if (message == WDS_SET_IP_FAMILY) {
+		/*
+		 * (2026-12-15) the modem names the APN it wants for IMS in its REQ 0x20 (TLV 01). On a China Mobile SIM profile 3
+		 * is CMNET, so the modem's IMS stack was handed the network's data PDN and never registered. But on the Swiss
+		 * SIM, where profile 3 IS the IMS profile, starting by the APN's name alone broke the calls (menu44: VoLTE call
+		 * set up, never connected). So profile 3's own APN is read first (Get Profile Settings): profile 3 is started as
+		 * before when it names the APN the modem asks for (or cannot be read), and the APN by name only when it does not.
+		 */
+		tell("mpss: ims: IPv6 set: result %u, error %u\n", result, error);
+		if (ims_apn[0] != 0) {
+			static const uint8_t which[] = { 0x01, 2, 0, 0, 3 };   /* 3GPP profile 3 */
+
+			imswds_request(WDS_GET_PROFILE_SETTINGS, which, sizeof(which));
+		} else {
+			ims_wds_start(false);
+		}
+	} else if (message == WDS_GET_PROFILE_SETTINGS) {
+		char apn[64] = "";
+		bool same = true;
+
+		if (result == 0 && (v = qmi_tlv(m, length, 0x14, &size)) != NULL && size < sizeof(apn)) {
+			memcpy(apn, v, size);
+			apn[size] = 0;
+			same = apn_same(apn, ims_apn);
+		}
+		tell("mpss: ims: profile 3: result %u, error %u, APN \"%s\"; the modem asks for \"%s\": %s\n", result, error, apn,
+		    ims_apn, same ? "profile 3" : "the APN by name");
+		ims_wds_start(!same);
+	} else if (message == WDS_START_NETWORK_INTERFACE) {
+		if (result == 0 && (v = qmi_tlv(m, length, 0x01, &size)) != NULL && size >= 4) {
+			static const uint8_t ask[] = { 0x10, 4, 0, 0x18, 0xa2, 0x40, 0x01 };      /* (imsdaemon's mask) */
+
+			imswds_handle = (uint32_t)(v[0] | v[1] << 8 | v[2] << 16 | v[3] << 24);
+			tell("mpss: ims: THE IMS DATA CONNECTION IS STARTED (handle %#x); its settings asked for\n", imswds_handle);
+			imswds_request(WDS_GET_CURRENT_SETTINGS, ask, sizeof(ask));
+		} else {
+			uint32_t reason = ~0u, verbose = ~0u;
+
+			if ((v = qmi_tlv(m, length, 0x10, &size)) != NULL && size >= 2) {
+				reason = (uint32_t)(v[0] | v[1] << 8);
+			}
+			if ((v = qmi_tlv(m, length, 0x11, &size)) != NULL && size >= 4) {
+				verbose = (uint32_t)(v[0] | v[1] << 8) << 16 | (uint32_t)(v[2] | v[3] << 8);
+			}
+			tell("mpss: ims: THE IMS DATA CONNECTION IS REFUSED: result %u, error %u, reason %d, verbose %#x\n", result, error,
+			    (int)reason, verbose);
+			ims_starting = false;
+		}
+	} else if (message == WDS_GET_CURRENT_SETTINGS) {
+		char apn[40] = "", address[48] = "";
+		uint32_t mtu = 0;
+
+		if ((v = qmi_tlv(m, length, 0x14, &size)) != NULL && size < sizeof(apn)) {
+			memcpy(apn, v, size);
+			apn[size] = 0;
+		}
+		if ((v = qmi_tlv(m, length, 0x26, &size)) != NULL && size >= 16) {
+			/*
+			 * (2026-11-24, imscap5) HyperOS does NOT hand the modem the connection's own address (WDS runtime settings): it
+			 * hands it ITS interface's address in the same /64 -- "2a02:1216:1000:9407:d0dc:1fff:fe38:a342", an EUI-64
+			 * style identifier (ff:fe in the middle). With the runtime address the modem's IMS registration timed out
+			 * (SIP 408). Now: the runtime /64 prefix + an EUI-64 style identifier made from the runtime one (universal/local
+			 * bit flipped, ff:fe inserted). modem_ims_runtime_addr=1: the runtime address as before.
+			 */
+			uint8_t a[16];
+
+			memcpy(a, v, 16);
+			if (!option("modem_ims_runtime_addr")) {
+				a[8] ^= 0x02;
+				a[11] = 0xff;
+				a[12] = 0xfe;
+			}
+			ipv6_text(address, sizeof(address), a);
+			/* (2026-12-09, ims7) the address used on the IMS link first, so the modem lists it as EXTERNAL */
+			ims_nd_want = !option("modem_ims_no_claim");
+			if (ims_nd_want) {
+				memcpy(ims_nd_pending, a, 16);
+			}
+		}
+		if ((v = qmi_tlv(m, length, 0x29, &size)) != NULL && size >= 4) {
+			mtu = (uint32_t)(v[0] | v[1] << 8 | v[2] << 16 | v[3] << 24);
+		}
+		tell("mpss: ims: the IMS connection: APN \"%s\", IPv6 %s, MTU %u\n", apn, address[0] ? address : "NONE", mtu);
+		ims_starting = false;
+		if (address[0]) {
+			ims_up = true;
+			if (ims_nd_want) {
+				/* (12-09 ims8) claim + wait + rules + telling, in a thread of their own (never wait in this path) */
+				ims_nd_start(ims_nd_pending, address);
+			} else {
+				/* (2026-11-24) the IPv6 rules first, as HyperOS (its 0x37 came 2 s before IMSA's PDN indication) */
+				ipa_send_filters_ex();
+				ims_indicate(address);
+			}
+		}
+	}
+}
+
+/*
+ * ---- (2026-12-09, ims7) THE IMS ADDRESS CLAIM ----
+ * The modem binds its IMS (SIP) sockets only to an address it lists as EXTERNAL: one the AP side has used on the IMS link.
+ * It learns the interface identifier from our ND packets from fe80::ID (Android's rmnet does DAD + RS by itself; run 193339,
+ * ps_icmp6_nd.c then "ADDR MGMT ALLOCATED EXTERNAL prefix::ID"). Without it: dss_bind error 23, no REGISTER, IMSA 408.
+ */
+#define IMS_MUX                 2
+static uint8_t ims_nd_global[16], ims_nd_local[16];
+static volatile bool ims_nd_valid;
+
+static uint16_t
+ims_nd_checksum(const uint8_t *src, const uint8_t *dst, const uint8_t *icmp, size_t n)
+{
+	uint32_t sum = 0;
+	size_t i;
+
+	for (i = 0; i < 16; i += 2) {
+		sum += (uint32_t)(src[i] << 8 | src[i + 1]) + (uint32_t)(dst[i] << 8 | dst[i + 1]);
+	}
+	sum += (uint32_t)n + 58;
+	for (i = 0; i + 1 < n; i += 2) {
+		sum += (uint32_t)(icmp[i] << 8 | icmp[i + 1]);
+	}
+	if (n & 1) {
+		sum += (uint32_t)icmp[n - 1] << 8;
+	}
+	while (sum >> 16) {
+		sum = (sum & 0xffff) + (sum >> 16);
+	}
+	return (uint16_t)~sum;
+}
+
+/* one ICMPv6 packet (hop limit 255) to the modem on the IMS mux; true if the IPA took it */
+static bool
+ims_nd_send(const uint8_t *src, const uint8_t *dst, uint8_t *icmp, size_t n)
+{
+	uint8_t p[40 + 32];
+	uint16_t c;
+
+	if (n > 32) {
+		return false;
+	}
+	icmp[2] = icmp[3] = 0;
+	c = ims_nd_checksum(src, dst, icmp, n);
+	icmp[2] = (uint8_t)(c >> 8);
+	icmp[3] = (uint8_t)c;
+	memset(p, 0, 40);
+	p[0] = 0x60;
+	p[4] = (uint8_t)(n >> 8);
+	p[5] = (uint8_t)n;
+	p[6] = 58;
+	p[7] = 255;
+	memcpy(p + 8, src, 16);
+	memcpy(p + 24, dst, 16);
+	memcpy(p + 40, icmp, n);
+	return hakios_ipa_transmit(IMS_MUX, p, 40 + n);
+}
+
+/* DAD neighbor solicitation for `target` (from ::, to its solicited-node group) */
+static bool
+ims_nd_dad(const uint8_t *target)
+{
+	static const uint8_t none[16];
+	uint8_t group[16] = { 0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0xff, 0, 0, 0 };
+	uint8_t icmp[24] = { 135, 0 };
+
+	group[13] = target[13];
+	group[14] = target[14];
+	group[15] = target[15];
+	memcpy(icmp + 8, target, 16);
+	return ims_nd_send(none, group, icmp, sizeof(icmp));
+}
+
+static void
+ims_nd_claim(const uint8_t *address)
+{
+	static const uint8_t routers[16] = { 0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02 };
+	uint8_t rs[8] = { 133, 0 };
+	bool a, b, c;
+
+	memcpy(ims_nd_global, address, 16);
+	memset(ims_nd_local, 0, 8);
+	ims_nd_local[0] = 0xfe;
+	ims_nd_local[1] = 0x80;
+	memcpy(ims_nd_local + 8, address + 8, 8);
+	ims_nd_valid = true;
+	if (!hakios_ipa_data_ready()) {
+		tell("mpss: ims: nd: the IPA data path is not ready: NOTHING SENT (the claim needs cell data up)\n");
+		return;
+	}
+	a = ims_nd_dad(ims_nd_local);
+	b = ims_nd_send(ims_nd_local, routers, rs, sizeof(rs));
+	c = ims_nd_dad(ims_nd_global);
+	tell("mpss: ims: nd: claimed the address on mux %u: DAD fe80::ID %s, router solicitation %s, DAD global %s; telling IMS in 300 ms\n",
+	    IMS_MUX, a ? "sent" : "NOT SENT", b ? "sent" : "NOT SENT", c ? "sent" : "NOT SENT");
+}
+
+static uint8_t ims_nd_job_address[16];
+static char ims_nd_job_text[48];
+
+static void
+ims_nd_thread(__unused void *parameter, __unused wait_result_t result)
+{
+	ims_nd_claim(ims_nd_job_address);
+	assert_wait_timeout((event_t)&ims_nd_job_text, THREAD_UNINT, 300, NSEC_PER_MSEC);
+	(void)thread_block(THREAD_CONTINUE_NULL);
+	if (ims_up) {
+		ipa_send_filters_ex();
+		ims_indicate(ims_nd_job_text);
+	} else {
+		tell("mpss: ims: nd: the connection went while claiming: not told\n");
+	}
+	thread_terminate(current_thread());
+}
+
+static void
+ims_nd_start(const uint8_t *address, const char *text)
+{
+	thread_t thread;
+
+	memcpy(ims_nd_job_address, address, 16);
+	strlcpy(ims_nd_job_text, text, sizeof(ims_nd_job_text));
+	if (kernel_thread_start(ims_nd_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+	} else {
+		tell("mpss: ims: nd: NO THREAD: told without the claim\n");
+		ipa_send_filters_ex();
+		ims_indicate(ims_nd_job_text);
+	}
+}
+
+/* (12-09 ims9) the NA waiting to be sent: never from inside the IPA poll (it holds ipa_lock; transmit takes it) */
+static uint8_t ims_na_src[16], ims_na_dst[16], ims_na[24];
+static volatile bool ims_na_pending;
+static uint32_t ims_na_sent;
+
+void hakios_mpss_ims_after_poll(void);
+void
+hakios_mpss_ims_after_poll(void)
+{
+	bool ok;
+
+	if (!ims_na_pending) {
+		return;
+	}
+	ok = ims_nd_send(ims_na_src, ims_na_dst, ims_na, sizeof(ims_na));
+	ims_na_pending = false;
+	if (ims_na_sent++ < 20) {
+		tell("mpss: ims: nd: NS for our address answered (NA %s)\n", ok ? "sent" : "NOT SENT");
+	}
+}
+
+/* (cell.c) a packet from the modem on a mux other than the data session's: NS for our IMS addresses -> NA queued */
+void hakios_mpss_ims_packet(const uint8_t *p, size_t length);
+void
+hakios_mpss_ims_packet(const uint8_t *p, size_t length)
+{
+	static uint32_t seen;
+
+	if (length < 40 || (p[0] >> 4) != 6) {
+		return;
+	}
+	if (seen++ < 40) {
+		tell("mpss: ims: nd: mux packet %u: next header %u%s, %zu bytes, from ..:%02x%02x:%02x%02x to ..:%02x%02x:%02x%02x\n",
+		    seen, p[6], p[6] == 58 && length > 40 ? (p[40] == 134 ? " (RA)" : p[40] == 135 ? " (NS)" : p[40] == 136 ? " (NA)" :
+		    p[40] == 128 ? " (echo)" : "") : "", length, p[20], p[21], p[22], p[23], p[36], p[37], p[38], p[39]);
+	}
+	if (ims_nd_valid && p[6] == 58 && length >= 64 && p[40] == 135 &&
+	    (!memcmp(p + 48, ims_nd_global, 16) || !memcmp(p + 48, ims_nd_local, 16))) {
+		static const uint8_t none[16];
+		static const uint8_t all[16] = { 0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01 };
+		bool dad = !memcmp(p + 8, none, 16);
+
+		if (!ims_na_pending) {
+			memset(ims_na, 0, sizeof(ims_na));
+			ims_na[0] = 136;
+			ims_na[4] = dad ? 0x20 : 0x60;  /* (DAD: to all nodes, not "solicited") */
+			memcpy(ims_na + 8, p + 48, 16);
+			memcpy(ims_na_src, p + 48, 16);
+			memcpy(ims_na_dst, dad ? all : p + 8, 16);
+			ims_na_pending = true;  /* (sent by hakios_mpss_ims_after_poll, after the poll) */
+		}
+	}
+}
+
+static void
+imswds_server(__unused void *context, bool arrived, uint32_t service, __unused uint32_t version, __unused uint32_t instance,
+    uint32_t node, uint32_t port)
+{
+	if (service != QMI_WDS) {
+		return;
+	}
+	if (!arrived) {
+		if (node == imswds_node && port == imswds_number) {
+			imswds_node = imswds_number = 0;
+		}
+		return;
+	}
+	imswds_node = node;
+	imswds_number = port;
+	if (ims_wanted && !ims_up && !ims_starting) {
+		ims_pdn_start();
+	}
+}
+
+/* from rmtfs_start(): the two services, announced with ours (on hello and lookups); WDS looked up when it comes */
+static void
+ims_servers_start(void)
+{
+	if (!ims_option()) {
+		tell("mpss: ims: OFF (texts go by LTE signalling, as on 16.5 when they worked; ims=1: on)\n");
+		return;
+	}
+	if (imsdcm_port == NULL) {
+		imsdcm_port = qrtr_open(imsdcm_receive, NULL, NULL);
+	}
+	if (imsrtp_port == NULL) {
+		imsrtp_port = qrtr_open(imsrtp_receive, NULL, NULL);
+	}
+	if (imswds_port == NULL) {
+		imswds_port = qrtr_open(imswds_receive, imswds_server, NULL);
+		if (imswds_port != NULL) {
+			qrtr_lookup(imswds_port, QMI_WDS, 0, 0);
+		}
+	}
+	if (imsdcm_port != NULL) {
+		our_servers[4].service = IMS_DCM_SERVICE;
+		our_servers[4].instance = 1;            /* version 1, instance 0 (as HyperOS's) */
+		our_servers[4].port = imsdcm_port->number;
+	}
+	if (imsrtp_port != NULL) {
+		our_servers[5].service = IMS_RTP_SERVICE;
+		our_servers[5].instance = 1;
+		our_servers[5].port = imsrtp_port->number;
+	}
+	tell("mpss: ims: services 0x302 (IMS data) and 0x28 (IMS RTP) offered to the modem\n");
+}
+
+static void
+ims_servers_stop(void)
+{
+	struct hakios_qrtr_port **ports[] = { &imsdcm_port, &imsrtp_port, &imswds_port };
+
+	for (unsigned i = 0; i < 3; i++) {
+		if (*ports[i] != NULL) {
+			qrtr_close(*ports[i]);
+			*ports[i] = NULL;
+		}
+	}
+	imswds_node = imswds_number = imswds_handle = 0;
+	ims_client_node = ims_client_port = 0;
+	ims_wanted = ims_up = ims_starting = ims_given_up = false;
+}
+
+/*
+ * ---- the modem's own diag log: its IMS SIP messages (popsicle, 2026-12-10, boot-arg modem_diag=1) ---------------------
+ * Why: an incoming VoLTE call reaches the modem and is answered (QMI VOICE: incoming -> conversation), yet the caller hears
+ * no ringing and no answer, and every call's sound is silent: only the SIP messages themselves tell which step is missing.
+ * On HyperOS diag_mdlog got them (12-05: log code 0x156E carries each SIP message as text). This modem offers no "DIAG"
+ * GLINK channel; its diag is Qualcomm's "diag over sockets" (diagfwd_socket.c, ~/port/ref/qcom-diag): QRTR service 0x1001,
+ * the application processor the SERVER of the control (instance 0) and data (instance 2) sockets of the modem (instance
+ * base 0); the modem's diag connects to them. Then (diagfwd_cntl.c, diag_masks.c):
+ *   - the modem sends its feature mask (control 8); answered with ours: feature-mask support, mask centralization,
+ *     sockets, and diag-id where the modem has it (bits 0, 11, 13, 15; never "HDLC encoded on the apps side": the
+ *     modem keeps framing its packets HDLC);
+ *   - with diag-id, it asks for an id per process (control 33, its name; "root" the main one): answered with 1, 2, ...;
+ *     the masks go once the root's is answered, or right after the feature mask without diag-id;
+ *   - the log mask (control 9) of equipment 1, items 0x560-0x5ff (the IMS codes: 0x156E SIP, 0x1568 RTP ...) and the
+ *     real-time mode (control 3);
+ *   - its log packets come to the data socket, HDLC framed (0x7d escapes, a CRC, 0x7e at the end): 0x10, more, length,
+ *     length, code, time (8), payload. 0x156E: the SIP text is printed (start line and the headers that matter to a call
+ *     and its preconditions); every other code counted, the counts printed every 10 s while they change.
+ * Never written to the modem but these control messages; modem_diag=0 (the default): none of it.
+ */
+#define DIAG_SERVICE            0x1001u
+#define DIAG_ITEMS              0xa00u          /* (sip4) equipment 1's mask covers items 0..0x9ff, as HyperOS's (0x140 bytes) */
+#define DIAG_ITEMS_LAST         0x9ffu
+static bool diag_apps_encode;                   /* (sip4) we said "apps-side encoding": raw commands, 7e 01 len framing */
+static struct hakios_qrtr_port *diag_cntl_port, *diag_data_port;
+static uint32_t diag_cntl_node, diag_cntl_from, diag_next_id = 1;
+static bool diag_cntl_known, diag_has_id, diag_masks_sent;
+static uint8_t diag_frame[16384];
+static uint32_t diag_frame_at;
+static bool diag_escape, diag_overflow;
+static struct {
+	uint16_t code;
+	uint32_t count;
+} diag_codes[24];
+static uint32_t diag_logs, diag_frames, diag_sips, diag_said_logs;
+static uint64_t diag_said_at;
+
+static void
+diag_cntl_send(const void *data, uint32_t length)
+{
+	if (diag_cntl_port != NULL && diag_cntl_known) {
+		int error = qrtr_send(diag_cntl_port, diag_cntl_node, diag_cntl_from, data, length);
+
+		if (error != 0) {
+			printf("mpss: diag: control message %u (%u bytes) NOT SENT: error %d\n", *(const uint32_t *)data, length, error);
+		}
+	}
+}
+
+/*
+ * (sip3) The classic way too, as QXDM does it: diag command 0x73 (DIAG_LOG_CONFIG_F) to the modem's diag COMMAND server
+ * (service 0x1001, raw instance 1, it announces it once our control socket is answered), HDLC framed (CRC-16/X.25, 0x7d
+ * escapes, 0x7e at the end): first "the ID ranges" (operation 1: each equipment's last item), then "set the mask"
+ * (operation 3) of equipment 1 with the IMS items 0x560-0x5ff. Its answers come back to our command port.
+ */
+static struct hakios_qrtr_port *diag_cmd_port;
+static uint32_t diag_cmd_node, diag_cmd_to, diag_cmd_last1;
+static bool diag_cmd_known, diag_cmd_ranges_asked, diag_cmd_mask_sent;
+static uint8_t diag_cmd_out[2 * (16 + DIAG_ITEMS / 8) + 8];
+
+static uint16_t
+diag_crc(const uint8_t *p, uint32_t n)
+{
+	uint16_t crc = 0xffff;
+
+	for (uint32_t i = 0; i < n; i++) {
+		crc ^= p[i];
+		for (unsigned b = 0; b < 8; b++) {
+			crc = (crc & 1) ? (uint16_t)((crc >> 1) ^ 0x8408) : (uint16_t)(crc >> 1);
+		}
+	}
+	return (uint16_t)~crc;
+}
+
+static void
+diag_cmd_send(const uint8_t *p, uint32_t n, const char *what)
+{
+	uint16_t crc = diag_crc(p, n);
+	uint32_t at = 0;
+	int error;
+	/* (sip4) FROM OUR DATA SOCKET, as HyperOS's diag-router (its replies and the logs come back to the sender), and raw
+	 * when the apps' encoding was agreed (the modem then frames its packets 7e 01 len .. 7e itself) */
+	struct hakios_qrtr_port *from = diag_data_port != NULL ? diag_data_port : diag_cmd_port;
+
+	if (from == NULL || !diag_cmd_known) {
+		return;
+	}
+	if (diag_apps_encode) {
+		error = qrtr_send(from, diag_cmd_node, diag_cmd_to, p, n);
+		printf("mpss: diag: command %s (%u bytes, raw) from our data port to node %u port %u: %s (%d)\n", what, n,
+		    diag_cmd_node, diag_cmd_to, error == 0 ? "sent" : "NOT SENT", error);
+		return;
+	}
+	for (uint32_t i = 0; i < n + 2 && at + 3 < sizeof(diag_cmd_out); i++) {
+		uint8_t b = i < n ? p[i] : (uint8_t)(i == n ? crc & 0xff : crc >> 8);
+
+		if (b == 0x7e || b == 0x7d) {
+			diag_cmd_out[at++] = 0x7d;
+			b ^= 0x20;
+		}
+		diag_cmd_out[at++] = b;
+	}
+	diag_cmd_out[at++] = 0x7e;
+	error = qrtr_send(from, diag_cmd_node, diag_cmd_to, diag_cmd_out, at);
+	printf("mpss: diag: command %s (%u bytes) to node %u port %u: %s (%d)\n", what, at, diag_cmd_node, diag_cmd_to,
+	    error == 0 ? "sent" : "NOT SENT", error);
+}
+
+static void
+diag_cmd_set_mask(uint32_t last)
+{
+	struct __attribute__((packed)) {
+		uint8_t code, pad[3];
+		uint32_t operation, equipment, items;
+		uint8_t mask[DIAG_ITEMS / 8];
+	} set;
+	uint32_t items = MIN(last + 1, DIAG_ITEMS);
+
+	if (items <= 0x56e) {
+		printf("mpss: diag: equipment 1 ends at item %#x: 0x156e not among them, the IMS mask not set\n", last);
+		return;
+	}
+	bzero(&set, sizeof(set));
+	set.code = 0x73;
+	set.operation = 3;
+	set.equipment = 1;
+	set.items = items;
+	for (uint32_t item = 0x560; item < items; item++) {
+		set.mask[item / 8] |= (uint8_t)(1u << (item % 8));
+	}
+	diag_cmd_mask_sent = true;
+	diag_cmd_send((const uint8_t *)&set, 16 + (items + 7) / 8, "LOG_CONFIG set mask (equipment 1, 0x1560-)");
+}
+
+static void
+diag_cmd_try(void)
+{
+	static const uint8_t ranges[] = { 0x73, 0, 0, 0, 1, 0, 0, 0 };
+	static const uint8_t guid[] = { 0x80, 0x12, 0x16, 0x08, 0x01, 0x00, 0x00, 0x00 };    /* HyperOS's first: QShrink4 GUID */
+
+	if (diag_cmd_known && diag_masks_sent && !diag_cmd_ranges_asked) {
+		diag_cmd_ranges_asked = true;
+		diag_cmd_send(guid, sizeof(guid), "QSR4 GUID (HyperOS's first)");
+		diag_cmd_send(ranges, sizeof(ranges), "LOG_CONFIG ID ranges");
+	}
+}
+
+static void diag_cmd_answer(const uint8_t *r, uint32_t n);
+
+/* the command server's answers: HDLC, one a datagram */
+static void
+diag_cmd_receive(__unused void *context, __unused uint32_t node, __unused uint32_t port, const void *data, size_t length)
+{
+	const uint8_t *m = data;
+	uint8_t r[256];
+	uint32_t n = 0;
+	bool escape = false;
+
+	for (size_t i = 0; i < length && n < sizeof(r); i++) {
+		uint8_t b = m[i];
+
+		if (b == 0x7e) {
+			break;
+		}
+		if (b == 0x7d) {
+			escape = true;
+			continue;
+		}
+		r[n++] = escape ? b ^ 0x20 : b;
+		escape = false;
+	}
+	n = n >= 2 ? n - 2 : 0;                         /* (less the CRC) */
+	diag_cmd_answer(r, n);
+}
+
+/* a command's answer (sip4: also from the data socket, diag_packet) */
+static void
+diag_cmd_answer(const uint8_t *r, uint32_t n)
+{
+	if (n >= 12 && r[0] == 0x73) {
+		uint32_t operation, status;
+
+		memcpy(&operation, r + 4, 4);
+		memcpy(&status, r + 8, 4);
+		if (operation == 1 && n >= 12 + 8) {
+			memcpy(&diag_cmd_last1, r + 12 + 4, 4);
+			printf("mpss: diag: command answer: ID ranges (status %u): equipment 1 last item %#x\n", status, diag_cmd_last1);
+			if (!diag_cmd_mask_sent) {
+				diag_cmd_set_mask(diag_cmd_last1);
+			}
+		} else {
+			printf("mpss: diag: command answer: LOG_CONFIG operation %u status %u (0 = done)\n", operation, status);
+		}
+		return;
+	}
+	printf("mpss: diag: command answer: %u bytes, %02x %02x %02x %02x %02x %02x %02x %02x\n", n, n > 0 ? r[0] : 0, n > 1 ? r[1] : 0,
+	    n > 2 ? r[2] : 0, n > 3 ? r[3] : 0, n > 4 ? r[4] : 0, n > 5 ? r[5] : 0, n > 6 ? r[6] : 0, n > 7 ? r[7] : 0);
+}
+
+/* the modem's command server (raw instance 1 = version 1, instance 0 here) */
+static void
+diag_cmd_server(__unused void *context, bool arrived, __unused uint32_t service, uint32_t version, uint32_t instance,
+    uint32_t node, uint32_t port)
+{
+	if (version != 1 || instance != 0) {
+		return;
+	}
+	diag_cmd_known = arrived;
+	diag_cmd_node = node;
+	diag_cmd_to = port;
+	printf("mpss: diag: the modem's diag command server %s (node %u port %u)\n", arrived ? "is there" : "has gone", node, port);
+	diag_cmd_try();
+}
+
+static void
+diag_send_masks(void)
+{
+	struct __attribute__((packed)) {
+		uint32_t id, length;
+		uint8_t stream, status, equipment;
+		uint32_t items, size;
+		uint8_t mask[DIAG_ITEMS / 8];
+	} log;
+	struct __attribute__((packed)) {
+		uint32_t id, length, version, sleep_vote, real_time, use_nrt, commit, sleep_threshold, sleep_time, drain, stale;
+	} mode = { 3, 36, 1, 1, 1, 0, 0, 0, 0, 0, 0 };
+
+	bzero(&log, sizeof(log));
+	log.id = 9;                                     /* DIAG_CTRL_MSG_LOG_MASK */
+	log.length = 11 + sizeof(log.mask);
+	log.stream = 1;
+	log.status = 3;                                 /* DIAG_CTRL_MASK_VALID */
+	log.equipment = 1;
+	log.items = DIAG_ITEMS_LAST;                    /* (sip4: 0x9ff and 0x140 bytes, HyperOS's exact header) */
+	log.size = sizeof(log.mask);
+	for (uint32_t item = 0x560; item < 0x600; item++) {
+		log.mask[item / 8] |= (uint8_t)(1u << (item % 8));
+	}
+	diag_cntl_send(&log, sizeof(log));
+	diag_cntl_send(&mode, sizeof(mode));
+	diag_masks_sent = true;
+	printf("mpss: diag: log mask (equipment 1, 0x1560-0x15ff: the IMS codes) and real-time mode sent\n");
+	diag_cmd_try();
+}
+
+/* The modem's control messages (several may share a datagram). From the link's thread. */
+static void
+diag_cntl_receive(__unused void *context, uint32_t node, uint32_t port, const void *data, size_t length)
+{
+	const uint8_t *m = data;
+
+	if (!diag_cntl_known || diag_cntl_from != port || diag_cntl_node != node) {
+		diag_cntl_node = node;
+		diag_cntl_from = port;
+		diag_cntl_known = true;
+		printf("mpss: diag: THE MODEM'S DIAG CONNECTED to our control socket (node %u port %u)\n", node, port);
+	}
+	for (size_t at = 0; at + 8 <= length;) {
+		uint32_t id, size;
+
+		memcpy(&id, m + at, 4);
+		memcpy(&size, m + at + 4, 4);
+		if (at + 8 + size > length) {
+			printf("mpss: diag: control message %u of %u bytes past the datagram's %zu: dropped\n", id, size, length);
+			return;
+		}
+		if (id == 8 && size >= 4) {             /* DIAG_CTRL_MSG_FEATURE: its length, the mask */
+			uint32_t mask_length;
+			uint8_t f[4] = { 0 };
+			struct __attribute__((packed)) {
+				uint32_t id, length, mask_length;
+				uint8_t mask[4];
+			} ours = { 8, 8, 4, { 1u << 0, 0, 0, 0 } };
+
+			memcpy(&mask_length, m + at + 8, 4);
+			memcpy(f, m + at + 12, MIN(MIN(mask_length, 4u), size - 4));
+			diag_has_id = (f[1] & (1u << (15 - 8))) != 0;
+			ours.mask[1] = (uint8_t)(1u << (11 - 8) | 1u << (13 - 8) | (diag_has_id ? 1u << (15 - 8) : 0));
+			/* (sip4) as HyperOS's diag-router (its data: "07 00 len" diag-id header + "7e 01 len .. 7e"): apps-side
+			 * encoding (bit 6) and header untagging (bit 16) where the modem offers them; modem_diag_hdlc=1: neither */
+			if (!option("modem_diag_hdlc")) {
+				diag_apps_encode = (f[0] & (1u << 6)) != 0;
+				ours.mask[0] |= (uint8_t)(diag_apps_encode ? 1u << 6 : 0);
+				ours.mask[2] |= (uint8_t)(f[2] & 1u);
+			}
+			diag_cntl_send(&ours, sizeof(ours));
+			printf("mpss: diag: the modem's features %02x %02x %02x %02x (%u bytes): ours sent; diag-id %s\n", f[0], f[1], f[2],
+			    f[3], mask_length, diag_has_id ? "yes: the masks after the root's id" : "no: the masks now");
+			if (!diag_has_id) {
+				diag_send_masks();
+			}
+		} else if (id == 33 && size >= 4) {     /* DIAG_CTRL_MSG_DIAGID: version, (v2: features), the process's name */
+			uint32_t version, name_at = 8 + 4 + 4, feature_length = 0;
+			char name[32] = "";
+			struct __attribute__((packed)) {
+				uint32_t id, length, version, diag_id;
+				char name[30];
+			} answer;
+
+			memcpy(&version, m + at + 8, 4);
+			if (version == 2 && size >= 12) {
+				memcpy(&feature_length, m + at + 8 + 8, 4);
+				name_at = 8 + 4 + 4 + 4 + MIN(feature_length, 64u);
+			}
+			if (name_at < 8 + size) {
+				strlcpy(name, (const char *)m + at + name_at, MIN(sizeof(name), 8 + size - name_at + 1));
+			}
+			bzero(&answer, sizeof(answer));
+			answer.id = 33;
+			answer.version = 1;
+			answer.diag_id = diag_next_id++;
+			strlcpy(answer.name, name, sizeof(answer.name));
+			answer.length = 4 + 4 + (uint32_t)strlen(answer.name) + 1;
+			diag_cntl_send(&answer, 8 + answer.length);
+			printf("mpss: diag: id %u for \"%s\" (version %u)\n", answer.diag_id, name, version);
+			if (strnstr(name, "root", sizeof(name)) != NULL && !diag_masks_sent) {
+				diag_send_masks();
+			}
+		} else if (id != 1) {                   /* (1: command registrations, many: not said) */
+			printf("mpss: diag: control message %u (%u bytes)\n", id, size);
+		}
+		at += 8 + size;
+	}
+}
+
+/* 0x156E: the SIP message as text after a binary head; its start line and the lines that matter to a call */
+static void
+diag_sip(const uint8_t *p, uint32_t n)
+{
+	static const char *const wanted[] = { "Via:", "CSeq:", "Reason:", "Warning:", "Require:", "Supported:", "RSeq:", "RAck:",
+		                              "Contact:", "Content-Type:", "Content-Length:", "P-Early-Media:", "Session-Expires:",
+		                              "m=", "c=", "a=curr:", "a=des:", "a=conf:", "a=sendrecv", "a=recvonly", "a=sendonly",
+		                              "a=inactive", "a=rtpmap:", "b=AS:" };
+	uint32_t start = n, lines = 0;
+	char head[3 * 12 + 1] = "";
+
+	for (uint32_t i = 0; i + 7 <= n; i++) {
+		if (memcmp(p + i, "SIP/2.0", 7) == 0) {
+			start = i;
+			while (start > 0 && p[start - 1] >= 0x20 && p[start - 1] < 0x7f) {
+				start--;
+			}
+			break;
+		}
+	}
+	diag_sips++;
+	for (uint32_t i = 0; i < MIN(start, 12u); i++) {
+		snprintf(head + 3 * i, 4, "%02x ", p[i]);
+	}
+	if (start == n) {
+		printf("mpss: diag: sip %u: no text in %u bytes (head %s)\n", diag_sips, n, head);
+		return;
+	}
+	for (uint32_t at = start; at < n && lines < 40;) {
+		uint32_t end = at;
+		char line[168];
+
+		while (end < n && p[end] != '\r' && p[end] != '\n' && p[end] != 0) {
+			end++;
+		}
+		if (end > at) {
+			bool show = at == start;
+
+			for (unsigned w = 0; w < sizeof(wanted) / sizeof(wanted[0]) && !show; w++) {
+				size_t k = strlen(wanted[w]);
+
+				show = end - at >= k && strncasecmp((const char *)p + at, wanted[w], k) == 0;
+			}
+			if (show) {
+				strlcpy(line, (const char *)p + at, MIN(sizeof(line), (size_t)(end - at) + 1));
+				printf("mpss: diag: sip %u%s %s\n", diag_sips, at == start ? ":" : " |", line);
+				if (at == start) {
+					printf("mpss: diag: sip %u | (head %s, %u bytes)\n", diag_sips, head, n);
+				}
+				lines++;
+			}
+		}
+		if (end < n && p[end] == 0) {
+			break;
+		}
+		at = end + 1;
+	}
+}
+
+static void
+diag_packet(const uint8_t *p, uint32_t n)
+{
+	uint16_t code;
+	uint64_t now = mach_absolute_time(), ns;
+
+	diag_frames++;
+	if (n >= 8 + 16 && p[0] == 0x98) {              /* (sip3) the multi-SIM / diag-id wrapper HyperOS's capture shows: 98 01 00 00 01 00 00 00 */
+		p += 8;
+		n -= 8;
+	}
+	if (n > 0 && (p[0] == 0x73 || p[0] == 0x80 || p[0] == 0x4b)) {     /* (sip4) answers to our commands come here too */
+		diag_cmd_answer(p, n);
+		return;
+	}
+	if (n < 16 || p[0] != 0x10) {
+		static uint32_t others;
+
+		if (n > 0 && others++ < 8) {
+			printf("mpss: diag: a frame of %u bytes that is no log: %02x %02x %02x %02x %02x %02x %02x %02x\n", n, p[0],
+			    n > 1 ? p[1] : 0, n > 2 ? p[2] : 0, n > 3 ? p[3] : 0, n > 4 ? p[4] : 0, n > 5 ? p[5] : 0, n > 6 ? p[6] : 0,
+			    n > 7 ? p[7] : 0);
+		}
+		return;
+	}
+	code = (uint16_t)(p[6] | p[7] << 8);
+	diag_logs++;
+	for (unsigned i = 0; i < sizeof(diag_codes) / sizeof(diag_codes[0]); i++) {
+		if (diag_codes[i].code == code || diag_codes[i].count == 0) {
+			diag_codes[i].code = code;
+			diag_codes[i].count++;
+			break;
+		}
+	}
+	if (code == 0x156E) {
+		diag_sip(p + 16, n - 16);
+	}
+	absolutetime_to_nanoseconds(now - diag_said_at, &ns);
+	if (ns >= 10ull * NSEC_PER_SEC && diag_logs != diag_said_logs) {
+		char text[24 * 14 + 1];
+		size_t at = 0;
+
+		text[0] = 0;
+		for (unsigned i = 0; i < sizeof(diag_codes) / sizeof(diag_codes[0]) && diag_codes[i].count != 0; i++) {
+			at += (size_t)snprintf(text + at, sizeof(text) - MIN(at, sizeof(text)), " %04x:%u", diag_codes[i].code,
+			    diag_codes[i].count);
+			if (at >= sizeof(text)) {
+				break;
+			}
+		}
+		printf("mpss: diag: %u logs in %u frames, %u SIP; by code:%s\n", diag_logs, diag_frames, diag_sips, text);
+		diag_said_at = now;
+		diag_said_logs = diag_logs;
+	}
+}
+
+/* The data socket: HDLC frames (one or many a datagram, or one across datagrams). From the link's thread. */
+static void
+diag_data_receive(__unused void *context, __unused uint32_t node, __unused uint32_t port, const void *data, size_t length)
+{
+	const uint8_t *m = data;
+	static bool said;
+
+	if (!said) {
+		said = true;
+		printf("mpss: diag: THE MODEM'S FIRST LOG DATA (%zu bytes, begins %02x %02x %02x %02x)\n", length, length > 0 ? m[0] : 0,
+		    length > 1 ? m[1] : 0, length > 2 ? m[2] : 0, length > 3 ? m[3] : 0);
+	}
+	/*
+	 * (non-HDLC: 0x7e 0x01 length16 payload 0x7e, as a peripheral sends with the apps' encoding; sip4: each may carry
+	 * the untag header "diag-id 00 length16" before it, as HyperOS's "07 00 3f 00 7e 01 3a 00 ..."; many a datagram)
+	 */
+	size_t i = 0;
+
+	while (diag_frame_at == 0 && i + 5 <= length) {
+		if (m[i] == 0x7e && m[i + 1] == 0x01) {
+			uint32_t n = (uint32_t)(m[i + 2] | m[i + 3] << 8);
+
+			if (i + 4 + n >= length || m[i + 4 + n] != 0x7e) {
+				break;
+			}
+			diag_packet(m + i + 4, n);
+			i += 5 + n;
+		} else if (i + 6 <= length && m[i + 1] == 0 && m[i + 4] == 0x7e && m[i + 5] == 0x01) {
+			i += 4;
+		} else {
+			break;
+		}
+	}
+	if (i == length) {
+		return;
+	}
+	for (; i < length; i++) {
+		uint8_t b = m[i];
+
+		if (b == 0x7e) {
+			if (diag_frame_at >= 2 && !diag_overflow) {
+				diag_packet(diag_frame, diag_frame_at - 2);      /* (less the CRC) */
+			}
+			diag_frame_at = 0;
+			diag_escape = diag_overflow = false;
+			continue;
+		}
+		if (b == 0x7d) {
+			diag_escape = true;
+			continue;
+		}
+		if (diag_escape) {
+			b ^= 0x20;
+			diag_escape = false;
+		}
+		if (diag_frame_at < sizeof(diag_frame)) {
+			diag_frame[diag_frame_at++] = b;
+		} else {
+			diag_overflow = true;
+		}
+	}
+}
+
+/* from rmtfs_start(): the two servers, announced with ours */
+static void
+diag_servers_start(void)
+{
+	if (!option("modem_diag")) {
+		return;
+	}
+	if (diag_cntl_port == NULL) {
+		diag_cntl_port = qrtr_open(diag_cntl_receive, NULL, NULL);
+	}
+	if (diag_data_port == NULL) {
+		diag_data_port = qrtr_open(diag_data_receive, NULL, NULL);
+	}
+	if (diag_cmd_port == NULL) {
+		diag_cmd_port = qrtr_open(diag_cmd_receive, diag_cmd_server, NULL);
+		if (diag_cmd_port != NULL) {
+			(void)qrtr_lookup(diag_cmd_port, DIAG_SERVICE, 0, 0);
+		}
+	}
+	if (diag_cntl_port == NULL || diag_data_port == NULL) {
+		tell("mpss: diag: no ports for the diag sockets\n");
+		return;
+	}
+	our_servers[6].service = DIAG_SERVICE;
+	our_servers[6].instance = 0;                    /* the modem's control socket */
+	our_servers[6].port = diag_cntl_port->number;
+	our_servers[7].service = DIAG_SERVICE;
+	our_servers[7].instance = 2;                    /* its data socket */
+	our_servers[7].port = diag_data_port->number;
+	tell("mpss: diag: the modem's diag sockets offered (service 0x1001, instances 0 and 2: modem_diag=1)\n");
+}
+
+static void
+diag_servers_stop(void)
+{
+	struct hakios_qrtr_port **ports[] = { &diag_cntl_port, &diag_data_port, &diag_cmd_port };
+
+	diag_cmd_known = diag_cmd_ranges_asked = diag_cmd_mask_sent = false;
+	for (unsigned i = 0; i < 3; i++) {
+		if (*ports[i] != NULL) {
+			qrtr_close(*ports[i]);
+			*ports[i] = NULL;
+		}
+	}
+	diag_cntl_known = diag_masks_sent = false;
+	diag_next_id = 1;
+	diag_frame_at = 0;
+}
+
+/*
+ * ---- the modem told that the audio DSP is up: SSCTL subsystem event (popsicle, 2026-12-10, sip4) -----------------------
+ * Why: every VoLTE call ends with "Internal Codec Failure" (QMI VOICE end reason 333) right at ALERTING, while our audio-DSP
+ * voice graphs are up and HyperOS's DSP sequence is ours to the byte. Linux (drivers/remoteproc/qcom_sysmon.c,
+ * ~/port/ref/linux-remoteproc) tells each DSP of the others: when the modem comes up, sysmon_start() sends it, through
+ * its SSCTL service (QMI 43, version 2, instance 0x12 = 18), SUBSYS_EVENT_REQ 0x23 {0x01: name, 0x02: event 1 =
+ * AFTER_POWERUP, 0x10: 0 = FORCED} for every DSP already running. We never did: the modem's voice may think the audio DSP
+ * (its vocoder's home) is not there. Sent for "lpass" (Qualcomm's name for the audio DSP downstream; then "adsp",
+ * upstream's, if refused), once the modem's SSCTL service shows up (the audio DSP is up long before: adsp=1).
+ * modem_no_ssctl=1: not sent.
+ */
+static struct hakios_qrtr_port *ssctl_port;
+static uint32_t ssctl_node, ssctl_to, ssctl_name_at;
+static uint16_t ssctl_txn = 0x500;
+static const char *const ssctl_names[] = { "lpass", "adsp" };
+
+static void
+ssctl_send_event(void)
+{
+	const char *name = ssctl_names[ssctl_name_at];
+	size_t n = strlen(name);
+	uint8_t m[7 + 3 + 1 + 15 + 3 + 4 + 3 + 4];
+	uint32_t at = 7, length;
+	int error;
+
+	m[0] = 0;                                       /* request */
+	m[1] = (uint8_t)ssctl_txn;
+	m[2] = (uint8_t)(ssctl_txn >> 8);
+	m[3] = 0x23;                                    /* SSCTL_SUBSYS_EVENT_REQ */
+	m[4] = 0;
+	m[at++] = 0x01;                                 /* the subsystem's name: length byte + text */
+	m[at++] = (uint8_t)(1 + n);
+	m[at++] = 0;
+	m[at++] = (uint8_t)n;
+	memcpy(m + at, name, n);
+	at += (uint32_t)n;
+	m[at++] = 0x02;                                 /* the event: 1 = AFTER_POWERUP */
+	m[at++] = 4;
+	m[at++] = 0;
+	m[at++] = 1; m[at++] = 0; m[at++] = 0; m[at++] = 0;
+	m[at++] = 0x10;                                 /* event driven: 0 = FORCED (as Linux) */
+	m[at++] = 4;
+	m[at++] = 0;
+	m[at++] = 0; m[at++] = 0; m[at++] = 0; m[at++] = 0;
+	length = at - 7;
+	m[5] = (uint8_t)length;
+	m[6] = (uint8_t)(length >> 8);
+	error = qrtr_send(ssctl_port, ssctl_node, ssctl_to, m, at);
+	tell("mpss: ssctl: told the modem \"%s\" is up (subsystem event, txn %#x): %s (%d)\n", name, ssctl_txn,
+	    error == 0 ? "sent" : "NOT SENT", error);
+	ssctl_txn++;
+}
+
+static void
+ssctl_receive(__unused void *context, __unused uint32_t node, __unused uint32_t port, const void *data, size_t length)
+{
+	const uint8_t *m = data;
+	uint16_t size = 0;
+	const uint8_t *v;
+	uint16_t result = 0xffff, error = 0xffff;
+
+	if (length < 7 || m[0] != 2) {
+		return;
+	}
+	if ((v = qmi_tlv(m, length, 0x02, &size)) != NULL && size >= 4) {
+		result = (uint16_t)(v[0] | v[1] << 8);
+		error = (uint16_t)(v[2] | v[3] << 8);
+	}
+	tell("mpss: ssctl: the modem answers the \"%s\" event (msg %#x): result %u error %u%s\n", ssctl_names[ssctl_name_at],
+	    m[3] | m[4] << 8, result, error, result == 0 ? " = TAKEN" : "");
+	if (result != 0 && ssctl_name_at + 1 < sizeof(ssctl_names) / sizeof(ssctl_names[0])) {
+		ssctl_name_at++;
+		ssctl_send_event();
+	}
+}
+
+static void
+ssctl_server(__unused void *context, bool arrived, __unused uint32_t service, uint32_t version, uint32_t instance,
+    uint32_t node, uint32_t port)
+{
+	if (!arrived || version != 2 || instance != 18) {
+		return;
+	}
+	ssctl_node = node;
+	ssctl_to = port;
+	ssctl_name_at = 0;
+	ssctl_send_event();
+}
+
+static void
+ssctl_events_start(void)
+{
+	if (option("modem_no_ssctl")) {
+		tell("mpss: ssctl: the modem is not told of the audio DSP (modem_no_ssctl=1)\n");
+		return;
+	}
+	if (ssctl_port == NULL) {
+		ssctl_port = qrtr_open(ssctl_receive, ssctl_server, NULL);
+		if (ssctl_port != NULL) {
+			(void)qrtr_lookup(ssctl_port, 43, 2, 18);
+		}
+	}
+}
+
+static void
+ssctl_events_stop(void)
+{
+	if (ssctl_port != NULL) {
+		qrtr_close(ssctl_port);
+		ssctl_port = NULL;
+	}
+}
+
+/*
+ * ---- the audio DSP's state notifier, stood in for (popsicle, 2026-12-10, sip5) -----------------------------------------
+ * With the locator now saying "avs/audio" is msm/adsp/audio_pd, instance 74, the modem asks the service registry's
+ * notifier of that instance (QMI 66, version 1, instance 74: the audio DSP's own, node 5 on HyperOS, whose router is the
+ * application processor's) to tell it the domain's state. Our two QRTR links (modem, audio DSP) are not routed into one
+ * another, so the modem cannot reach the DSP's: this one, on our side, answers REGISTER_LISTENER (0x20) with the state UP
+ * (0x1fffffff, Linux's SERVREG_SERVICE_STATE_UP) for any domain, and SET_ACK (0x23) with success. modem_no_pdmap=1: none.
+ */
+#define SERVREG_NOTIFIER_SERVICE        66
+#define SERVREG_NOTIFIER_ADSP           (1u | 74u << 8)         /* version 1, instance 74 */
+#define SERVREG_REGISTER_LISTENER       0x20
+#define SERVREG_SET_ACK                 0x23
+#define SERVREG_STATE_UP                0x1fffffffu
+static struct hakios_qrtr_port *adsp_notifier_port;
+
+static void
+adsp_notifier_receive(__unused void *context, uint32_t node, uint32_t port, const void *data, size_t length)
+{
+	const uint8_t *m = data, *v;
+	uint8_t answer[7 + 7 + 7];
+	uint16_t message, size = 0;
+	char path[72] = "";
+	unsigned at = 7 + 7;
+
+	if (length < 7 || m[0] != QMI_REQUEST) {
+		return;
+	}
+	message = (uint16_t)(m[3] | m[4] << 8);
+	if ((v = qmi_tlv(m, length, 0x02, &size)) != NULL) {
+		printable(path, sizeof(path), v, size);
+	}
+	bzero(answer, sizeof(answer));
+	answer[0] = QMI_RESPONSE;
+	answer[1] = m[1];
+	answer[2] = m[2];
+	answer[3] = m[3];
+	answer[4] = m[4];
+	answer[7] = 2;                          /* result: success */
+	answer[8] = 4;
+	if (message == SERVREG_REGISTER_LISTENER) {
+		v = qmi_tlv(m, length, 0x01, &size);
+		answer[at++] = 0x10;                    /* the current state: UP */
+		answer[at++] = 4;
+		answer[at++] = 0;
+		answer[at++] = (uint8_t)SERVREG_STATE_UP;
+		answer[at++] = (uint8_t)(SERVREG_STATE_UP >> 8);
+		answer[at++] = (uint8_t)(SERVREG_STATE_UP >> 16);
+		answer[at++] = (uint8_t)(SERVREG_STATE_UP >> 24);
+		tell("mpss: servreg: THE MODEM LISTENS to \"%s\" of the audio DSP (%s): answered UP\n", path,
+		    v != NULL && size >= 1 && v[0] != 0 ? "on" : "off");
+	} else {
+		tell("mpss: servreg: the modem asks the audio DSP's notifier %#x (\"%s\"): answered success\n", message, path);
+	}
+	answer[5] = (uint8_t)(at - 7);
+	answer[6] = (uint8_t)((at - 7) >> 8);
+	(void)qrtr_send(adsp_notifier_port, node, port, answer, at);
+}
+
+static void
+adsp_notifier_start(void)
+{
+	if (option("modem_no_pdmap")) {
+		return;
+	}
+	if (adsp_notifier_port == NULL) {
+		adsp_notifier_port = qrtr_open(adsp_notifier_receive, NULL, NULL);
+	}
+	if (adsp_notifier_port != NULL) {
+		our_servers[8].service = SERVREG_NOTIFIER_SERVICE;
+		our_servers[8].instance = SERVREG_NOTIFIER_ADSP;
+		our_servers[8].port = adsp_notifier_port->number;
+	}
+}
+
+static void
+adsp_notifier_stop(void)
+{
+	if (adsp_notifier_port != NULL) {
+		qrtr_close(adsp_notifier_port);
+		adsp_notifier_port = NULL;
+	}
+}
+
+/*
+ * ---- calls, step 1 (2026-11-17): a probe of IMS (QMI IMSA, service 0x21) and VOICE (service 9) ----
+ *
+ * Calls here are VoLTE only (Swiss networks have no 2G/3G voice left), so the first question is whether the modem's IMS
+ * stack is registered. Asked when each service comes up, every answer and indication shown (probe_dump + a reading):
+ *   IMSA Get Registration Status 0x20 (TLV 0x10 u32: 0 not registered, 1 registering, 2 registered, 3 limited),
+ *        Get Services Status 0x21 (per service: 0 unavailable, 1 limited, 2 full), Register Indications 0x22 (all on)
+ *   VOICE Indication Register 0x03 (TLV 0x13 call notifications = 1) -> All Call Status indications 0x2e on a call,
+ *        Get All Call Info 0x2f
+ * Nothing is answered, dialled or ended. modem_call_probe_off=1: none of it. (2026-11-25) Only with ims=1: it also sets the
+ * modem's IMS configuration (IMSS 0x8f), which 16.5's kernel of the working texts did not.
+ */
+#define QMI_VOICE               0x09
+#define QMI_IMSA                0x21
+struct probe_client {
+	const char *name;
+	uint32_t service;
+	struct hakios_qrtr_port *port;
+	uint32_t node, number;
+	uint16_t transaction;
+};
+static struct probe_client imsa_probe = { "imsa", QMI_IMSA, NULL, 0, 0, 0x300 };
+static struct probe_client voice_probe = { "voice", QMI_VOICE, NULL, 0, 0, 0x400 };
+static struct probe_client imss_client = { "imss", 0x12, NULL, 0, 0, 0x500 };     /* (2026-11-24) IMS settings */
+static struct probe_client nas_probe = { "nas2", 0x03, NULL, 0, 0, 0x600 };      /* (2026-12-05) build-ims6.sh */
+
+static void
+probe_request(struct probe_client *c, uint16_t message, const uint8_t *tlvs, size_t length)
+{
+	uint8_t q[7 + 48];
+
+	if (c->port == NULL || c->number == 0 || length > sizeof(q) - 7) {
+		return;
+	}
+	c->transaction++;
+	q[0] = 0;
+	q[1] = (uint8_t)c->transaction; q[2] = (uint8_t)(c->transaction >> 8);
+	q[3] = (uint8_t)message; q[4] = (uint8_t)(message >> 8);
+	q[5] = (uint8_t)length; q[6] = (uint8_t)(length >> 8);
+	if (length) {
+		memcpy(q + 7, tlvs, length);
+	}
+	qrtr_send(c->port, c->node, c->number, q, 7 + length);
+}
+
+static void
+imsa_receive(__unused void *context, __unused uint32_t node, __unused uint32_t port, const void *data, size_t length)
+{
+	static const char *const registration[] = { "NOT REGISTERED", "registering", "REGISTERED", "limited" };
+	static const char *const service[] = { "unavailable", "limited", "full" };
+	const uint8_t *m = data;
+	uint16_t size = 0, message;
+	const uint8_t *v;
+
+	if (length < 7) {
+		return;
+	}
+	message = (uint16_t)(m[3] | m[4] << 8);
+	probe_dump("imsa", m, length);
+	if (m[0] == 4 && message == 0x23) {
+		/* the Registration Status indication (HyperOS 11-17: 01 registered u8, 11 status u32, 13 u32, 14 the SIP / tel URIs) */
+		uint32_t status = ~0u;
+		char uris[120] = "";
+
+		if ((v = qmi_tlv(m, length, 0x11, &size)) != NULL && size >= 4) {
+			status = (uint32_t)(v[0] | v[1] << 8 | v[2] << 16 | v[3] << 24);
+		}
+		if ((v = qmi_tlv(m, length, 0x14, &size)) != NULL && size > 1) {
+			size_t n = 0;
+
+			for (uint16_t i = 0; i < size && n + 1 < sizeof(uris); i++) {
+				uris[n++] = (v[i] >= 32 && v[i] < 127) ? (char)v[i] : ' ';
+			}
+			uris[n] = 0;
+		}
+		v = qmi_tlv(m, length, 0x01, &size);
+		voice_ims_registered = v != NULL && size >= 1 && v[0];
+		tell("mpss: imsa: IMS REGISTRATION: %s (TLV 1 = %d), status %d %s\n", v != NULL && size >= 1 && v[0] ? "REGISTERED" :
+		    "not registered", v != NULL && size >= 1 ? v[0] : -1, (int)status, uris);
+		return;
+	}
+	if (m[0] == 4 && (message == 0x24 || message == 0x26 || message == 0x45)) {
+		tell("mpss: imsa: indication %#x (%s)\n", message, message == 0x24 ? "services" : message == 0x26 ? "IMS PDN status" : "?");
+		return;
+	}
+	if (message == 0x20 || message == 0x24) {       /* answer, or the Registration Status Changed indication */
+		/* (2026-11-24: TLV 0x10 is ONE byte in the answer -- imscap5 "10:00 11:0000 12:00000000") */
+		if ((v = qmi_tlv(m, length, 0x10, &size)) != NULL && size >= 1) {
+			uint32_t r = size >= 4 ? (uint32_t)(v[0] | v[1] << 8 | v[2] << 16 | v[3] << 24) : v[0];
+			uint32_t error = ~0u;
+			const uint8_t *e = qmi_tlv(m, length, 0x11, &size);
+
+			if (e != NULL && size >= 2) {
+				error = (uint32_t)(e[0] | e[1] << 8);
+			}
+			tell("mpss: imsa: IMS IS %s (%u), registration error code %d\n", r < 4 ? registration[r] : "?", r, (int)error);
+		}
+	} else if (message == 0x21 || message == 0x25) {        /* services status: SMS 0x10, voice 0x11, VT 0x12, UT 0x14 ... */
+		static const struct { uint8_t type; const char *what; } s[] = { { 0x10, "SMS" }, { 0x11, "VOICE" }, { 0x12, "video" },
+			{ 0x14, "UT" }, { 0x16, "SMS technology" }, { 0x17, "voice technology" } };
+		char line[200] = "";
+		size_t at = 0;
+
+		for (unsigned i = 0; i < sizeof(s) / sizeof(s[0]); i++) {
+			if ((v = qmi_tlv(m, length, s[i].type, &size)) != NULL && size >= 4) {
+				uint32_t x = (uint32_t)(v[0] | v[1] << 8 | v[2] << 16 | v[3] << 24);
+				at += (size_t)snprintf(line + at, sizeof(line) - at, "%s %s (%u); ", s[i].what,
+				    s[i].type >= 0x16 ? (x == 0 ? "WWAN" : x == 1 ? "WLAN" : "?") : x < 3 ? service[x] : "?", x);
+			}
+		}
+		tell("mpss: imsa: IMS SERVICES: %s\n", line);
+	}
+}
+
+/* IMSS answers and indications: dumped (probe_dump), with each answer's result named */
+static void
+imss_receive(__unused void *context, __unused uint32_t node, __unused uint32_t port, const void *data, size_t length)
+{
+	const uint8_t *m = data;
+	uint16_t size = 0;
+	const uint8_t *v;
+
+	if (length < 7) {
+		return;
+	}
+	probe_dump("imss", m, length);
+	if (m[0] == 2 && (v = qmi_tlv(m, length, 0x02, &size)) != NULL && size >= 4) {
+		tell("mpss: imss: answer %#x: result %u, error %u\n", m[3] | m[4] << 8, v[0] | v[1] << 8, v[2] | v[3] << 8);
+	}
+}
+
+/*
+ * ---- (2026-12-09, ims10) /dev/hakios-voice: calls for iOS (route 1: our own call provider daemon) ----
+ * See work\ims-1205\build-ims10-kernel.sh for the line format.
+ */
+#define VOICE_LINES             32
+#define VOICE_LINE              112
+static LCK_MTX_DECLARE(voice_lock, &mpss_lock_group);
+static char voice_lines[VOICE_LINES][VOICE_LINE];
+static unsigned voice_head, voice_tail;
+static int voice_major = -1;
+static uint32_t voice_dropped;
+
+static void
+voice_put(const char *line)
+{
+	lck_mtx_lock(&voice_lock);
+	if ((voice_head + 1) % VOICE_LINES == voice_tail) {
+		voice_tail = (voice_tail + 1) % VOICE_LINES;     /* (full: the oldest goes) */
+		voice_dropped++;
+	}
+	strlcpy(voice_lines[voice_head], line, VOICE_LINE);
+	voice_head = (voice_head + 1) % VOICE_LINES;
+	lck_mtx_unlock(&voice_lock);
+}
+
+/* one request to the modem's VOICE service, any size up to 96 bytes of TLVs */
+static void
+voice_request(uint16_t message, const uint8_t *tlvs, size_t length)
+{
+	uint8_t q[7 + 96];
+	struct probe_client *c = &voice_probe;
+
+	if (c->port == NULL || c->number == 0 || length > sizeof(q) - 7) {
+		tell("mpss: voice: command %#x NOT SENT (no voice service yet)\n", message);
+		return;
+	}
+	lck_mtx_lock(&voice_lock);
+	c->transaction++;
+	q[0] = 0;
+	q[1] = (uint8_t)c->transaction; q[2] = (uint8_t)(c->transaction >> 8);
+	lck_mtx_unlock(&voice_lock);
+	q[3] = (uint8_t)message; q[4] = (uint8_t)(message >> 8);
+	q[5] = (uint8_t)length; q[6] = (uint8_t)(length >> 8);
+	if (length) {
+		memcpy(q + 7, tlvs, length);
+	}
+	qrtr_send(c->port, c->node, c->number, q, 7 + length);
+}
+
+
+/* (12-09 ims11) boot-arg voice_test: 1 = answer an incoming call (below), 2 = DIAL voice_dial's number (voice_dial_thread),
+ * (12-10) 3 = both */
+static uint32_t
+voice_test_mode(void)
+{
+	uint32_t v = 0;
+
+	PE_parse_boot_argn("voice_test", &v, sizeof(v));
+	return v;
+}
+
+static void
+voice_nap(uint32_t ms)
+{
+	static int nap;
+
+	assert_wait_timeout((event_t)&nap, THREAD_UNINT, ms, NSEC_PER_MSEC);
+	(void)thread_block(THREAD_CONTINUE_NULL);
+}
+
+static volatile int voice_dial_id = -1;
+
+/*
+ * (12-09 ims11) voice_test=2 voice_dial=NUMBER [voice_dial_secs=45]: the kernel dials NUMBER 15 s after IMS registers
+ * and ends the call voice_dial_secs later -- the call audio's self-test (a voicemail number: its greeting = the earpiece,
+ * a message left and played back later = the mics). The number is never logged.
+ */
+static void
+voice_dial_thread(__unused void *parameter, __unused wait_result_t result)
+{
+	char number[49];
+	uint8_t t[3 + 48];
+	uint32_t secs = 45, waited = 0;
+	size_t n;
+
+	bzero(number, sizeof(number));
+	if (!PE_parse_boot_arg_str("voice_dial", number, (int)sizeof(number)) || (n = strlen(number)) == 0 || n > 48) {
+		tell("mpss: voice: TEST DIAL: no voice_dial number\n");
+		thread_terminate(current_thread());
+	}
+	for (size_t i = 0; i < n; i++) {
+		if (!((number[i] >= '0' && number[i] <= '9') || number[i] == '+' || number[i] == '*' || number[i] == '#')) {
+			tell("mpss: voice: TEST DIAL: voice_dial is not a number\n");
+			thread_terminate(current_thread());
+		}
+	}
+	PE_parse_boot_argn("voice_dial_secs", &secs, sizeof(secs));
+	secs = MIN(MAX(secs, 10u), 300u);
+	while (!voice_ims_registered && waited < 600) {
+		voice_nap(1000);
+		waited++;
+	}
+	if (!voice_ims_registered) {
+		tell("mpss: voice: TEST DIAL: IMS never registered: nothing dialed\n");
+		thread_terminate(current_thread());
+	}
+	voice_nap(15000);
+	t[0] = 0x01;
+	t[1] = (uint8_t)n;
+	t[2] = 0;
+	memcpy(t + 3, number, n);
+	voice_dial_id = -1;
+	tell("mpss: voice: TEST DIAL: dialing (%zu digits); the call ends after %u s\n", n, secs);
+	voice_request(0x20, t, 3 + n);
+	voice_nap(secs * 1000);
+	if (voice_dial_id >= 0) {
+		uint8_t e[4] = { 0x01, 1, 0, (uint8_t)voice_dial_id };
+
+		tell("mpss: voice: TEST DIAL: ending call %d\n", voice_dial_id);
+		voice_request(0x21, e, sizeof(e));
+	} else {
+		tell("mpss: voice: TEST DIAL: no call id came back: nothing to end\n");
+	}
+	thread_terminate(current_thread());
+}
+
+/* (12-09 ims10b, boot-arg voice_test=1) answer an incoming call after 3 s, end it 20 s later */
+static volatile unsigned voice_test_call;
+
+static void
+voice_test_thread(__unused void *parameter, __unused wait_result_t result)
+{
+	uint8_t t[4] = { 0x01, 1, 0, (uint8_t)voice_test_call };
+
+	assert_wait_timeout((event_t)&voice_test_call, THREAD_UNINT, 3000, NSEC_PER_MSEC);
+	(void)thread_block(THREAD_CONTINUE_NULL);
+	tell("mpss: voice: TEST: answering call %u\n", t[3]);
+	voice_request(0x22, t, sizeof(t));
+	assert_wait_timeout((event_t)&voice_test_call, THREAD_UNINT, 20000, NSEC_PER_MSEC);
+	(void)thread_block(THREAD_CONTINUE_NULL);
+	tell("mpss: voice: TEST: ending call %u\n", t[3]);
+	voice_request(0x21, t, sizeof(t));
+	voice_test_call = 0;
+	thread_terminate(current_thread());
+}
+
+void hakios_adsp_voice(bool on);        /* (12-09 ims11) sm8850_dsp.c: a call's audio up / down */
+
+/* (voice_receive) the calls of an indication 0x2e / an answer 0x2f as C lines; answers to commands as R lines */
+static void
+voice_events(const uint8_t *m, size_t length)
+{
+	uint16_t message = (uint16_t)(m[3] | m[4] << 8), size = 0;
+	const uint8_t *v;
+	char line[VOICE_LINE];
+
+	if (m[0] == 2 && (message == 0x20 || message == 0x21 || message == 0x22 || message == 0x29 || message == 0x2a)) {
+		uint32_t result = ~0u, error = ~0u;
+		int id = -1;
+
+		if ((v = qmi_tlv(m, length, 0x02, &size)) != NULL && size >= 4) {
+			result = (uint32_t)(v[0] | v[1] << 8);
+			error = (uint32_t)(v[2] | v[3] << 8);
+		}
+		if ((v = qmi_tlv(m, length, 0x10, &size)) != NULL && size >= 1) {
+			id = v[0];
+		}
+		if (message == 0x20 && id >= 0) {
+			voice_dial_id = id;     /* (12-09 ims11) the test dial's call */
+		}
+		if (id >= 0) {
+			snprintf(line, sizeof(line), "R %#x %u %u %d\n", message, result, error, id);
+		} else {
+			snprintf(line, sizeof(line), "R %#x %u %u -\n", message, result, error);
+		}
+		voice_put(line);
+		tell("mpss: voice: answer %#x: result %u, error %u\n", message, result, error);
+		return;
+	}
+	if (!((m[0] == 4 && message == 0x2e) || (m[0] == 2 && message == 0x2f))) {
+		return;
+	}
+	{
+		char numbers[8][44];
+		const uint8_t *calls = qmi_tlv(m, length, message == 0x2e ? 0x01 : 0x10, &size);
+		uint16_t calls_size = size;
+
+		memset(numbers, 0, sizeof(numbers));
+		if ((v = qmi_tlv(m, length, message == 0x2e ? 0x10 : 0x11, &size)) != NULL && size >= 1) {
+			for (unsigned i = 0, at = 1; i < v[0] && at + 3 <= size; i++) {
+				unsigned id = v[at], n = v[at + 2];
+
+				if (at + 3 + n > size) {
+					break;
+				}
+				if (id < 8) {
+					memcpy(numbers[id], v + at + 3, MIN(n, sizeof(numbers[id]) - 1));
+				}
+				at += 3 + n;
+			}
+		}
+		if (calls == NULL || calls_size < 1) {
+			return;
+		}
+		for (unsigned i = 0, at = 1; i < calls[0] && at + 7 <= calls_size; i++, at += 7) {
+			unsigned id = calls[at];
+			const char *number = id < 8 && numbers[id][0] ? numbers[id] : "-";
+
+			/* (a number never has spaces: anything else is cut) */
+			snprintf(line, sizeof(line), "C %u %u %u %u %u %s\n", id, calls[at + 1], calls[at + 3], calls[at + 2],
+			    calls[at + 4], number);
+			for (char *c = line + 2; *c && *c != '\n'; c++) {
+				if ((unsigned char)*c < 0x20) {
+					*c = '?';
+				}
+			}
+			voice_put(line);
+			if (calls[at + 1] == 2 && voice_test_call == 0 && (voice_test_mode() & 1)) {
+				thread_t thread;
+
+				voice_test_call = id;
+				if (kernel_thread_start(voice_test_thread, NULL, &thread) == KERN_SUCCESS) {
+					thread_deallocate(thread);
+				} else {
+					voice_test_call = 0;
+				}
+			}
+		}
+		/* (12-09 ims11) CALL AUDIO: on while any call is originating, in conversation, in progress, alerting or held */
+		{
+			bool audio = false;
+
+			for (unsigned i = 0, at = 1; i < calls[0] && at + 7 <= calls_size; i++, at += 7) {
+				unsigned state = calls[at + 1];
+
+				audio = audio || state == 1 || state == 3 || state == 4 || state == 5 || state == 6;
+			}
+			hakios_adsp_voice(audio);
+		}
+	}
+}
+
+static int
+voice_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+{
+	char line[VOICE_LINE];
+	int error = 0;
+
+	for (;;) {
+		size_t n;
+
+		lck_mtx_lock(&voice_lock);
+		if (voice_tail == voice_head) {
+			lck_mtx_unlock(&voice_lock);
+			break;
+		}
+		strlcpy(line, voice_lines[voice_tail], sizeof(line));
+		n = strlen(line);
+		if (uio_resid(uio) < (user_ssize_t)n) {
+			lck_mtx_unlock(&voice_lock);
+			break;
+		}
+		voice_tail = (voice_tail + 1) % VOICE_LINES;
+		lck_mtx_unlock(&voice_lock);
+		if ((error = uiomove(line, (int)n, uio)) != 0) {
+			break;
+		}
+	}
+	return error;
+}
+
+static int
+voice_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+{
+	char text[64];
+	user_ssize_t want = uio_resid(uio);
+	unsigned id = 0, digit = 0;
+	int error;
+
+	if (want <= 0 || want >= (user_ssize_t)sizeof(text)) {
+		return EINVAL;
+	}
+	if ((error = uiomove(text, (int)want, uio)) != 0) {
+		return error;
+	}
+	text[want] = 0;
+	for (char *c = text; *c; c++) {
+		if (*c == '\n' || *c == '\r') {
+			*c = 0;
+			break;
+		}
+	}
+	if (text[0] == 'D' && text[1] == ' ') {
+		uint8_t t[3 + 48 + 7];
+		size_t n = strlen(text + 2), at = 0;
+		uint32_t type = 0;
+
+		if (n == 0 || n > 48) {
+			return EINVAL;
+		}
+		for (size_t i = 0; i < n; i++) {
+			char c = text[2 + i];
+
+			if (!((c >= '0' && c <= '9') || c == '+' || c == '*' || c == '#')) {
+				return EINVAL;
+			}
+		}
+		t[at++] = 0x01; t[at++] = (uint8_t)n; t[at++] = 0;
+		memcpy(t + at, text + 2, n);
+		at += n;
+		if (PE_parse_boot_argn("voice_dial_type", &type, sizeof(type))) {
+			t[at++] = 0x10; t[at++] = 4; t[at++] = 0;
+			t[at++] = (uint8_t)type; t[at++] = (uint8_t)(type >> 8); t[at++] = (uint8_t)(type >> 16); t[at++] = (uint8_t)(type >> 24);
+		}
+		tell("mpss: voice: DIAL asked by iOS (%zu digits)\n", n);
+		voice_request(0x20, t, at);
+		return 0;
+	}
+	if ((text[0] == 'A' || text[0] == 'E' || text[0] == 'U') && text[1] == ' ') {
+		uint8_t t[4] = { 0x01, 1, 0, 0 };
+
+		for (const char *c = text + 2; *c >= '0' && *c <= '9'; c++) {
+			id = id * 10 + (unsigned)(*c - '0');
+		}
+		if (id == 0 || id > 255) {
+			return EINVAL;
+		}
+		t[3] = (uint8_t)id;
+		tell("mpss: voice: %s call %u asked by iOS\n", text[0] == 'A' ? "ANSWER" : text[0] == 'E' ? "END" : "tone off for", id);
+		voice_request(text[0] == 'A' ? 0x22 : text[0] == 'E' ? 0x21 : 0x2a, t, sizeof(t));
+		return 0;
+	}
+	if (text[0] == 'S' && text[1] == ' ' && (text[2] == '0' || text[2] == '1')) {
+		/* (2026-12-11 sip9) iOS's speaker button: "S 1" the loudspeaker, "S 0" the earpiece (sm8850_dsp.c switches) */
+		extern void hakios_adsp_voice_speaker(bool on);
+
+		tell("mpss: voice: SPEAKER %s asked by iOS\n", text[2] == '1' ? "ON" : "OFF");
+		hakios_adsp_voice_speaker(text[2] == '1');
+		return 0;
+	}
+	if (text[0] == 'T' && text[1] == ' ') {
+		uint8_t t[5] = { 0x01, 2, 0, 0, 0 };
+		const char *c = text + 2;
+
+		for (; *c >= '0' && *c <= '9'; c++) {
+			id = id * 10 + (unsigned)(*c - '0');
+		}
+		if (*c == ' ') {
+			digit = (unsigned char)c[1];
+		}
+		if (id == 0 || id > 255 || !((digit >= '0' && digit <= '9') || digit == '*' || digit == '#')) {
+			return EINVAL;
+		}
+		t[3] = (uint8_t)id;
+		t[4] = (uint8_t)digit;
+		voice_request(0x29, t, sizeof(t));
+		return 0;
+	}
+	if (text[0] == 'Q') {
+		voice_request(0x2f, NULL, 0);
+		return 0;
+	}
+	return EINVAL;
+}
+
+static int
+voice_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
+{
+	return 0;
+}
+
+static const struct cdevsw voice_cdevsw = {
+	.d_open = voice_open, .d_close = voice_open, .d_read = voice_read, .d_write = voice_write,
+	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
+	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
+};
+
+static void
+voice_device(void)
+{
+	if (voice_major >= 0) {
+		return;
+	}
+	voice_major = cdevsw_add(-1, &voice_cdevsw);
+	/* (12-10 sip6: 0666 -- read by libhakios-calls inside callservicesd, which runs as mobile, as /dev/hakios-sms is) */
+	if (voice_major < 0 || devfs_make_node(makedev(voice_major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-voice") == NULL) {
+		tell("mpss: voice: /dev/hakios-voice cannot be made\n");
+		voice_major = -1;
+		return;
+	}
+	tell("mpss: voice: /dev/hakios-voice ready\n");
+	if (voice_test_mode() & 2) {            /* (12-10: 3 = this and the answer of incoming calls) */
+		thread_t thread;
+
+		if (kernel_thread_start(voice_dial_thread, NULL, &thread) == KERN_SUCCESS) {
+			thread_deallocate(thread);
+		}
+	}
+}
+
+static void
+voice_receive(__unused void *context, __unused uint32_t node, __unused uint32_t port, const void *data, size_t length)
+{
+	static const char *const states[] = { "?", "ORIGINATING", "INCOMING", "CONVERSATION", "CC in progress", "alerting",
+		"HOLD", "WAITING", "disconnecting", "END", "setup" };
+	const uint8_t *m = data;
+	uint16_t size = 0, message;
+	const uint8_t *v;
+
+	if (length < 7) {
+		return;
+	}
+	message = (uint16_t)(m[3] | m[4] << 8);
+	probe_dump("voice", m, length);
+	voice_events(m, length);        /* (12-09 ims10) /dev/hakios-voice */
+	if (message == 0x2e || message == 0x2f) {
+		/* call information: a count, then per call: id, state, type, direction, mode (TLV 0x01 in the indication, 0x10 in the answer) */
+		v = qmi_tlv(m, length, message == 0x2e ? 0x01 : 0x10, &size);
+		if (v != NULL && size >= 1) {
+			for (unsigned i = 0, at = 1; i < v[0] && at + 7 <= size; i++, at += 7) {
+				tell("mpss: voice: CALL %u: %s (%u), type %u (0 voice, 2 VoIP/VoLTE), direction %u (1 out, 2 in), mode %u (5 LTE ...)\n",
+				    v[at], v[at + 1] < 11 ? states[v[at + 1]] : "?", v[at + 1], v[at + 2], v[at + 3], v[at + 4]);
+			}
+		}
+		if (message == 0x2e && (v = qmi_tlv(m, length, 0x10, &size)) != NULL && size >= 2) {
+			/* remote party numbers: count, then id, presentation, length, digits */
+			for (unsigned i = 0, at = 1; i < v[0] && at + 3 <= size; i++) {
+				unsigned n = v[at + 2];
+				char number[40] = "";
+
+				memcpy(number, v + at + 3, MIN(n, sizeof(number) - 1));
+				tell("mpss: voice: call %u from/to %s\n", v[at], number);
+				at += 3 + n;
+			}
+		}
+
+		/* (12-10 ims12) a call ENDING: the indication TLV by TLV (numbers and names left out), for the end reason */
+		if (message == 0x2e && (v = qmi_tlv(m, length, 0x01, &size)) != NULL && size >= 1) {
+			bool ending = false;
+
+			for (unsigned i = 0, at = 1; i < v[0] && at + 7 <= size; i++, at += 7) {
+				ending = ending || v[at + 1] == 9;
+			}
+			for (size_t at = 7; ending && at + 3 <= length;) {
+				static const char digits[] = "0123456789abcdef";
+				unsigned type = m[at], n = m[at + 1] | m[at + 2] << 8, show;
+				char hex[2 * 48 + 1];
+
+				if (at + 3 + n > length) {
+					break;
+				}
+				show = (type == 0x10 || type == 0x11 || type == 0x15 || type == 0x16 || type == 0x18 || type == 0x19 ||
+				    type == 0x1b) ? 0 : MIN(n, 48u);
+				for (unsigned k = 0; k < show; k++) {
+					hex[2 * k] = digits[m[at + 3 + k] >> 4];
+					hex[2 * k + 1] = digits[m[at + 3 + k] & 15];
+				}
+				hex[2 * show] = 0;
+				tell("mpss: voice: END TLV %#x (%u bytes): %s%s\n", type, n, show ? hex : "(left out)", show < n && show ? " ..." : "");
+				at += 3 + n;
+			}
+		}
+	}
+}
+
+static void
+call_probe_server(void *context, bool arrived, uint32_t service, __unused uint32_t version, __unused uint32_t instance, uint32_t node,
+    uint32_t port)
+{
+	struct probe_client *c = context;
+
+	if (service != c->service) {
+		return;
+	}
+	if (!arrived) {
+		if (node == c->node && port == c->number) {
+			c->node = c->number = 0;
+		}
+		return;
+	}
+	c->node = node;
+	c->number = port;
+	tell("mpss: %s: the service is there (node %u port %u): asked\n", c->name, node, port);
+	if (c == &imsa_probe) {
+		/*
+		 * (2026-11-24, imscap5 = HyperOS across a modem restart) Android first BINDS each IMSA client to a subscription
+		 * (0x33 {10: u32 0}; this modem is dual-SIM): without it every request here was answered error 70 (invalid
+		 * operation). Then its indication set (0x22, twice), then services and registration.
+		 */
+		static const uint8_t bind[] = { 0x10, 4, 0, 0, 0, 0, 0 };
+		static const uint8_t ind[] = { 0x10, 1, 0, 1, 0x11, 1, 0, 1, 0x12, 1, 0, 1, 0x13, 1, 0, 1, 0x19, 1, 0, 1, 0x1b, 1, 0, 1,
+			0x1e, 1, 0, 1, 0x1f, 1, 0, 1, 0x23, 1, 0, 1, 0x25, 1, 0, 1 };
+		static const uint8_t ind2[] = { 0x18, 1, 0, 1 };
+
+		probe_request(c, 0x33, bind, sizeof(bind));
+		probe_request(c, 0x22, ind, sizeof(ind));
+		probe_request(c, 0x22, ind2, sizeof(ind2));
+		probe_request(c, 0x21, NULL, 0);
+		probe_request(c, 0x20, NULL, 0);
+	} else if (c == &imss_client) {
+		/*
+		 * (2026-11-24) IMSS (IMS settings, 0x12), as HyperOS's at modem start (imscap5): bind subscription 0 (0x98),
+		 * its configuration read (0x1e, 0x1f {01: 0x8f}), indications (0x2a), the service-enable configuration read (0x90)
+		 * and set as Android sets it (0x8f {13: 0, 26: 2} and {13: 0, 27: 2}), the device's name (0x89), 0xb8 {10: 0}.
+		 * Every answer is dumped ("mpss: imss: ...").
+		 */
+		static const uint8_t bind[] = { 0x01, 4, 0, 0, 0, 0, 0 };
+		static const uint8_t cfg[] = { 0x01, 2, 0, 0x8f, 0 };
+		static const uint8_t ind[] = { 0x11, 1, 0, 1, 0x1f, 1, 0, 1, 0x2d, 1, 0, 1, 0x31, 1, 0, 1 };
+		static const uint8_t set26[] = { 0x13, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x26, 4, 0, 2, 0, 0, 0 };
+		static const uint8_t set27[] = { 0x13, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x27, 4, 0, 2, 0, 0, 0 };
+		static const char name[] = "Xiaomi_Xiaomi 17 Pro Max_OS3.0.319.0.WPBCNXM";
+		uint8_t device[3 + sizeof(name) - 1] = { 0x01, sizeof(name) - 1, 0 };
+		static const uint8_t b8[] = { 0x10, 1, 0, 0 };
+
+		memcpy(device + 3, name, sizeof(name) - 1);
+		probe_request(c, 0x98, bind, sizeof(bind));
+		probe_request(c, 0x1e, NULL, 0);
+		probe_request(c, 0x1f, cfg, sizeof(cfg));
+		probe_request(c, 0x2a, ind, sizeof(ind));
+		probe_request(c, 0x90, NULL, 0);
+		probe_request(c, 0x8f, set26, sizeof(set26));
+		probe_request(c, 0x8f, set27, sizeof(set27));
+		{
+			static const uint8_t s2c[] = { 0x2c, 1, 0, 1, 0x2d, 1, 0, 0 };	/* build-ims5.sh: imscap5 67.57 */
+
+			probe_request(c, 0x8f, s2c, sizeof(s2c));
+		}
+		probe_request(c, 0x89, device, sizeof(device));
+		probe_request(c, 0xb8, b8, sizeof(b8));
+	} else if (c == &nas_probe) {
+		/* (build-ims6.sh) nothing at start: 0x33 {2e: 1} goes from call_probe_again() */
+	} else {
+		static const uint8_t ind[] = { 0x13, 1, 0, 1 };
+		static const uint8_t bind[] = { 0x01, 1, 0, 0 };	/* build-ims6.sh: VOICE 0x44 bind subscription 0, as HyperOS */
+
+		probe_request(c, 0x44, bind, sizeof(bind));
+		probe_request(c, 0x03, ind, sizeof(ind));
+		probe_request(c, 0x2f, NULL, 0);
+		voice_device();         /* (12-09 ims10) */
+	}
+}
+
+static void
+call_probe_open(void)
+{
+	struct probe_client *clients[] = { &imsa_probe, &voice_probe, &imss_client, &nas_probe };	/* build-ims6.sh: + nas2 */
+
+	if (option("modem_call_probe_off") || !ims_option()) {
+		return;
+	}
+	for (unsigned i = 0; i < 4; i++) {
+		struct probe_client *c = clients[i];
+
+		if (c->port == NULL) {
+			c->port = qrtr_open(c == &imsa_probe ? imsa_receive : c == &imss_client ? imss_receive : voice_receive,
+			    call_probe_server, c);
+			if (c->port != NULL) {
+				qrtr_lookup(c->port, c->service, 0, 0);
+			}
+		}
+	}
+}
+
+/* the IMS state asked again (from step_nas once registered, when IMS is often still coming up) */
+/*
+ * (2026-12-05, build-ims5.sh) HyperOS's imsd sets these IMS settings (IMSS 0x8f) when the phone is registered and again
+ * when the IMS PDN comes up, 0.8 s before IMS says REGISTERED (imscap5 67.82 / 70.71-70.76): {13: u64 0, 26: 5},
+ * {13: 0, 27: 5}, {13: 0, 23: 0}, {10: 1 VoLTE, 11: 0 video, 14: 1 VoWiFi}. ims_settings_off=1: not sent.
+ */
+static void
+imss_settings_send(void)
+{
+	static const uint8_t s26[] = { 0x13, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x26, 4, 0, 5, 0, 0, 0 };
+	static const uint8_t s27[] = { 0x13, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x27, 4, 0, 5, 0, 0, 0 };
+	static const uint8_t s23[] = { 0x13, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x23, 1, 0, 0 };
+	static const uint8_t svc[] = { 0x10, 1, 0, 1, 0x11, 1, 0, 0, 0x14, 1, 0, 1 };
+
+	if (option("ims_settings_off") || imss_client.port == NULL || imss_client.number == 0) {
+		return;
+	}
+	probe_request(&imss_client, 0x8f, s26, sizeof(s26));
+	probe_request(&imss_client, 0x8f, s27, sizeof(s27));
+	probe_request(&imss_client, 0x8f, s23, sizeof(s23));
+	probe_request(&imss_client, 0x8f, svc, sizeof(svc));
+	tell("mpss: imss: IMS settings sent as HyperOS before registering (26/27 = 5, 23 = 0, VoLTE 1 video 0 VoWiFi 1)\n");
+}
+
+static void
+call_probe_again(void)
+{
+	imss_settings_send();	/* build-ims5.sh */
+	if (!option("ims_nas2e_off") && nas_probe.port != NULL && nas_probe.number != 0) {	/* build-ims6.sh */
+		static const uint8_t n2e[] = { 0x2e, 4, 0, 1, 0, 0, 0 };
+
+		probe_request(&nas_probe, 0x33, n2e, sizeof(n2e));
+		tell("mpss: nas2: system selection {2e: 1} sent, as HyperOS at the IMS PDN\n");
+	}
+	probe_request(&imsa_probe, 0x20, NULL, 0);
+	probe_request(&imsa_probe, 0x21, NULL, 0);
+}
+
+/*
+ * ---- GNSS (QMI LOC, service 0x10), 2026-11-17, todo #9: the phone's own position for iOS ----
+ *
+ * As ios-redfin's sweetlocd (MIT, ~/port/ref/ext/ios-redfin/phone/locd) talks to the same kind of engine: when LOC comes up,
+ * INFORM_CLIENT_REVISION 0x20 {01: u32 2}, GET_ENGINE_LOCK 0x3b (its indication says what is locked: 0x10 lockType, 0x12
+ * lockClient mask -- bit 0 MI = our kind of session, bit 1 NI/E911), REG_EVENTS 0x21 {01: u64 0x183 = position | satellites |
+ * engine state | fix session}, START 0x22 {01: session 1, 10: u32 1 periodic, 12: u32 2 no intermediate, 13: u32 1000 ms}.
+ * Every POSITION_REPORT indication 0x24 (01 status u32: 0 success; 10 latitude, 11 longitude: doubles; 12 horizontal
+ * uncertainty, 1a altitude: floats; 25 UTC ms u64) with status 0 becomes kern.hakios.gnss_fix:
+ *   "<latitude> <longitude> <uncertainty> <altitude> <utc ms> <seconds since boot>" -- the first four as the raw IEEE bits in
+ *   hex (no floating point in the kernel; src/locsim.m reads them), the rest decimal.
+ * kern.hakios.gnss_fixes counts them, kern.hakios.gnss_status = the last status (7 = ENGINE LOCKED), kern.hakios.gnss_lock =
+ * the engine lock mask (-1 unknown). Nothing is set in the modem (no SET_ENGINE_LOCK, no injection). Coordinates are never
+ * logged. modem_gnss_off=1: none of it.
+ */
+#define QMI_LOC                 0x10
+#define LOC_INFORM_CLIENT_REV   0x0020
+#define LOC_REG_EVENTS          0x0021
+#define LOC_START               0x0022
+#define LOC_IND_POSITION        0x0024
+#define LOC_IND_ENGINE_STATE    0x002b
+#define LOC_IND_FIX_SESSION     0x002c
+#define LOC_GET_ENGINE_LOCK     0x003b
+#define LOC_SET_ENGINE_LOCK     0x003a
+static struct probe_client loc_client = { "loc", QMI_LOC, NULL, 0, 0, 0x600 };
+static int loc_unlock_tries;
+static void loc_start_session(void);
+
+/*
+ * (2026-11-17, the user agreed) the first session answered status 7 ENGINE LOCKED: mobile-initiated positioning (ours) is
+ * locked until the phone's side unlocks it, as Android's GNSS HAL does at run time (LocApiV02::setGpsLockSync). SET_ENGINE_LOCK
+ * {01: lockType u32 3 = MT, "lock network-initiated only", 10: subType u32 3 = all subscriptions}; a second try adds
+ * {11: lockClient u64 2 = NFW (network-initiated / E911) locked}. Network-initiated positioning stays locked. The modem's
+ * settings are files our rmtfs serves from RAM, so nothing reaches the phone's storage; HyperOS sets its own at its next
+ * boot. modem_gnss_keep_lock=1: not done.
+ */
+static void
+loc_unlock(void)
+{
+	static const uint8_t first[] = { 0x01, 4, 0, 3, 0, 0, 0, 0x10, 4, 0, 3, 0, 0, 0 };
+	static const uint8_t second[] = { 0x01, 4, 0, 3, 0, 0, 0, 0x10, 4, 0, 3, 0, 0, 0, 0x11, 8, 0, 2, 0, 0, 0, 0, 0, 0, 0 };
+
+	loc_unlock_tries++;
+	tell("mpss: loc: ENGINE LOCK: mobile-initiated positioning unlocked (network-initiated stays locked), try %d\n",
+	    loc_unlock_tries);
+	if (loc_unlock_tries == 1) {
+		probe_request(&loc_client, LOC_SET_ENGINE_LOCK, first, sizeof(first));
+	} else {
+		probe_request(&loc_client, LOC_SET_ENGINE_LOCK, second, sizeof(second));
+	}
+}
+static char gnss_fix[160];
+static uint32_t gnss_fixes;
+static int gnss_status = -1, gnss_lock = -1;
+
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_STRING(_kern_hakios, OID_AUTO, gnss_fix, CTLFLAG_RD | CTLFLAG_LOCKED, gnss_fix, sizeof(gnss_fix),
+    "the last GNSS fix: latitude longitude uncertainty altitude (IEEE bits, hex), UTC ms, seconds since boot");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, gnss_fixes, CTLFLAG_RD | CTLFLAG_LOCKED, &gnss_fixes, 0, "GNSS fixes received");
+SYSCTL_INT(_kern_hakios, OID_AUTO, gnss_status, CTLFLAG_RD | CTLFLAG_LOCKED, &gnss_status, 0,
+    "the last GNSS session status (0 success, 7 engine locked, -1 none yet)");
+SYSCTL_INT(_kern_hakios, OID_AUTO, gnss_lock, CTLFLAG_RD | CTLFLAG_LOCKED, &gnss_lock, 0,
+    "the GNSS engine lock mask (1 MI, 2 NI; -1 unknown)");
+
+static uint64_t
+le_bits(const uint8_t *v, unsigned n)
+{
+	uint64_t x = 0;
+
+	for (unsigned i = 0; i < n; i++) {
+		x |= (uint64_t)v[i] << (8 * i);
+	}
+	return x;
+}
+
+static void
+loc_receive(__unused void *context, __unused uint32_t node, __unused uint32_t port, const void *data, size_t length)
+{
+	static unsigned said;
+	const uint8_t *m = data;
+	uint16_t size = 0, message;
+	const uint8_t *v;
+
+	if (length < 7) {
+		return;
+	}
+	message = (uint16_t)(m[3] | m[4] << 8);
+	/* (11-18) only the first 30 messages dumped: then a satellite report and two session states came every second; no position
+	 * report dumped at all after the first few, so that coordinates stay out of the log */
+	if (said++ < 30 && (message != LOC_IND_POSITION || said < 6)) {
+		probe_dump("loc", m, length);
+	}
+	if (message == LOC_SET_ENGINE_LOCK) {
+		/* the answer (02 result) and the indication (01 status, 0 success): the session starts once it is settled */
+		uint32_t result = 0, status = ~0u;
+
+		if (m[0] == 2 && (v = qmi_tlv(m, length, 0x02, &size)) != NULL && size >= 4) {
+			result = (uint32_t)(v[0] | v[1] << 8);
+		}
+		if (m[0] == 4 && (v = qmi_tlv(m, length, 0x01, &size)) != NULL && size == 4) {
+			status = (uint32_t)le_bits(v, 4);
+		}
+		if (m[0] == 4 || result != 0) {
+			bool ok = m[0] == 4 && status == 0;
+
+			tell("mpss: loc: ENGINE LOCK set: %s (result %u, status %d)\n", ok ? "DONE" : "REFUSED", result, (int)status);
+			if (!ok && loc_unlock_tries < 2) {
+				loc_unlock();
+			} else {
+				static bool started;
+
+				if (!started) {
+					started = true;
+					probe_request(&loc_client, LOC_GET_ENGINE_LOCK, NULL, 0);
+					loc_start_session();
+				}
+			}
+		}
+		return;
+	}
+	if (m[0] == 4 && message == LOC_GET_ENGINE_LOCK) {
+		uint32_t type = ~0u;
+
+		if ((v = qmi_tlv(m, length, 0x12, &size)) != NULL && size >= 1) {
+			gnss_lock = (int)(v[0] & 7);
+		}
+		if ((v = qmi_tlv(m, length, 0x10, &size)) != NULL && size >= 4) {
+			type = (uint32_t)le_bits(v, 4);
+			if (gnss_lock < 0 && type >= 1 && type <= 4) {
+				gnss_lock = (int)(type - 1);     /* 1 NONE -> 0, 2 MI -> 1, 3 MT -> 2, 4 ALL -> 3 */
+			}
+		}
+		tell("mpss: loc: ENGINE LOCK: mask %d (1 MI = our sessions, 2 NI/E911; 3 both), lockType %d\n", gnss_lock, (int)type);
+	} else if (m[0] == 4 && message == LOC_IND_POSITION) {
+		if ((v = qmi_tlv(m, length, 0x01, &size)) == NULL || size != 4) {
+			return;
+		}
+		gnss_status = (int)le_bits(v, 4);
+		if (gnss_status == 0) {
+			const uint8_t *lat = qmi_tlv(m, length, 0x10, &size);
+			uint16_t lat_size = size;
+			const uint8_t *lon = qmi_tlv(m, length, 0x11, &size);
+			uint16_t lon_size = size;
+			const uint8_t *unc = qmi_tlv(m, length, 0x12, &size);
+			uint16_t unc_size = size;
+			const uint8_t *alt = qmi_tlv(m, length, 0x1a, &size);
+			uint16_t alt_size = size;
+			const uint8_t *utc = qmi_tlv(m, length, 0x25, &size);
+			uint16_t utc_size = size;
+
+			if (lat && lon && lat_size == 8 && lon_size == 8) {
+				snprintf(gnss_fix, sizeof(gnss_fix), "%016llx %016llx %08llx %08llx %llu %llu", le_bits(lat, 8), le_bits(lon, 8),
+				    unc && unc_size == 4 ? le_bits(unc, 4) : 0x7fc00000ull, alt && alt_size == 4 ? le_bits(alt, 4) : 0x7fc00000ull,
+				    utc && utc_size == 8 ? le_bits(utc, 8) : 0ull, now_us() / 1000000ull);
+				if (gnss_fixes++ < 3 || gnss_fixes % 60 == 0) {
+					tell("mpss: loc: A POSITION (fix #%u)\n", gnss_fixes);
+				}
+			}
+		} else if (said < 40) {
+			tell("mpss: loc: no position yet: session status %d (1 in progress, 2 general failure, 4 timeout, 7 ENGINE LOCKED)\n",
+			    gnss_status);
+		}
+	} else if (m[0] == 4 && (message == LOC_IND_ENGINE_STATE || message == LOC_IND_FIX_SESSION)) {
+		/* (11-18) said only for the engine, and when it changes: the fix session starts and finishes every second */
+		static unsigned last_engine;
+
+		if (message == LOC_IND_ENGINE_STATE && (v = qmi_tlv(m, length, 0x01, &size)) != NULL && size == 4 &&
+		    le_bits(v, 4) != last_engine) {
+			last_engine = (unsigned)le_bits(v, 4);
+			tell("mpss: loc: engine state %u (1 on, 2 off)\n", last_engine);
+		}
+	}
+}
+
+static void
+loc_server(void *context, bool arrived, uint32_t service, uint32_t version, uint32_t instance, uint32_t node, uint32_t port)
+{
+	struct probe_client *c = context;
+	static const uint8_t rev[] = { 0x01, 4, 0, 2, 0, 0, 0 };
+
+	if (service != c->service) {
+		return;
+	}
+	if (!arrived) {
+		if (node == c->node && port == c->number) {
+			c->node = c->number = 0;
+		}
+		return;
+	}
+	if (c->number != 0) {
+		return;                         /* (the first LOC server taken; another instance is ignored) */
+	}
+	c->node = node;
+	c->number = port;
+	tell("mpss: loc: the location service is there (version %u, instance %u, node %u port %u): a periodic session is started\n",
+	    version, instance, node, port);
+	probe_request(c, LOC_INFORM_CLIENT_REV, rev, sizeof(rev));
+	if (option("modem_gnss_keep_lock")) {
+		probe_request(c, LOC_GET_ENGINE_LOCK, NULL, 0);
+		loc_start_session();
+	} else {
+		loc_unlock();                   /* (the session follows the lock's answer, loc_receive) */
+	}
+}
+
+/*
+ * events, then the periodic session (1 s). (11-17: this modem's LOC refused REG_EVENTS with only the mask -- error 48, invalid
+ * argument -- and START failed after it. HyperOS's GNSS service (logs\android-gnss\gnsscap1) sends the mask with three more
+ * TLVs: 10 the client's name "MHAL", 11 u32 1, 12 u8 0; the same here.)
+ */
+static void
+loc_start_session(void)
+{
+	static const uint8_t events[] = { 0x01, 8, 0, 0x83, 0x01, 0, 0, 0, 0, 0, 0, 0x10, 4, 0, 'M', 'H', 'A', 'L',
+					  0x11, 4, 0, 1, 0, 0, 0, 0x12, 1, 0, 0 };
+	static const uint8_t start[] = { 0x01, 1, 0, 1, 0x10, 4, 0, 1, 0, 0, 0, 0x12, 4, 0, 2, 0, 0, 0, 0x13, 4, 0, 0xe8, 3, 0, 0 };
+
+	probe_request(&loc_client, LOC_REG_EVENTS, events, sizeof(events));
+	probe_request(&loc_client, LOC_START, start, sizeof(start));
+}
+
+static void
+gnss_open(void)
+{
+	if (option("modem_gnss_off") || loc_client.port != NULL) {
+		return;
+	}
+	loc_client.port = qrtr_open(loc_receive, loc_server, &loc_client);
+	if (loc_client.port != NULL) {
+		qrtr_lookup(loc_client.port, QMI_LOC, 0, 0);
+	}
+}
+
 static bool
 step_nas(void)
 {
@@ -6395,6 +10678,9 @@ step_nas(void)
 		sim_probe_open();
 	}
 	wds_open();
+	wms_open();             /* (text messages: logged as they are found, "WMS" above) */
+	call_probe_open();      /* (calls, step 1: IMS registration and call events, logged) */
+	gnss_open();            /* (the phone's position: QMI LOC, kern.hakios.gnss_fix) */
 	began = now_us();
 	while (now_us() - began < wait_seconds * 1000000ull) {
 		if (online && !is_online && dms_port_number != 0 && now_us() - asked_online > 5000000ull) {
@@ -6429,6 +10715,9 @@ step_nas(void)
 			qrtr_send(uim_port, uim_node, uim_port_number, card, sizeof(card));
 			qrtr_send(nas2_port, nas2_node, nas2_port_number, info, sizeof(info));
 		}
+		if (probed) {
+			uim_ask_slots();        /* (2026-12-15) the ICCID and the EID, while the SIM's port is open (closed below) */
+		}
 		if (nas.connected) {
 			nas_polls += hakios_nas_client_poll(&nas) == 0;
 		}
@@ -6437,6 +10726,7 @@ step_nas(void)
 		if (nas.state.registered && nas.state.has_signal) {
 			if (!registered) {
 				registered = true;
+				call_probe_again();
 				data_deadline = now_us() + (uint64_t)data_wait * 1000000ull;
 				tell("mpss: nas: registered; the data session is given up to %u s to come up\n", data_wait);
 			}
@@ -6447,9 +10737,11 @@ step_nas(void)
 		}
 	}
 	cellular_up = nas.connected;
+	nas_boot_done = true;   /* (from here a registration's arrival sends the IMS settings itself: nas_changed) */
 	sim_probe_close();
 	if (!keep) {
 		wds_close();
+		wms_close();
 	}
 	if (ipa_loaded && !option("modem_ipa_quiet")) {
 		ipa_status("at the end of step 11");
@@ -6474,14 +10766,186 @@ step_nas(void)
 /* With modem=1: NAS asked every two seconds while the modem runs, on a thread of its own. */
 static volatile bool nas_wanted, nas_runs;
 
+/*
+ * (2026-12-06) The modem registered and then, seconds after the radio (Wi-Fi, UniXNU's Peach core) started its first scan, went
+ * to "registration 0" (not even searching) and stayed there: no bars, "No SIM" in Settings, no data once Wi-Fi was off. Every
+ * pk boot did it; nw=0 kept the registration. Lost for 20 s after having been registered: the modem's operating mode said
+ * (dms_set_mode asks it first), the modem asked to be online, then for automatic registration -- once a minute while lost.
+ */
+static void
+nas_keep_registered(void)
+{
+	static uint64_t lost_at, tried_at;
+	static bool was_registered;
+	static unsigned tries;
+	uint64_t now = now_us();
+
+	if (cellular_registered) {
+		if (lost_at != 0 && tries != 0) {
+			tell("mpss: nas: registered again after %llu s (%u tries)\n", (now - lost_at) / 1000000ull, tries);
+		}
+		was_registered = true;
+		lost_at = 0;
+		tries = 0;
+		return;
+	}
+	if (!was_registered || option("modem_keep_off")) {
+		return;
+	}
+	if ((cellular_mode & MODE_AIRPLANE) || cellular_mode_applied == MODE_AIRPLANE) {
+		/* (2026-12-15) not registered because airplane mode put the modem in low power: not brought back here */
+		lost_at = 0;
+		tries = 0;
+		return;
+	}
+	if (lost_at == 0) {
+		lost_at = now;
+		return;
+	}
+	if (now - lost_at < 20000000ull || (tried_at != 0 && now - tried_at < 60000000ull)) {
+		return;
+	}
+	tried_at = now;
+	tries++;
+	tell("mpss: nas: registration lost %llu s ago: try %u to bring it back\n", (now - lost_at) / 1000000ull, tries);
+	if (dms_port != NULL && dms_port_number != 0) {
+		(void)dms_set_mode(DMS_ONLINE);
+	}
+	/*
+	 * (pk10: the modem said ONLINE and took the registration request, and stayed unregistered -- as with no SIM to register
+	 * with. The SIM is in physical slot 2: step 11 pointed logical slot 1 at it and made its USIM the primary application.)
+	 * The SIM's steps once more: the card's status (logged), the slot switch and the provisioning if they are needed again.
+	 */
+	sim_probe_close();
+	sim_probe_open();
+	for (unsigned ms = 0; ms < 3000 && (uim_port_number == 0 || nas2_port_number == 0); ms += 50) {
+		sleep_ms(50);
+	}
+	sim_probe();
+	sleep_ms(6000);
+	if (sim_slot_switched || sim_provisioned) {
+		sim_probe();
+		sleep_ms(4000);
+	}
+	if (nas.connected && nas.port != NULL) {
+		uint8_t reg[11] = { 0, 0, 0, NAS_INITIATE_NETWORK_REGISTER & 0xff, NAS_INITIATE_NETWORK_REGISTER >> 8, 4, 0, 1, 1, 0, 1 };
+
+		nas.transaction++;
+		if (nas.transaction == 0) {
+			nas.transaction++;
+		}
+		reg[1] = (uint8_t)nas.transaction;
+		reg[2] = (uint8_t)(nas.transaction >> 8);
+		tell("mpss: nas: automatic registration asked for: %d\n",
+		    nas.transport->send(nas.port, nas.peer_node, nas.peer_port, reg, sizeof(reg)));
+	}
+}
+
+/*
+ * (2026-12-15) kern.hakios.cellular_mode carried out (what it asks: with its sysctl above), on this thread: DMS waits for
+ * the modem's answers, which the link's thread brings. A step the modem refuses is tried again after 5 s.
+ */
+static uint64_t mode_retry_at;
+static bool data_restart;               /* the data session to be started again (mobile data on, airplane mode off) */
+
+static bool
+cellular_mode_pending(void)
+{
+	return cellular_mode_effective(cellular_mode) != cellular_mode_applied && now_us() >= mode_retry_at;
+}
+
+static void
+cellular_mode_apply(void)
+{
+	int want = cellular_mode_effective(cellular_mode), was = cellular_mode_applied;
+
+	if (want == was) {
+		if (want != 0 && (wds_up || cellular_data)) {
+			data_session_stop("came up all the same");     /* (a session that raced the stop) */
+		}
+		if (want == 0 && data_restart) {
+			if (wds_up) {
+				data_restart = false;
+			} else {
+				wds_advance();  /* (started once registered, every WDS_RETRY_US while refused) */
+			}
+		}
+		return;
+	}
+	if (now_us() < mode_retry_at) {
+		return;
+	}
+	if (dms_port == NULL || dms_port_number == 0) {
+		if (want == MODE_AIRPLANE || was == MODE_AIRPLANE) {
+			tell("mpss: mode: DMS is not there: airplane mode %s waits\n", want == MODE_AIRPLANE ? "on" : "off");
+			mode_retry_at = now_us() + 5000000ull;
+			return;
+		}
+	}
+	if (want == MODE_AIRPLANE) {
+		data_session_stop("airplane mode");
+		tell("mpss: mode: AIRPLANE MODE ON: the modem is asked for low power (no calls, texts or data)\n");
+		if (!dms_set_mode(DMS_LOW_POWER)) {
+			tell("mpss: mode: the modem did not go to low power: tried again in 5 s\n");
+			mode_retry_at = now_us() + 5000000ull;
+			return;
+		}
+		cellular_mode_applied = MODE_AIRPLANE;
+		data_restart = false;
+		/*
+		 * IMS is gone with the radio: its connection let go as the modem's own release does (if the modem has not done it
+		 * already) -- or, asked for and not opened yet, told gone -- and its registration forgotten, so that nas_changed asks
+		 * IMS again at the next registration.
+		 */
+		sleep_ms(1000);
+		voice_ims_registered = false;
+		if (ims_up || ims_starting || imswds_handle != 0 || ims_wanted) {
+			ims_pdn_stop();
+			ims_indicate(NULL);
+		}
+		ims_wanted = false;
+		tell("mpss: mode: AIRPLANE MODE: the modem is in low power\n");
+		return;
+	}
+	if (was == MODE_AIRPLANE) {
+		tell("mpss: mode: AIRPLANE MODE OFF: the modem is asked to go online\n");
+		if (!dms_set_mode(DMS_ONLINE)) {
+			tell("mpss: mode: the modem did not go online: tried again in 5 s\n");
+			mode_retry_at = now_us() + 5000000ull;
+			return;
+		}
+		tell("mpss: mode: the modem is online again: the registration, the data session and IMS come back by themselves\n");
+	}
+	cellular_mode_applied = want;
+	if (want == MODE_DATA_OFF) {
+		data_restart = false;
+		if (was != MODE_AIRPLANE) {
+			data_session_stop("mobile data off");
+		}
+		tell("mpss: mode: MOBILE DATA OFF: no data session until it is on again (calls and texts go on)\n");
+	} else {
+		data_restart = true;
+		tell("mpss: mode: MOBILE DATA ON: the data session is started again once registered\n");
+		wds_advance();
+	}
+	if (was == MODE_AIRPLANE && ims_wanted && !ims_up && !ims_starting && !ims_given_up) {
+		ims_pdn_start();        /* (the modem asked for its IMS connection while in airplane mode) */
+	}
+}
+
 static void
 nas_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	while (nas_wanted) {
+		cellular_mode_apply();
+		dms_ask_revision();      /* (2026-12-15) for Settings' About: the firmware revision and the IMEI */
+		dms_ask_imei2();         /* (2026-12-15) for Settings' About: the second IMEI */
+		uim_ask_slots();         /* (2026-12-15) for Settings' About: the ICCID and the EID */
 		if (nas_opened && nas.connected) {
 			nas_polls += hakios_nas_client_poll(&nas) == 0;
+			nas_keep_registered();
 		}
-		for (unsigned ms = 0; ms < 2000 && nas_wanted; ms += 100) {
+		for (unsigned ms = 0; ms < 2000 && nas_wanted && !cellular_mode_pending(); ms += 100) {
 			sleep_ms(100);
 		}
 	}
@@ -6719,6 +11183,70 @@ soc_override(void)
 	}
 }
 
+/*
+ * popsicle (hakios.adsp.c, mpss=1): the modem is up (READY); steps 8..11 from here, on a thread of their own, and the modem and
+ * the link left up (boot-arg mpss_link=0: not called).
+ */
+void (*hakios_mpss_after_share)(void);
+
+static void
+attach_thread(__unused void *parameter, __unused wait_result_t result)
+{
+	popsicle_attach = true;
+	smem_phys = 0x81d00000u;
+	cmd_db_phys = 0x81c60000u;
+	if (ipcc.base == 0) {
+		ipcc.phys = 0x01106000;
+	}
+	if (rsc.base == 0) {
+		rsc.phys = 0x18920000;
+	}
+	need(&ipcc);                    /* (mapped by step_start, which this does not run: the doorbells) */
+	need(&smem_lock);
+	rmtfs_buffer_size = 0x400000u;
+	keep = true;
+	dsp_started = true;
+	last_step = STEPS;
+	new_from = STEPS + 1;
+	pause_ms = 0;
+	printf("mpss: popsicle: the modem is up (hakios.adsp.c); its files' buffer, then steps 8 to %u\n", STEPS);
+	step = 7;
+	printf("mpss: popsicle: the modem's files: %u of 4 loaded\n", rmtfs_load());  /* (step_firmware does it on redwood) */
+	if (!rmtfs_buffer_make() || !rmtfs_share(true)) {
+		printf("mpss: popsicle: the buffer for the modem's files is not there or not shared: going on all the same\n");
+	}
+	/* (17:10) hakios.adsp.c's IPA bring-up once the buffer is shared (mpss_ipa_after_share=1): TrustZone refused the share
+	 * whenever the IPA's SMMU context left part of DDR unmapped (S-Y), and the wide map resets the phone */
+	if (hakios_mpss_after_share != NULL) {
+		hakios_mpss_after_share();
+	}
+	for (step = 8; step <= STEPS; step++) {
+		if (!steps[step - 1]()) {
+			printf("mpss: step %u: FAILED; the steps after it are not attempted\n", step);
+			break;
+		}
+		printf("mpss: step %u: done\n", step);
+	}
+	printf("mpss: popsicle: over after step %u; %s\n", step > STEPS ? STEPS : step - 1, last_write);
+	/* (11-23) and NAS asked every two seconds from now on, as on redwood: the signal and the network's name follow the
+	 * phone (the status bar reads them); before, they stayed as step 11 left them */
+	if (step > STEPS && nas_opened && nas.connected) {
+		nas_start();
+		printf("mpss: popsicle: NAS asked every two seconds from now on\n");
+	}
+	thread_terminate(current_thread());
+}
+
+void
+hakios_mpss_attach(void)
+{
+	thread_t thread;
+
+	if (kernel_thread_start(attach_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+	}
+}
+
 /* Called while the system starts (bsd/dev/board/input.c), after the Wi-Fi's start has been set going. */
 void
 hakios_mpss_init(void)
@@ -6726,6 +11254,10 @@ hakios_mpss_init(void)
 	uint32_t on = 0;
 	thread_t thread;
 
+	if (popsicle_attach) {
+		return;         /* (popsicle's modem is hakios.adsp.c's, taken over by hakios_mpss_attach(): not booted again) */
+	}
+	last_step = 0;
 	PE_parse_boot_argn("modem_step", &last_step, sizeof(last_step));
 	if (last_step == 0 && (!PE_parse_boot_argn("modem", &on, sizeof(on)) || on != 1)) {
 		return;

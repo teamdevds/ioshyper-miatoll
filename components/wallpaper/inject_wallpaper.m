@@ -247,9 +247,29 @@ off(void)
 	return sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "wallpaper_raster=0") != NULL;
 }
 
+/* (2026-11-28) boot-arg poster_log=1: this extension's standard error onto the console (it goes nowhere otherwise); with
+ * exec_env=CollectionsPoster:OS_ACTIVITY_DT_MODE=1 on the line its os_log lines come with it */
+static void
+log_to_console(void)
+{
+	char args[1024] = "";
+	size_t size = sizeof(args) - 1;
+	int fd;
+
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 || strstr(args, "poster_log=1") == NULL) {
+		return;
+	}
+	if ((fd = open("/dev/console", O_WRONLY | O_NOCTTY)) >= 0) {
+		dup2(fd, 2);
+		close(fd);
+		say(@"hakios: wallpaper: standard error onto the console (poster_log=1)");
+	}
+}
+
 __attribute__((constructor)) static void
 start(void)
 {
+	log_to_console();
 	if (off()) {
 		say(@"hakios: wallpaper: left as it is (wallpaper_raster=0)");
 		return;

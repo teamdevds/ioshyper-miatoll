@@ -388,6 +388,28 @@ trouble(void)
 		return "a read of the flags that failed";
 	}
 	stage = alarm_subtype == 0x08 ? alarm_status & 0x03 : (alarm_status >> 4) & 0x07;
+	/*
+	 * (popsicle, 2026-11-23, from our 16.5 hakios.torch.c) On the PMH0101 behind arbiter version 8 the faults are read as Linux's
+	 * leds-qcom-flash.c reads the four-channel module: STATUS1 bit 2n a short on channel n (channel 0 here), STATUS2's supply and
+	 * temperature bits. STATUS1's odd bits and the interrupt status' bit 0 come on with the light itself (0x28 the moment
+	 * channel 0 is lit, 2026-11-01) and are no faults: taken as one, the light went off at once. Boot-arg torch_linux_faults=0|1
+	 * chooses; by default arbiter version 8 means Linux's reading.
+	 */
+	{
+		static int linux_faults = -1;
+
+		if (linux_faults < 0) {
+			uint32_t v = 0;
+
+			linux_faults = PE_parse_boot_argn("torch_linux_faults", &v, sizeof(v)) ? v != 0 : arb.version >> 28 >= 8;   /* (0x50000000 is 5, 0x80000001 popsicle's 8) */
+			say("torch: faults read %s\n", linux_faults ? "as Linux's leds-qcom-flash.c (short bits of the lit channel)" :
+			    "as Android's driver (any channel flag)");
+		}
+		if (linux_faults) {
+			rt = 0;
+			status1 &= 0x01;        /* channel 0's short */
+		}
+	}
 	if ((rt & RT_STS_FAULT) || status1 != 0 || (status2 & (STATUS2_OTST1 | STATUS2_OTST2 | STATUS2_VPH_LOW)) || stage != 0) {
 		uint8_t more[8] = { 0 }, latched[2] = { 0 };
 

@@ -10,12 +10,11 @@
 - [ ] `make check` passes
 - [ ] `kernel/verify.sh` passes (if `kernel/` changed)
 - [ ] Kernel built with `kernel/build.sh`
-- [ ] Booted on a phone: which board, which boot arguments, what the log showed
+- [ ] Tried on a Xiaomi 17 Pro Max: what you did, what happened (and what you could not check)
 
 ## Checklist
 
-- [ ] No Apple files, vendor firmware, device trees or built output
+- [ ] No Apple files, vendor firmware, device trees, built output or anything personal (accounts, keys, logs)
 - [ ] Device-specific values are in a device package, not in driver code
-- [ ] A phone's package goes to the `devices` branch, not here
 - [ ] Generated files are current (`make docs`, `kernel/export.sh`)
 - [ ] A new driver is off by default, checks its feature, and has a read-only first level

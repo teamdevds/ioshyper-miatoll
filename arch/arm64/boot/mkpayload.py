@@ -15,6 +15,8 @@ ap.add_argument('-o', '--output', required=True)
 ap.add_argument('--cmdline', default='')
 ap.add_argument('--physbase', default='', help='hex: force XNU physical base (testing)')
 ap.add_argument('--usb', action='store_true', help='make the loader stay resident and take commands over USB')
+ap.add_argument('--menu', default='', help='boot menu of slot b: TLMM_HEX:GPIO:SECONDS, e.g. 0f100000:101:0 (0 s = wait for a key; src/autoboot.c)')
+ap.add_argument('--autoboot', default='', help='partitions to start from with no host first, e.g. recovery_a,recovery_b (src/autoboot.c)')
 ap.add_argument('--rdres', default='', help='hex size of a root image already placed at the resident address (QEMU)')
 ap.add_argument('--checkpoint', default='', help='kernel checkpoint to stop at; 999 = loader self test')
 ap.add_argument('items', nargs='*')
@@ -34,6 +36,10 @@ if args.physbase:
     add('physbase', args.physbase.lower().replace('0x', '').encode() + b'\0')
 if args.rdres:
     add('rdres', args.rdres.lower().replace('0x', '').encode() + b'\0')
+if args.menu:
+    add('menu', args.menu.encode() + b'\0')
+if args.autoboot:
+    add('autoboot', args.autoboot.encode() + b'\0')
 if args.usb:
     add('usb', b'1\0')
 if args.checkpoint:

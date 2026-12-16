@@ -224,8 +224,19 @@ block_start(void)
 			block_keep_last();
 			print("ufs: dsu: the DSU image as partition %d, %d blocks of 4096 in %d extents\n",
 			    (uint64_t)block_dsu_part, bp->blocks, (uint64_t)dsu_extents);
+			/* (popsicle) loader { dsu-darwin }: no partition darwin on this phone -- the DSU image is it */
+			if (PLAT->dsu_darwin != 0 && block_write_part < 0 && PLAT->dsu_darwin < bp->blocks) {
+				static const char darwin[] = "darwin";
+
+				memcpy(bp->name, darwin, sizeof(darwin));
+				if (block_write_requested) {
+					block_write_part = block_dsu_part;
+				}
+				print("ufs: dsu: it is this phone's darwin: writable from block %d (ufs_write=1: %s)\n", PLAT->dsu_darwin,
+				    block_write_requested ? "yes" : "no");
+			}
 		} else {
-			log_len = saved;        /* (no DSU image: nothing to say about it) */
+			(void)saved;            /* (popsicle) why the DSU image was not taken stays in the log */
 		}
 	}
 	/* the kernel's own transfer list: this loader's area, if the controller is as UEFI keeps it */
@@ -252,7 +263,7 @@ block_start(void)
 	block_writes = block_writes_refused = block_write_bytes = 0;
 	if (block_write_part >= 0) {
 		block_shared.write_part_plus_one = (uint32_t)block_write_part + 1;
-		block_shared.write_first = BLOCK_WRITE_FIRST;
+		block_shared.write_first = block_write_part == block_dsu_part ? PLAT->dsu_darwin : BLOCK_WRITE_FIRST;
 	}
 	block_shared.magic = BLOCK_MAGIC;
 	block_shared.version = BLOCK_VERSION;
@@ -346,6 +357,12 @@ block_io2_probe(efi_handle h, efi_block_io *bio)
 }
 
 /* one request, if there is one: called from core 0's watch loop while the kernel runs */
+/* (popsicle) in src/dsu_write.c, included after this file */
+static int dsu_write(efi_block_io *data, uint64_t offset, const uint8_t *src, uint64_t n);
+
+/* (2026-12-14) when this core last answered a request (CNTVCT): othercore_start.c dozes once it has been quiet a while */
+static uint64_t block_last_at;
+
 static void
 block_poll(void)
 {
@@ -381,7 +398,21 @@ block_poll(void)
 			s = 0x800000000000000FULL;      /* EFI_ACCESS_DENIED */
 			bytes = 0;
 		} else if ((int)part == block_dsu_part) {
-			if (op != BLOCK_OP_READ) {
+			if (op == BLOCK_OP_WRITE && PLAT->dsu_darwin != 0 && (int)part == block_write_part && lba >= PLAT->dsu_darwin) {
+				/* (popsicle) darwin in the DSU image: past the system image, through the extents, read back */
+				flush_dcache((uint64_t)(uintptr_t)block_buffer, (uint64_t)(uintptr_t)block_buffer + bytes);
+				if (dsu_write(bio, lba * 4096, block_buffer, bytes)) {
+					s = 0;
+					block_writes++;
+					block_write_bytes += bytes;
+				} else {
+					s = 0x8000000000000007ULL;      /* EFI_DEVICE_ERROR */
+					bytes = 0;
+				}
+			} else if (op != BLOCK_OP_READ) {
+				if (block_writes_refused++ < 8) {
+					print("ufs: a write of %d blocks from %d of the DSU image: REFUSED\n", count, lba);
+				}
 				s = 0x800000000000000FULL;      /* EFI_ACCESS_DENIED: the image is read only here */
 				bytes = 0;
 			} else {
@@ -467,4 +498,5 @@ block_poll(void)
 	block_shared.answer.answered = request;
 	clean_dcache((uint64_t)(uintptr_t)&block_shared.answer,
 	    (uint64_t)(uintptr_t)&block_shared.answer + sizeof(block_shared.answer));
+	block_last_at = READ_SYSREG(CNTVCT_EL0);
 }

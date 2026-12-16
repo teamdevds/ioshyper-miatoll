@@ -34,7 +34,11 @@
 #define BT_Q_VENDOR_EVENTS      0x08u   /* the controller's own vendor events (0xff) not handed on: bluetoothd takes them for Broadcom's */
 #define BT_Q_LEGACY_LE          0x10u   /* LE Read Periodic Advertiser List Size answered: the one extended-advertising command of the
                                          * initialisation, after which a controller may refuse legacy LE scanning (Core 5.x, Vol 4 E 3.1.1) */
-#define BT_Q_DEFAULT            (BT_Q_VENDOR | BT_Q_ERRDATA | BT_Q_LE_COMMANDS | BT_Q_VENDOR_EVENTS | BT_Q_LEGACY_LE)
+#define BT_Q_QCA_LE             0x20u   /* LE commands a Qualcomm controller refuses, answered done and never sent: LE Read
+                                         * Advertising Physical Channel Tx Power (0x2007, 0 dBm: bluetoothd restarts when it
+                                         * fails), 0x2024, 0x2031, 0x2074, 0x207d (the iOS 16.5 port on popsicle, after dada's list) */
+#define BT_Q_DEFAULT            (BT_Q_VENDOR | BT_Q_ERRDATA | BT_Q_LE_COMMANDS | BT_Q_VENDOR_EVENTS | BT_Q_LEGACY_LE | \
+                                 BT_Q_QCA_LE)
 
 /* A whole packet's length from its first bytes: 0 while there are too few of them to say, or for a type there is not */
 static inline unsigned
@@ -124,28 +128,34 @@ bt_answer_here(const uint8_t *c, unsigned n, uint32_t quirks, uint8_t *event, un
 	if (op == 0x204a && (quirks & BT_Q_LEGACY_LE)) {
 		return bt_command_complete(event, room, op, 1, 0x10);   /* (sixteen, what one such controller said itself) */
 	}
+	if ((quirks & BT_Q_QCA_LE) && (op == 0x2007 || op == 0x2024 || op == 0x2031 || op == 0x2074 || op == 0x207d)) {
+		return bt_command_complete(event, room, op, op == 0x2007 ? 1 : 0, 0);  /* (0x2007: the power level, 0 dBm) */
+	}
 	if ((op >> 10) != 0x3f || !(quirks & BT_Q_VENDOR)) {
 		return 0;
 	}
 	/*
 	 * A vendor command: done. Its answer has what the command's parser in bluetoothd reads after the status, zeros:
 	 * 0xfd1b (calibration) 64 bytes, the first 0x51; 0xfce2 (a family) by its sub-command -- 0x15 and 0x36 (antennas) 16,
-	 * 0x0d (profiling statistics, parsed as four 16-bit numbers: bluetoothd aborts with fewer) 8, 0x2d 4, 0x05 and 0x0a 1;
-	 * 0xfd48 1; every other none. More than a parser reads is not harmless: 0xfce9's stalled the initialisation.
+	 * 0x0d (profiling statistics, parsed as four 16-bit numbers: bluetoothd aborts with fewer) 8, 0x2d 4, 0x05 and 0x0a 1:
+	 * nine where that is fewer. Every other nine bytes as well, the first the command's own first parameter and eight zeros:
+	 * what the iOS 16.5 port answered on popsicle (after dada's iOS 26 run, where bluetoothd asserted on an answer with
+	 * nothing after the status: its parsers assert "ByteStream_NumReadBytesAvail(bs) >= n", more never hurts).
+	 * The first byte matters for two: 24A437's _BCM_SubOpcodeChecker (0x100060958) compares the first byte after the status
+	 * of 0xfce9's and 0xfd23's answers with the sub-command, when there is one -- zeros there stalled the initialisation.
 	 * (Write_BD_ADDR, 0xfc01, is among them: the controller keeps the address it has.)
 	 */
 	{
 		uint8_t sub = n >= 5 ? c[4] : 0;
-		unsigned data = 0;
-		int first = -1;
+		unsigned data = 9;
+		int first = sub;
 
 		if (op == 0xfd1b) {
 			data = 64;
 			first = 0x51;
 		} else if (op == 0xfce2) {
-			data = sub == 0x15 || sub == 0x36 ? 16 : sub == 0x0d ? 8 : sub == 0x2d ? 4 : sub == 0x05 || sub == 0x0a ? 1 : 0;
-		} else if (op == 0xfd48) {
-			data = 1;
+			data = sub == 0x15 || sub == 0x36 ? 16 : 9;
+			first = 0;
 		}
 		return bt_command_complete(event, room, op, data, first);
 	}

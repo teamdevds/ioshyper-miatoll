@@ -162,6 +162,13 @@ config BACKLIGHT
 	  running (MDSS DSI 2.2 and later), or darkened in software (board/backlight.c, backlight=). Automatic brightness
 	  and the thermal cap on it too.
 
+config REAR_DISPLAY
+	bool "popsicle's rear screen: off at boot, /dev/hakios-rear, kern.hakios.rear_*"
+	default y
+	select QCOM_GCC
+	help
+	  The rear panel the bootloader left on DSI 1 (board/rear.c, rear=).
+
 config TORCH
 	bool "The flashlight on the PMIC's flash LED"
 	default y
@@ -191,6 +198,20 @@ config TOUCH_FTS
 	select QCOM_RPMH
 	help
 	  A FocalTech FT3658U on a serial engine as SPI (board/fts.c, the board's "touch-ft3658u").
+
+config ADRENO_GEN8
+	bool "Adreno 840v2 (gen8) GPU (popsicle)"
+	default y
+	help
+	  The Xiaomi 17 Pro Max's Adreno 840v2 (board/adreno_gen8.c, the board's "gpu-gen8"), from our iOS 16.5 driver.
+	  Its clocks and addresses are SM8850's.
+
+config TOUCH_SYNAPTICS
+	bool "Synaptics S3910P touch screen on SPI (popsicle)"
+	default y
+	help
+	  The Xiaomi 17 Pro Max's Synaptics S3910P, TouchComm on SPI through GPI DMA (board/synaptics.c, the board's
+	  "touch-s3910"). Its addresses are that phone's.
 
 config TOUCH_FT5X06
 	bool "FocalTech FT5x06-family touch screens on I2C"
@@ -226,6 +247,14 @@ config WIFI_WCN6750
 	  driver (kernel/lx) behind a station boundary, Apple80211's requests answered (board/wifi.c, the board's
 	  "wifi-wcn6750", wifi=1).
 
+config WIFI_PEACH
+	bool "Wi-Fi 7 of the Xiaomi 17 Pro Max: the peach radio on PCIe 0, the ath12k runtime"
+	default y
+	help
+	  PCIe 0 brought up and the radio powered (board/pcie.c), dada's Ath12kWifi runtime over Linux's ath12k (an object
+	  kernel/build.sh links when it is there) given the board's calls, en0 and Darwin's Wi-Fi station on it (board/nw.c,
+	  from our iOS 16.5 drivers; the board's "wifi-peach", nw=1). Its addresses, supplies and pins are that phone's.
+
 config AUDIO_DSP
 	bool "The audio DSP: sound, the microphones, the battery's details"
 	default y
@@ -246,6 +275,15 @@ config MODEM_SM7325
 	  registration, the IPA's data path behind en1 (board/mpss.c, board/ipa.c, board/nas.c, board/cell.c, the board's
 	  "modem-sm7325", modem=1).
 
+config MODEM_SM8850
+	bool "SM8850's modem (popsicle): started, the SIM, data through IPA v5.5, SMS"
+	default y
+	select QCOM_SCM
+	select QCOM_QRTR
+	help
+	  The Xiaomi 17 Pro Max's modem started through TrustZone by board/sm8850_dsp.c (from our iOS 16.5 driver), then
+	  board/mpss.c's link, rmtfs, NAS/WDS/WMS and IPA v5.5 behind en1 (the board's "modem-sm8850", mpss=1 / cell=1).
+
 config SPEAKER_AMPS
 	bool "A look at the speaker amplifiers on I2C"
 	default y
@@ -259,6 +297,14 @@ config HAPTIC
 	select QCOM_TLMM
 	help
 	  The haptic driver chip on I2C and the motor Darwin plays (board/haptic.c, haptic=).
+
+config HAPTIC_CS40L26
+	bool "popsicle's vibration motor: a Cirrus CS40L26/27 on the speakers' I2C bus"
+	default y
+	select QCOM_TLMM
+	help
+	  The Xiaomi 17 Pro Max's haptics chip at 0x43 beside its CS35L43s, its ROM firmware's effects, and the motor
+	  Darwin plays (board/haptic_cs40l26.c through board/cs35l43.c's bus; the board's "haptic-cs40l26", haptic=).
 
 config IMU_LSM6DSO
 	bool "An LSM6DSO or BMI160 accelerometer on I2C: the phone's orientation"
@@ -278,6 +324,14 @@ config CAMERA_SM7325
 	help
 	  The camera clock controller, CSIPHY, CSID and IFE, the sensors the board's camera { } wires, frames for Darwin
 	  (board/camera.c, the board's "camera-sm7325", cam=).
+
+config CAMERA_SM8850
+	bool "The four cameras of the Xiaomi 17 Pro Max (SM8850)"
+	default y
+	help
+	  The Xiaomi 17 Pro Max's front and ultra-wide OV50M, wide STX9500U and tele S5KGN8 through CSIPHY, CSID-lite 0 and
+	  IFE-lite 0, /dev/hakios-camera for Darwin (board/camera_sm8850.c, from our iOS 16.5 driver; the board's
+	  "camera-sm8850", cam=5 or cam8=N). Its clocks, supplies and addresses are SM8850's and that phone's.
 
 config BT_WCN_UART
 	bool "Qualcomm Bluetooth on a UART, and Darwin's side of it"

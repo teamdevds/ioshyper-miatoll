@@ -26,6 +26,7 @@
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
+#include <fcntl.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdbool.h>
@@ -43,12 +44,19 @@ static const char *const class_names[CLASSES] = { "BrightnessSystemClient", "Bri
 static set_fn original_set[CLASSES];
 static copy_fn original_copy[CLASSES];
 static bool trace;
+static int trace_level;         /* (12-03) bl_trace=1: 1, bl_trace=2: 2 (auto_off_keeps' diagnosis too) */
 static char process[64] = "?";
 
 static void
 say(const char *text)
 {
+	int fd = open("/dev/console", O_WRONLY | O_NOCTTY);  /* (12-03: also the kernel's log, where the PC reads it) */
+
 	write(2, text, strlen(text));
+	if (fd >= 0) {
+		write(fd, text, strlen(text));
+		close(fd);
+	}
 }
 
 static bool
@@ -159,11 +167,248 @@ from_kernel(CFTypeRef key)
 	return NULL;
 }
 
+/*
+ * (12-03, owner: "auto off goes back to what it was before; on real iOS it stays there") Auto-Brightness switched off in
+ * backboardd's BrightnessSystem: CoreBrightness then put back the slider it had before auto -- the brightness jumped. As on
+ * an iPhone, it stays where auto left it: CoreBrightness's own brightness of the moment is asked for first (before ours
+ * answers for the kernel), the switch goes through, and that brightness is set as the slider's.
+ */
+/*
+ * (12-03 all124 trace: on iOS 27 DisplayBrightness is a DICTIONARY, set and copied -- "kCBDisplayBrightnessKey ... is NOT
+ * a dictionary class" in CoreBrightness -- {Brightness: 0..1, Commit: bool}) its brightness, a dictionary's or a number's
+ */
+static bool
+brightness_of(CFTypeRef v, double *out)
+{
+	if (v != NULL && CFGetTypeID(v) == CFDictionaryGetTypeID()) {
+		return number_of(CFDictionaryGetValue((CFDictionaryRef)v, CFSTR("Brightness")), out);
+	}
+	return number_of(v, out);
+}
+
+static void
+describe(const char *what, CFTypeRef v)
+{
+	char text[400] = "(none)", line[520];
+
+	if (v != NULL) {
+		CFStringRef d = CFCopyDescription(v);
+
+		if (d != NULL) {
+			CFStringGetCString(d, text, sizeof(text), kCFStringEncodingUTF8);
+			CFRelease(d);
+		}
+	}
+	for (char *p = text; *p; p++) {
+		*p = *p == '\n' ? ' ' : *p;
+	}
+	snprintf(line, sizeof(line), "hakios-brightness: %s: %s: %s\n", process, what, text);
+	say(line);
+}
+
+static signed char
+auto_off_keeps(id self, SEL selector, id value, id key)
+{
+	SEL copy_sel = sel_registerName("copyPropertyForKey:");
+	CFTypeRef was_auto = original_copy[SERVER] ? (CFTypeRef)original_copy[SERVER](self, copy_sel, (id)CFSTR("DisplayBrightnessAuto")) : NULL;
+	CFTypeRef now = original_copy[SERVER] ? (CFTypeRef)original_copy[SERVER](self, copy_sel, (id)CFSTR("DisplayBrightness")) : NULL;
+	double on = 0, level = -1;
+	int panel = -1;
+	signed char r;
+	char line[200];
+
+	(void)number_of(was_auto, &on);
+	(void)brightness_of(now, &level);
+	(void)read_value("hw.backlight.level", &panel);
+	describe("CoreBrightness's DisplayBrightness at auto off", now);
+	/* (12-03 diagnosis: what CoreBrightness answers for the keys that might map the panel's light to the slider) */
+	{
+		static const char *const keys[] = { "NitsToUserBrightnessTable", "DisplayBrightnessSliderPosition", "DisplayNitsKey",
+			"BrightnessCurveLevel", "DisplayBrightnessLinear", "DisplayBrightnessFactor", "DisplayBrightnessMin",
+			"DisplayBrightnessMax", "DisplayBrightnessLinearMin", "DisplayNitsMaxSDR", "DisplayNitsMaxPanel", "NitsSDR",
+			"NitsPhysical", "NitsCap", "BrightnessCapabilities", "ALSUserPreference", "DisplayBrightnessAuto" };
+
+		for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]) && original_copy[SERVER] != NULL; i++) {
+			CFStringRef k = CFStringCreateWithCString(NULL, keys[i], kCFStringEncodingUTF8);
+			CFTypeRef v = (CFTypeRef)original_copy[SERVER](self, copy_sel, (id)k);
+			char what[120];
+
+			snprintf(what, sizeof(what), "at auto off, CoreBrightness's %s", keys[i]);
+			describe(what, v);
+			if (v != NULL) {
+				CFRelease(v);
+			}
+			CFRelease(k);
+		}
+	}
+	/* ... and 2 s later, where the panel went for the slider (the pair slider -> panel level) */
+	{
+		id me = self;
+
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+			CFTypeRef later = (CFTypeRef)original_copy[SERVER](me, copy_sel, (id)CFSTR("DisplayBrightness"));
+			int p = -1;
+			char what[80];
+
+			(void)read_value("hw.backlight.level", &p);
+			snprintf(what, sizeof(what), "2 s after auto off (panel level %d), CoreBrightness's DisplayBrightness", p);
+			describe(what, later);
+			if (later != NULL) {
+				CFRelease(later);
+			}
+		});
+	}
+	r = original_set[SERVER](self, selector, value, key);
+	if (on != 0 && level == level && level >= 0 && level <= 1) {
+		CFNumberRef n = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &level);
+		const void *keys[2] = { CFSTR("Brightness"), CFSTR("Commit") }, *values[2] = { n, kCFBooleanTrue };
+		CFDictionaryRef d = CFDictionaryCreate(kCFAllocatorDefault, keys, values, 2, &kCFTypeDictionaryKeyCallBacks,
+		    &kCFTypeDictionaryValueCallBacks);
+
+		(void)original_set[SERVER](self, selector, (id)d, (id)CFSTR("DisplayBrightness"));
+		CFRelease(d);
+		CFRelease(n);
+		snprintf(line, sizeof(line), "hakios-brightness: %s: auto off: the brightness kept at CoreBrightness's %.3f (panel level %d)\n",
+		    process, level, panel);
+	} else {
+		snprintf(line, sizeof(line), "hakios-brightness: %s: auto off (it was %s; CoreBrightness's brightness %.3f, panel level %d): "
+		    "nothing kept\n", process, on != 0 ? "on" : "off", level, panel);
+	}
+	say(line);
+	if (was_auto != NULL) {
+		CFRelease(was_auto);
+	}
+	if (now != NULL) {
+		CFRelease(now);
+	}
+	return r;
+}
+
+/* CoreBrightness's DisplayBrightness set to {Brightness: s, Commit: commit} */
+static void
+cb_set_slider(id self, SEL selector, double s, bool commit)
+{
+	CFNumberRef n = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &s);
+	const void *keys[2] = { CFSTR("Brightness"), CFSTR("Commit") }, *values[2] = { n, commit ? kCFBooleanTrue : kCFBooleanFalse };
+	CFDictionaryRef d = CFDictionaryCreate(kCFAllocatorDefault, keys, values, 2, &kCFTypeDictionaryKeyCallBacks,
+	    &kCFTypeDictionaryValueCallBacks);
+
+	(void)original_set[SERVER](self, selector, (id)d, (id)CFSTR("DisplayBrightness"));
+	CFRelease(d);
+	CFRelease(n);
+}
+
+/* the nits CoreBrightness gives its slider now (its DisplayBrightness dictionary's "Nits"); -1 if it says none */
+static double
+cb_nits(id self)
+{
+	CFTypeRef v = (CFTypeRef)original_copy[SERVER](self, sel_registerName("copyPropertyForKey:"), (id)CFSTR("DisplayBrightness"));
+	double nits = -1;
+
+	if (v != NULL && CFGetTypeID(v) == CFDictionaryGetTypeID()) {
+		(void)number_of(CFDictionaryGetValue((CFDictionaryRef)v, CFSTR("Nits")), &nits);
+	}
+	if (v != NULL) {
+		CFRelease(v);
+	}
+	return nits;
+}
+
+/*
+ * (12-03, owner: "the slider stays where it was before; it should go to where auto put it") Under auto the panel is the
+ * kernel's curve (CoreBrightness's slider never moves); at auto off the kernel keeps the panel's level (backlight.c). Here
+ * CoreBrightness's slider is put where that level is: the panel's level is linear in nits (hw.backlight.level 295 of
+ * 1000 = 147.76 of the panel's 500 nits, all126), CoreBrightness turns a slider into nits itself -- so the slider is
+ * searched for (CoreBrightness's own nits for each try, uncommitted; the kernel ignores CoreBrightness's levels for 2 s
+ * after auto off, so the tries do not show) and then committed.
+ */
+static void
+slider_to_panel(id self, SEL selector)
+{
+	SEL copy_sel = sel_registerName("copyPropertyForKey:");
+	CFTypeRef maxv = original_copy[SERVER] ? (CFTypeRef)original_copy[SERVER](self, copy_sel, (id)CFSTR("DisplayNitsMaxPanel")) : NULL;
+	double max_nits = 0, want, lo = 0, hi = 1, s = 0.5, got = -1;
+	int panel = -1, tries = 0;
+	char line[200];
+
+	(void)number_of(maxv, &max_nits);
+	if (maxv != NULL) {
+		CFRelease(maxv);
+	}
+	if (original_copy[SERVER] == NULL || !read_value("hw.backlight.level", &panel) || panel < 0 || !(max_nits > 0)) {
+		snprintf(line, sizeof(line), "hakios-brightness: %s: slider to the panel: no panel level (%d) or no most nits (%g)\n", process,
+		    panel, max_nits);
+		say(line);
+		return;
+	}
+	want = panel / 1000.0 * max_nits;
+	for (; tries < 14; tries++) {
+		s = (lo + hi) / 2;
+		cb_set_slider(self, selector, s, false);
+		got = cb_nits(self);
+		if (got < 0) {
+			break;
+		}
+		if (got < want) {
+			lo = s;
+		} else {
+			hi = s;
+		}
+	}
+	if (got < 0) {
+		snprintf(line, sizeof(line), "hakios-brightness: %s: slider to the panel: CoreBrightness gave no nits (try %d)\n", process, tries);
+		say(line);
+		return;
+	}
+	s = (lo + hi) / 2;
+	cb_set_slider(self, selector, s, true);
+	snprintf(line, sizeof(line), "hakios-brightness: %s: slider to the panel: level %d = %.1f nits -> slider %.3f (CoreBrightness %.1f "
+	    "nits, %d tries)\n", process, panel, want, s, cb_nits(self), tries);
+	say(line);
+}
+
 static signed char
 set_property(int which, id self, SEL selector, id value, id key)
 {
+	double number;
+
 	trace_key("set", which, (CFTypeRef)key, (CFTypeRef)value);
 	to_kernel((CFTypeRef)key, (CFTypeRef)value);
+	{
+		/* (12-03) the shape of a set DisplayBrightness, the first 3 (with bl_trace) */
+		static int shown;
+
+		if (trace && key_is((CFTypeRef)key, CFSTR("DisplayBrightness")) && shown++ < 3) {
+			describe("set DisplayBrightness", (CFTypeRef)value);
+		}
+	}
+	/*
+	 * (12-03 all126: the brightness on the panel under auto is the KERNEL's own curve -- hw.backlight.auto = 1 above -- not
+	 * CoreBrightness's, whose slider never moves; the kernel now keeps the panel's level as auto goes off (backlight.c).
+	 * auto_off_keeps() only with boot-arg bl_trace=2, for its diagnosis.)
+	 */
+	if (trace_level >= 2 && which == SERVER && key_is((CFTypeRef)key, CFSTR("DisplayBrightnessAuto")) &&
+	    number_of((CFTypeRef)value, &number) && number == 0.0) {
+		return auto_off_keeps(self, selector, value, key);
+	}
+	if (which == SERVER && key_is((CFTypeRef)key, CFSTR("DisplayBrightnessAuto")) && number_of((CFTypeRef)value, &number) &&
+	    number == 0.0) {
+		/* (whether auto was on: CoreBrightness's own switch, before this set) */
+		CFTypeRef was = original_copy[SERVER] ? (CFTypeRef)original_copy[SERVER](self, sel_registerName("copyPropertyForKey:"),
+		    (id)CFSTR("DisplayBrightnessAuto")) : NULL;
+		double on = 0;
+		signed char r;
+
+		(void)number_of(was, &on);
+		if (was != NULL) {
+			CFRelease(was);
+		}
+		r = original_set[which](self, selector, value, key);
+		if (on != 0) {
+			slider_to_panel(self, selector);
+		}
+		return r;
+	}
 	return original_set[which](self, selector, value, key);
 }
 
@@ -278,7 +523,8 @@ brightness_init(void)
 
 	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
 		arguments[sizeof(arguments) - 1] = '\0';
-		trace = strstr(arguments, "bl_trace=1") != NULL;
+		trace = strstr(arguments, "bl_trace=1") != NULL || strstr(arguments, "bl_trace=2") != NULL;
+		trace_level = strstr(arguments, "bl_trace=2") != NULL ? 2 : trace ? 1 : 0;
 	}
 	{
 		const char *name = getprogname();

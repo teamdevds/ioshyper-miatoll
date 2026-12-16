@@ -118,6 +118,24 @@ legacy_le(void)
 	CHECK(bt_answer_here(c, command(c, 0x204a, NULL, 0), BT_Q_DEFAULT & ~BT_Q_LEGACY_LE, event, sizeof(event)) == 0, "without it: sent");
 }
 
+/* the LE commands a Qualcomm controller refuses: done here (0x2007 with its power level, 0 dBm) -- sent on, without it */
+static void
+qualcomm_le(void)
+{
+	static const uint16_t ops[] = { 0x2007, 0x2024, 0x2031, 0x2074, 0x207d };
+	uint8_t c[16];
+
+	for (unsigned i = 0; i < sizeof(ops) / sizeof(ops[0]); i++) {
+		unsigned data = ops[i] == 0x2007 ? 1 : 0;
+
+		CHECK(completes(bt_answer_here(c, command(c, ops[i], (const uint8_t[]){ 0, 0, 0, 0 }, ops[i] == 0x2007 ? 0 : 4), BT_Q_DEFAULT,
+		    event, sizeof(event)), ops[i], data) && (data == 0 || event[7] == 0), "0x%04x: done here", ops[i]);
+		CHECK(bt_answer_here(c, command(c, ops[i], NULL, 0), BT_Q_DEFAULT & ~BT_Q_QCA_LE, event, sizeof(event)) == 0,
+		    "0x%04x: without it, sent", ops[i]);
+	}
+	CHECK(bt_answer_here(c, command(c, 0x2008, NULL, 0), BT_Q_DEFAULT, event, sizeof(event)) == 0, "another LE command: sent");
+}
+
 /* vendor commands: done, with what each parser reads after the status and no more */
 static void
 vendor_commands(void)
@@ -190,7 +208,7 @@ main(int argc, char **argv)
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "lengths", lengths }, { "from_host", from_host }, { "to_the_controller", to_the_controller }, { "erroneous_data_reporting", erroneous_data_reporting },
 		{ "legacy_le", legacy_le }, { "vendor_commands", vendor_commands }, { "vendor_events", vendor_events },
-		{ "supported_commands", supported_commands },
+		{ "supported_commands", supported_commands }, { "qualcomm_le", qualcomm_le },
 	};
 
 	if (argc < 2) {
