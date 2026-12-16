@@ -59,6 +59,16 @@ psci_call(uint64_t function, uint64_t a1, uint64_t a2, uint64_t a3)
  * return). `live` is where the kernel shows its signs of life, if it has such a place;
  * `budget` is how many seconds it has said it will run.
  */
+/*
+ * hakios-wfe (2026-12-10): while the kernel runs, this core used to spin -- the mailbox looked at in a loop with
+ * busy pauses, interrupts off, never resting: a whole core at full speed for as long as iOS ran (the phone drew
+ * ~385 mA with the screen off and iOS idle). Now each pass ends in WFE: the kernel sends SEV when it posts a storage
+ * request (board/ufs.c), and the timer's event stream wakes this core every 2^(EVT_BIT+1) ticks (2048 = 107 us at
+ * 19.2 MHz) for everything else it watches. Boot-arg loader_spin=1: the old spinning.
+ */
+static int loader_spin;
+#define EVT_BIT 10
+
 static int64_t
 run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const struct kernel_live *live, uint64_t slide,
     uint64_t budget)
@@ -102,6 +112,23 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 	print("core %x: the firmware answers %d to the request to start it\n", mpidr, (uint64_t)status);
 	if (PLAT->log_other_cpu) {
 		flush_log();
+	}
+	uint64_t evt_saved = 0;
+	int evt_el = 0;
+
+	if (!loader_spin) {
+		uint64_t el;
+
+		__asm__ volatile ("mrs %0, CurrentEL" : "=r" (el));
+		evt_el = (int)((el >> 2) & 3);
+		if (evt_el == 2) {
+			__asm__ volatile ("mrs %0, CNTHCTL_EL2" : "=r" (evt_saved));
+			__asm__ volatile ("msr CNTHCTL_EL2, %0\nisb" : : "r" ((evt_saved & ~0xfcULL) | ((uint64_t)EVT_BIT << 4) | 4));
+		} else if (evt_el == 1) {
+			__asm__ volatile ("mrs %0, CNTKCTL_EL1" : "=r" (evt_saved));
+			__asm__ volatile ("msr CNTKCTL_EL1, %0\nisb" : : "r" ((evt_saved & ~0xfcULL) | ((uint64_t)EVT_BIT << 4) | 4));
+		}
+		print("core %x watched with WFE (EL%d, event every %d ticks)\n", mpidr, (uint64_t)evt_el, (uint64_t)(2ULL << EVT_BIT));
 	}
 	while (status == 0) {
 		/*
@@ -184,7 +211,10 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 			block_poll();
 		}
 		usb_poll_command();
-		if (block_enabled) {
+		if (!loader_spin && evt_el != 0) {
+			/* (an SEV between the look above and here is kept by the event register: WFE then returns at once) */
+			__asm__ volatile ("wfe");
+		} else if (block_enabled) {
 			/*
 			 * The pause is spent looking at the kernel's mailbox: with one look a pass, a
 			 * request waited 60-75 us on average before this core noticed it, more than a
@@ -201,6 +231,11 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 		}
 	}
 	running_live = NULL;
+	if (evt_el == 2) {
+		__asm__ volatile ("msr CNTHCTL_EL2, %0\nisb" : : "r" (evt_saved));
+	} else if (evt_el == 1) {
+		__asm__ volatile ("msr CNTKCTL_EL1, %0\nisb" : : "r" (evt_saved));
+	}
 
 	if (watching_only) {
 		__asm__ volatile ("msr S3_0_C12_C12_7, %0\nisb" : : "r" (group1));

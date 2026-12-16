@@ -24,6 +24,19 @@
 #include <os/atomic_private.h>
 #include <vfs/vfs_support.h>
 
+/* every I/O error this file returns, said with its line (the first 40 of a run) */
+static int
+apfs_eio_here(int line)
+{
+	static volatile int said;
+
+	if (said < 40) {
+		said++;
+		apfs_log("apfs_vnops.c:%d: EIO\n", line);
+	}
+	return 5;
+}
+
 /* How much is read out of a file at a time when copying into a uio. */
 
 extern integer_t thread_kern_get_pri(thread_t thr);    /* the thread's base priority */
@@ -770,7 +783,7 @@ apfs_vnop_pagein(struct vnop_pagein_args *ap)
 
 		if (!said) {
 			said = true;
-			printf("apfs: pagein asks for %u bytes at a time (page size %u)\n",
+			apfs_klog("apfs: pagein asks for %u bytes at a time (page size %u)\n",
 			    (unsigned)ap->a_size, (unsigned)PAGE_SIZE);
 		}
 	}

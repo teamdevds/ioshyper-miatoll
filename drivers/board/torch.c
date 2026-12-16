@@ -40,14 +40,24 @@
  *              off) and the module is set to it -- never above Android's 125 mA; a read gives
  *              what is lit now
  *
- * Limits, whatever asks: Android's current at most; the light on for torch_max_s at a time at most
- * (default 30, never more than 120), after which it stays off until it is asked for anew (0, then
- * more); while it is on, ten times a second, the module's fault and over-temperature flags, the
- * PMIC's temperature alarm and the battery's temperature (at most 45 C; from the audio DSP's battery
- * manager with adsp=1, or the firmware's with battery=1; with neither the other two guard; one that
- * was known and is no longer reported, its source gone quiet, is trouble too): any of
- * them, a read that fails or a write that does not read back, and the light goes off and stays off
- * for the rest of the run. At the run's end (and on a panic's way out) it goes off.
+ * Limits, whatever asks: Android's current at most; with the boot-arg torch_max_s=N (1 to 3600),
+ * the light on for N s at a time at most, after which it stays off until it is asked for anew (0,
+ * then more). Without it no time limit (torch=2: 2 s), as Android's torch has none (its safety timer
+ * is the flash's, off for the torch, as here) nor Darwin's: the 30 s this once had by default put the
+ * light out under a lock screen button that still showed it on (29.11). While it is on, ten times a
+ * second, the module's fault and over-temperature flags, the PMIC's temperature alarm and the
+ * battery's temperature (from the audio DSP's battery manager with adsp=1, or the firmware's with
+ * battery=1; with neither the other two guard; one that was known and is no longer reported, its
+ * source gone quiet, is trouble). The battery too warm -- Android's rule on this phone, its
+ * /vendor/etc/thermal-normal.conf (AES-128-CBC, Xiaomi's key): the flashlight is forbidden at 48 C of
+ * its estimate of the case ([MONITOR-TEMP_STATE], temp_state 12100004, the last digit the flash's)
+ * and allowed again at 46 C; ours is the battery's -- before the light or while it is on: off until
+ * it is asked for anew, as at the time limit. A warm battery cools; having it end the light for the
+ * run (at 45 C, as it once did) left the lock screen's flashlight dead until a reboot (29.11: 44-46 C
+ * charging). Android's other flash rule, its LED's thermistor at 65 C, is the module's own
+ * over-temperature flags here. Any of the rest, a read that fails or a write that does not read
+ * back: the light goes off and stays off for the rest of the run. At the run's end (and on a panic's
+ * way out) it goes off.
  *
  * Register layouts: Linux drivers/spmi/spmi-pmic-arb.c (the arbiter, versions 5 to 8, through
  * board/spmi.h, which knows where each version has a peripheral's write channel in "chnls": 0x10000
@@ -190,33 +200,61 @@ spmi_read_once(const struct peripheral *p, uint8_t reg, uint8_t *bytes, uint32_t
 #define FLASH_REVISION1         0x00
 #define FLASH_TYPE              0x04            /* 0x18: a flash LED module */
 #define FLASH_SUBTYPE           0x05            /* 0x07: four channels */
-#define FLASH_STATUS1           0x06            /* a channel open or shorted */
-#define FLASH_STATUS2           0x07
+/*
+ * The PM6150L's module (the Pixel 4a's, feature "torch-pm6150l": "qcom,qpnp-flash-led-v2", subtype 0x04, three
+ * channels; its rear LED on channels 0 and 1 together, Android's led:switch_2) has the same kind of registers in other
+ * places, and a channel's own for each channel; `six' chooses. From the Darwin 16.5 port of that phone
+ * (devices/sunfish/drivers/camera/hakios.torch_sunfish.c, lit there and seen), and Android's device tree for it.
+ */
+static bool six;                                /* the PM6150L's module */
+#define FLASH_STATUS1           (six ? 0x08 : 0x06)     /* a channel open or shorted (LED_STATUS1) */
+#define FLASH_STATUS2           (six ? 0x09 : 0x07)
 #define  STATUS2_OTST1          0x20            /* over-temperature, the first and the second threshold */
 #define  STATUS2_OTST2          0x10
 #define  STATUS2_VPH_LOW        0x01            /* the supply drooped */
 #define FLASH_INT_RT_STS        0x10
 #define  RT_STS_FAULT           0x01            /* open, short, or its supply not ready */
 #define FLASH_SAFETY_TIMER0     0x3e            /* [7] on */
-#define FLASH_ITARGET0          0x42            /* [6:0]: (code + 1) x the resolution */
+#define FLASH_ITARGET0          (six ? 0x43 : 0x42)     /* [6:0]: (code + 1) x the resolution */
 #define FLASH_MODULE_EN         0x46            /* [7] */
-#define FLASH_IRESOLUTION       0x49            /* a bit per channel: 0 12.5 mA, 1 5 mA */
+#define FLASH_IRESOLUTION       (six ? 0x47 : 0x49)     /* a bit per channel: 0 12.5 mA, 1 5 mA (the PM6150L: 0 for all) */
 #define FLASH_STROBE_CTRL0      0x4a            /* [6:4] hardware strobe's kind, [2] hardware strobe */
-#define FLASH_EN_LED_CTRL       0x4e            /* a bit per channel */
+#define FLASH_EN_LED_CTRL       (six ? 0x4c : 0x4e)     /* a bit per channel */
+/* the PM6150L's own: per channel n (0, 1) */
+#define SIX_SAFETY_TIMER(n)     (0x40 + (n))    /* 0x13: off, as Android's torch */
+#define SIX_ITARGET(n)          (0x43 + (n))
+#define SIX_STROBE_CTRL(n)      (0x49 + (n))    /* [2] hardware strobe */
+#define SIX_HDRM(n)             (0x4d + (n))    /* 0x84: 325 mV headroom, 100 mV window (the device tree's flash_0) */
+/*
+ * The rear LED's channels. The PM6150L's: the Pixel 4a's rear LED is on channels 0 and 1 together (0x03); miatoll's on
+ * channel 0 alone (Android's led:switch_0; the 16.5 port's miatoll profile), where channel 1 has no LED and reads open
+ * (LED_STATUS1 0x08 at the first light, 10 December 2026): boot-arg torch_channels=1.
+ */
+static uint32_t six_channels = 0x03;
+#define CHANNELS                (six ? six_channels : 0x01)
+#define FLASH_SUBTYPE_WANTED    (six ? 0x04 : 0x07)
 #define FLASH_OTST2_CFG1        0x78
 #define FLASH_OTST1_CFG1        0x7a
 
 #define ALARM_SUBTYPE           0x05            /* 0x08: the first generation, 0x09 the second */
 #define ALARM_STATUS            0x08            /* the over-temperature stage: [1:0] (first generation) or [6:4] */
 
-#define ANDROID_TORCH_MA        125             /* led:torch_0 while Android's flashlight is on */
+#define ANDROID_TORCH_MA        (six ? 300 : 125)       /* led:torch_0 while Android's flashlight is on (the 4a: per channel) */
 #define IRES_UA                 12500           /* its resolution ("qcom,ires-ua") */
-#define ANDROID_ITARGET         9               /* round(125000 / 12500) - 1: the most ever written */
-#define HOTTEST_BATTERY_C       45
+#define ANDROID_ITARGET         (six ? 23 : 9)  /* round(mA / 12.5) - 1: the most ever written */
+#define WARM_BATTERY_C          48              /* the light forbidden from here (Android: 48 C, thermal-normal.conf) */
+#define COOLED_BATTERY_C        46              /* ... until it is at this again (Android: 46 C) */
 
 static const uint8_t writable_regs[] = {
-	FLASH_SAFETY_TIMER0, FLASH_ITARGET0, FLASH_MODULE_EN, FLASH_IRESOLUTION, FLASH_STROBE_CTRL0, FLASH_EN_LED_CTRL,
+	0x3e /* SAFETY_TIMER0 */, 0x42 /* ITARGET0 */, 0x46 /* MODULE_EN */, 0x49 /* IRESOLUTION */, 0x4a /* STROBE_CTRL0 */,
+	0x4e /* EN_LED_CTRL */,
 };
+/* the PM6150L's: a list of its own (its 0x49 is a strobe control, the PM8350C's the resolution) */
+static const uint8_t writable_regs_six[] = {
+	SIX_SAFETY_TIMER(0), SIX_SAFETY_TIMER(1), SIX_ITARGET(0), SIX_ITARGET(1), 0x46 /* MODULE_EN */, 0x47 /* IRESOLUTION */,
+	SIX_STROBE_CTRL(0), SIX_STROBE_CTRL(1), 0x4c /* EN_LED_CTRL */, SIX_HDRM(0), SIX_HDRM(1),
+};
+static uint8_t status2_dark;            /* the PM6150L's LED_STATUS2 at the look, with the light off */
 
 static void
 give_up(const char *why)
@@ -255,8 +293,11 @@ put(uint8_t reg, uint8_t value)
 	uint8_t back = 0xff;
 	bool allowed = false;
 
-	for (size_t i = 0; i < sizeof(writable_regs); i++) {
+	for (size_t i = 0; !six && i < sizeof(writable_regs); i++) {
 		allowed |= writable_regs[i] == reg;
+	}
+	for (size_t i = 0; six && i < sizeof(writable_regs_six); i++) {
+		allowed |= writable_regs_six[i] == reg;
 	}
 	if (broken || !allowed || !flash.writable || flash.write == 0 || flash.id == 0) {
 		give_up(allowed ? "a write that may not be made" : "a register that is not to be written");
@@ -388,7 +429,13 @@ trouble(void)
 		return "a read of the flags that failed";
 	}
 	stage = alarm_subtype == 0x08 ? alarm_status & 0x03 : (alarm_status >> 4) & 0x07;
-	if ((rt & RT_STS_FAULT) || status1 != 0 || (status2 & (STATUS2_OTST1 | STATUS2_OTST2 | STATUS2_VPH_LOW)) || stage != 0) {
+	if (six && ((rt & RT_STS_FAULT) || status1 != 0 || (status2 & ~status2_dark) != 0 || stage != 0)) {
+		/* (the PM6150L's LED_STATUS2 is compared with itself at the look, as the 16.5 port did: its bits are not known) */
+		snprintf(why, sizeof(why), "the module says interrupts %#x, channels %#x, status2 %#x (%#x when dark); the PMIC's "
+		    "temperature stage %u", rt, status1, status2, status2_dark, stage);
+		return why;
+	}
+	if (!six && ((rt & RT_STS_FAULT) || status1 != 0 || (status2 & (STATUS2_OTST1 | STATUS2_OTST2 | STATUS2_VPH_LOW)) || stage != 0)) {
 		uint8_t more[8] = { 0 }, latched[2] = { 0 };
 
 		(void)spmi_read(&flash, 0x06, more, 8);
@@ -402,8 +449,24 @@ trouble(void)
 	if (hakios_battery_went_quiet()) {
 		return "the battery's temperature, known earlier, is no longer reported (its source went quiet)";
 	}
-	if (hakios_battery_temperature() >= HOTTEST_BATTERY_C) {
-		snprintf(why, sizeof(why), "the battery is at %d C", hakios_battery_temperature());
+	return NULL;
+}
+
+/* The battery too warm for the light, or NULL: off until Darwin asks anew, not for the rest of the run. */
+static const char *
+too_warm(void)
+{
+	static char why[60];
+	static bool warm;
+	int c = hakios_battery_temperature();
+
+	if (c >= WARM_BATTERY_C) {
+		warm = true;
+	} else if (c <= COOLED_BATTERY_C) {
+		warm = false;
+	}
+	if (warm) {
+		snprintf(why, sizeof(why), "the battery is at %d C (light again at %d C)", c, COOLED_BATTERY_C);
 		return why;
 	}
 	return NULL;
@@ -415,7 +478,24 @@ static bool configured, lit;
 static bool
 configure(void)
 {
-	if (!configured && put_bits(FLASH_STROBE_CTRL0, 0x74, 0x00) && put_bits(FLASH_SAFETY_TIMER0, 0x80, 0x00)) {
+	if (configured) {
+		return true;
+	}
+	if (six) {
+		/* the PM6150L, as the 16.5 port: 12.5 mA steps, and per channel the headroom, the timer off, software strobe */
+		if (!put_bits(FLASH_IRESOLUTION, 0x7f, 0x00)) {
+			return false;
+		}
+		for (unsigned n = 0; n < 2; n++) {
+			if (!(CHANNELS & (1u << n))) {
+				continue;
+			}
+			if (!put(SIX_HDRM(n), 0x84) || !put(SIX_SAFETY_TIMER(n), 0x13) || !put_bits(SIX_STROBE_CTRL(n), 0x04, 0x00)) {
+				return false;
+			}
+		}
+		configured = true;
+	} else if (put_bits(FLASH_STROBE_CTRL0, 0x74, 0x00) && put_bits(FLASH_SAFETY_TIMER0, 0x80, 0x00)) {
 		configured = true;
 	}
 	return configured;
@@ -440,7 +520,9 @@ light(uint32_t permille)
 		give_up("trouble before the light");
 		return false;
 	}
-	if (!configure() || !put_bits(FLASH_IRESOLUTION, 0x01, 0x00) || !put_bits(FLASH_ITARGET0, 0x7f, (uint8_t)code)) {
+	if (six ? !configure() || !put_bits(SIX_ITARGET(0), 0x7f, (uint8_t)code) ||
+	    ((CHANNELS & 2) && !put_bits(SIX_ITARGET(1), 0x7f, (uint8_t)code))
+	    : !configure() || !put_bits(FLASH_IRESOLUTION, 0x01, 0x00) || !put_bits(FLASH_ITARGET0, 0x7f, (uint8_t)code)) {
 		return false;
 	}
 	if (!lit) {
@@ -449,7 +531,8 @@ light(uint32_t permille)
 		 * it lit all the same, and whatever ends this (the service, the run's end) switches it off only if lit is set.
 		 */
 		lit = true;
-		if (!put(FLASH_MODULE_EN, 0x80) || !put_bits(FLASH_EN_LED_CTRL, 0x01, 0x01)) {
+		if (!(six ? put_bits(FLASH_MODULE_EN, 0x80, 0x80) : put(FLASH_MODULE_EN, 0x80)) ||
+		    !put_bits(FLASH_EN_LED_CTRL, CHANNELS, CHANNELS)) {
 			return false;
 		}
 	}
@@ -483,7 +566,7 @@ dark(void)
 		written = put_off(FLASH_EN_LED_CTRL) & written;
 		module = channels = 0xff;
 		off = get(&flash, FLASH_MODULE_EN, &module) && get(&flash, FLASH_EN_LED_CTRL, &channels) && (module & 0x80) == 0 &&
-		    (channels & 0x01) == 0;
+		    (channels & CHANNELS) == 0;
 	}
 	if (!off) {
 		note("THE LIGHT IS NOT SEEN TO GO OUT after %d tries: enable 0x%02x, channels 0x%02x", DARK_TRIES, module, channels);
@@ -493,7 +576,8 @@ dark(void)
 		written = false;
 	}
 	broken = false;
-	ok = put_bits(FLASH_ITARGET0, 0x7f, 0x00) && put_bits(FLASH_SAFETY_TIMER0, 0x80, 0x00) && off && written;
+	ok = (six ? put_bits(SIX_ITARGET(0), 0x7f, 0x00) && put_bits(SIX_ITARGET(1), 0x7f, 0x00)
+	    : put_bits(FLASH_ITARGET0, 0x7f, 0x00) && put_bits(FLASH_SAFETY_TIMER0, 0x80, 0x00)) && off && written;
 	broken = was_broken || !ok;
 	lit = lit && !off;
 	return ok;
@@ -503,7 +587,7 @@ dark(void)
 
 static volatile uint32_t wanted;                /* the level asked for last, 0 to 1000 */
 static volatile uint32_t asked;                 /* how many times one was */
-static uint32_t max_secs = 30;
+static uint32_t max_secs;                       /* torch_max_s; 0: no limit */
 
 static int
 torch_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
@@ -565,7 +649,7 @@ now_ms(void)
 static void
 serve(void)
 {
-	uint32_t applied = 0, times = 0, cut = 0;
+	uint32_t applied = 0, times = 0, cut = 0, warm = 0;
 	uint64_t since = 0, last_look = 0;
 	bool waiting_for_off = false;           /* cut at the limit: dark until Darwin asks for 0 */
 	int major = cdevsw_add(-1, &torch_cdevsw);
@@ -574,8 +658,8 @@ serve(void)
 		say("torch: /dev/hakios-torch cannot be made\n");
 		return;
 	}
-	say("torch: THE LIGHT IS DARWIN'S (/dev/hakios-torch) from here on, until the run ends: at most Android's %u mA, at most %u s "
-	    "at a time\n", ANDROID_TORCH_MA, max_secs);
+	say("torch: THE LIGHT IS DARWIN'S (/dev/hakios-torch) from here on, until the run ends: at most Android's %u mA, %u s at a "
+	    "time (0: no limit)\n", ANDROID_TORCH_MA, max_secs);
 	while (!broken) {
 		uint32_t want = wanted;
 		uint64_t now = now_ms();
@@ -590,6 +674,17 @@ serve(void)
 		}
 		if (waiting_for_off) {
 			want = 0;
+		}
+		if (want != applied && want != 0 && applied == 0) {
+			const char *why = too_warm();
+
+			if (why != NULL) {
+				warm++;
+				note("not lit: %s; off until Darwin asks again", why);
+				waiting_for_off = true;
+				wait_ms(20);
+				continue;
+			}
 		}
 		if (want != applied) {
 			if (want == 0 ? dark() : light(want)) {
@@ -608,7 +703,7 @@ serve(void)
 				break;
 			}
 		}
-		if (applied != 0 && now - since >= max_secs * 1000ull) {
+		if (applied != 0 && max_secs != 0 && now - since >= max_secs * 1000ull) {
 			cut++;
 			note("on for %u s, the limit: off until Darwin asks again", max_secs);
 			waiting_for_off = true;
@@ -630,6 +725,17 @@ serve(void)
 				give_up("trouble while lit");
 				break;
 			}
+			if ((why = too_warm()) != NULL) {
+				warm++;
+				note("OFF: %s; off until Darwin asks again", why);
+				waiting_for_off = true;
+				if (!dark()) {
+					break;
+				}
+				applied = 0;
+				shown = 0;
+				continue;
+			}
 		}
 		__atomic_store_n(&writing, false, __ATOMIC_SEQ_CST);
 		wait_ms(20);
@@ -639,7 +745,8 @@ serve(void)
 	}
 	__atomic_store_n(&writing, false, __ATOMIC_SEQ_CST);
 	shown = 0;
-	say("torch: the light is given up on (%u times lit, %u cut at %u s)\n", times, cut, max_secs);
+	say("torch: the light is given up on (%u times lit, %u cut at %u s, %u times the battery too warm)\n", times, cut, max_secs,
+	    warm);
 }
 
 /* ---- the start ------------------------------------------------------------------------------------- */
@@ -662,7 +769,8 @@ torch_thread(__unused void *parameter, __unused wait_result_t result)
 		goto out;
 	}
 	say("torch: the module says type %#x, subtype %#x, revision %#x%s\n", id[0], id[1], revision,
-	    id[0] == 0x18 && id[1] == 0x07 ? ": a flash LED module of four channels, as Android's driver expects" : ": NOT WHAT WAS EXPECTED");
+	    id[0] == 0x18 && id[1] == FLASH_SUBTYPE_WANTED ? (six ? ": the PM6150L's module, as the 16.5 port lit it" :
+	    ": a flash LED module of four channels, as Android's driver expects") : ": NOT WHAT WAS EXPECTED");
 	show_registers();
 	if (alarm.found && get(&alarm, ALARM_SUBTYPE, &alarm_subtype) && get(&alarm, ALARM_STATUS, &alarm_status)) {
 		uint8_t stage = alarm_subtype == 0x08 ? alarm_status & 0x03 : (alarm_status >> 4) & 0x07;
@@ -672,7 +780,8 @@ torch_thread(__unused void *parameter, __unused wait_result_t result)
 	} else {
 		alarm.found = false;
 	}
-	if (id[0] != 0x18 || id[1] != 0x07 || level < 2) {
+	(void)get(&flash, FLASH_STATUS2, &status2_dark);
+	if (id[0] != 0x18 || id[1] != FLASH_SUBTYPE_WANTED || level < 2) {
 		goto out;
 	}
 	if (!flash.writable) {
@@ -681,17 +790,19 @@ torch_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 	flash.write = hakios_spmi_map_write(&arb, flash.channel);
 	PE_parse_boot_argn("torch_max_s", &max_secs, sizeof(max_secs));
-	max_secs = max_secs < 1 ? 1 : max_secs > 120 ? 120 : max_secs;
+	max_secs = max_secs > 3600 ? 3600 : max_secs;
 	if (level == 2) {
 		uint32_t secs = 2;
 		uint64_t until;
 		const char *why = NULL;
 
 		PE_parse_boot_argn("torch_secs", &secs, sizeof(secs));
-		secs = secs < 1 ? 1 : secs > max_secs ? max_secs : secs;
+		secs = secs < 1 ? 1 : max_secs != 0 && secs > max_secs ? max_secs : secs > 120 ? 120 : secs;
 		say("torch: the light ON at Android's %u mA (ITARGET %u, 12.5 mA steps) for %u s\n", ANDROID_TORCH_MA, ANDROID_ITARGET,
 		    secs);
-		if (light(1000)) {
+		if ((why = too_warm()) != NULL) {
+			note("not lit: %s", why);
+		} else if (light(1000)) {
 			uint8_t rt = 0, s1 = 0, s2 = 0;
 
 			wait_ms(50);
@@ -701,7 +812,7 @@ torch_thread(__unused void *parameter, __unused wait_result_t result)
 			note("lit at Android's %u mA; 50 ms on: interrupt status %#x (%s), channels %#x, temperature and supply %#x",
 			    ANDROID_TORCH_MA, rt, (rt & 0x10) ? "ramped up" : "NOT ramped up", s1, s2);
 			show_registers();
-			for (until = now_ms() + secs * 1000ull; now_ms() < until && (why = trouble()) == NULL;) {
+			for (until = now_ms() + secs * 1000ull; now_ms() < until && (why = trouble()) == NULL && (why = too_warm()) == NULL;) {
 				wait_ms(100);
 			}
 			if (why != NULL) {
@@ -731,9 +842,14 @@ hakios_torch_init(void)
 	if (!PE_parse_boot_argn("torch", &level, sizeof(level)) || level == 0) {
 		return;
 	}
-	if (!hakios_board_has(HAKIOS_HAS_TORCH_PM8350C)) {
+	six = hakios_board_has(HAKIOS_HAS_TORCH_PM6150L);
+	if (PE_parse_boot_argn("torch_channels", &six_channels, sizeof(six_channels)) &&
+	    (six_channels == 0 || six_channels > 0x03)) {
+		six_channels = 0x03;
+	}
+	if (!hakios_board_has(HAKIOS_HAS_TORCH_PM8350C) && !six) {
 		/* every address below is one phone's: not on a board that does not say it is wired the same */
-		say("torch: disabled: this board's board.dts lists no \"torch-pm8350c\"\n");
+		say("torch: disabled: this board's board.dts lists neither \"torch-pm8350c\" nor \"torch-pm6150l\"\n");
 		level = 0;
 		return;
 	}
@@ -749,6 +865,10 @@ hakios_torch_init(void)
 	}
 	flash.id = hakios_board()->torch.flash;
 	alarm.id = hakios_board()->torch.temp_alarm;
+	if (six) {
+		flash.name = "the PM6150L's flash LED module";
+		alarm.name = "the PM6150L's temperature alarm";
+	}
 	level = level > 3 ? 3 : level;
 	if (kernel_thread_start(torch_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
@@ -780,5 +900,5 @@ hakios_torch_quiesce(void)
 	(void)spmi_read(&flash, FLASH_EN_LED_CTRL, &channels, 1);
 	(void)spmi_read(&flash, FLASH_ITARGET0, &target, 1);
 	say("torch: at the run's end the module reads: enable 0x%02x, channels 0x%02x, target 0x%02x%s\n", module, channels, target,
-	    module == 0 && (channels & 0x01) == 0 && target == 0 ? " (dark)" : " (NOT DARK)");
+	    (six ? (module & 0x80) == 0 : module == 0) && (channels & CHANNELS) == 0 && target == 0 ? " (dark)" : " (NOT DARK)");
 }

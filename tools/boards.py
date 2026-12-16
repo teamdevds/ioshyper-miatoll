@@ -91,7 +91,8 @@ SOC_SCHEMA = {
     'clocks': {'gcc': (int, True), 'gcc_disp_ahb_cbcr': (int, False), 'dispcc': (int, False),
                'dispcc_mdss_gdscr': (int, False), 'dispcc_mdss_ahb_cbcr': (int, False),
                'dispcc_mdss_pclk0_cbcr': (int, False), 'dispcc_mdss_mdp_cbcr': (int, False)},
-    'display': {'dsi0': (int, True), 'intf1': (int, False)},
+    'display': {'dsi0': (int, True), 'intf1': (int, False), 'pingpong': (int, False), 'scanout_pipe': (int, False),
+                'scanout_flush_bit': (int, False), 'ctl0': (int, False)},
     'thermal': {'tsens': ([int], True)},
     'spmi': {'core': (int, True), 'cnfg': (int, True), 'observer': (int, True), 'channels': (int, False),
              'ee': (int, False), 'channel_map': (int, False), 'bus': (int, False)},
@@ -103,7 +104,7 @@ SOC_SCHEMA = {
     'camera': {'camcc': (int, True), 'ife': (int, True), 'csid': (int, True), 'csiphy': (int, True),
                **{key: (int, True) for key in CAMCC_OFFSETS + CAMCC_SOURCES},
                **{key: ([int], True) for key in CAMCC_LISTS + tuple(CAMCC_PLLS)}},
-    'lpass': {'tx_macro': (int, True), 'va_macro': (int, True), 'tx_swr': (int, True), 'tx_swr_hctl': (int, True),
+    'lpass': {'tx_macro': (int, True), 'va_macro': (int, True), 'tx_swr': (int, True), 'tx_swr_hctl': (int, False),
               'lpi': (int, True), 'lpi_slew': (int, True), 'swr_tx_pins': ([int], True), 'swr_tx_slew': ([int], True)},
     'ipc': {'aoss': (int, True), 'ipcc': (int, True), 'smem': (int, True), 'smem_size': (int, True),
             'smem_lock': (int, True)},
@@ -129,11 +130,11 @@ BOARD_SCHEMA = {
     '': {'name': (str, True), 'description': (str, True), 'soc': (str, True), 'features': ([str], True)},
     'backlight': {'type': (('dcs', 'soft', 'none'), True), 'panel_mode': (('command', 'video'), False),
                   'min': (int, False), 'max': (int, False), 'restore': (int, False), 'bytes': (int, False),
-                  'byte_order': (('msb-first', 'lsb-first'), False)},
+                  'byte_order': (('msb-first', 'lsb-first'), False), 'als_gain': (int, False)},
     'thermal': {'floor_mhz': ([int], False)},
     'torch': {'flash': (int, True), 'alarm': (int, True)},
-    'haptic': {'sda': (int, True), 'scl': (int, True), 'reset': (int, True), 'interrupt': (int, True),
-               'f0_calibration': (int, True)},
+    'haptic': {'sda': (int, True), 'scl': (int, True), 'reset': (int, True), 'interrupt': (int, False),
+               'f0_calibration': (int, False)},
     'imu': {'sda': (int, True), 'scl': (int, True), 'interrupt': (int, True), 'address': (int, True),
             'full_scale': (int, True), 'mount': ([str], True)},
     'touch': {'serial_engine': (int, True), 'clocks': ([int], True), 'vote_register': (int, True), 'votes': ([int], True),
@@ -147,9 +148,11 @@ BOARD_SCHEMA = {
                   'analog_enable': (int, False)},
     'bluetooth': {'serial_engine': (int, True), 'wrapper': (int, True), 'clocks': ([int], True),
                   'clock_source': (int, True), 'vote_register': (int, True), 'votes': ([int], True),
-                  'uart_pins': ([int], True), 'uart_function': (int, True), 'enable_ppid': (int, True),
-                  'sw_ctrl': (int, True), 'supplies': ([str], True), 'supply_mv': ([int], True), 'rf_clock': (str, True),
+                  'uart_pins': ([int], True), 'uart_function': (int, True), 'enable_ppid': (int, False),
+                  'sw_ctrl': (int, False), 'supplies': ([str], False), 'supply_mv': ([int], False), 'rf_clock': (str, False),
+                  'power': (str, False), 'tlmm': (int, False), 'nvm_baud_byte': (int, False), 'speed_index': (int, False),
                   'firmware': (str, False), 'rampatch': (str, False), 'nvm': (str, False)},
+    'bt_wcn6750': {'serial_engine': (int, True), 'wrapper': (int, True)},
     'speaker': {'sda': (int, True), 'scl': (int, True), 'addresses': ([int], True), 'interrupts': ([int], True),
                 'sound_pins': ([int], True), 'sound_function': (int, True), 'tdm': (int, False)},
     'buttons': {'pon': (int, True), 'volume_up': (int, True), 'pon_name': (str, False), 'volume_up_name': (str, False)},
@@ -162,16 +165,17 @@ BOARD_SCHEMA = {
             'gcc_debug_gpucc': (int, True), 'zap_must_authenticate': (bool, False),
             'speeds_khz': ([int], True), 'speed_levels': ([int], True), 'default_speed': (int, True),
             'alt_model': (str, False), 'alt_bins': ([int], False)},
-    'mic': {'codec_reset': (int, True)},
+    'mic': {'codec_reset': (int, True), 'tlmm': (int, False)},
     'camera': {'pmic_pins': ([int], True), 'pmic_reset': (int, True), 'sensors': ([CAMERA_SENSOR], True), 'test_sensor': (str, False),
                'darwin_sensor': (str, False), 'darwin_front': (str, False)},
-    'screen': {'statusbar_leading_shift': (int, True)},
+    'screen': {'statusbar_leading_shift': (int, True), 'statusbar_leading_drop': (int, False), 'flip_region': (int, False)},
     'wifi': {'radio_model': (int, True), 'early_pool_mb': (int, False), 'dsp_memory': (int, False),
              'board_data': (str, False), 'regdb': (str, False),
              'dsp_memory_size': (int, False), 'pins': ([int], False), 'supplies': ([str], False)},
     'storage': {'type_guid': (str, True), 'unique_guid': (str, True), 'first_lba': (U64, True), 'last_lba': (U64, True),
                 'write_first': (U64, True)},
-    'loader': {'fb_base': (U64, False), 'log_other_cpu': (bool, False), 'uefi_charger': (bool, False)},
+    'loader': {'fb_base': (U64, False), 'log_other_cpu': (bool, False), 'uefi_charger': (bool, False),
+               'reboot_reason': ([int], False), 'reboot_cookie': ([int], False)},
     'uefi': {'fd_base': (U64, True), 'fd_size': (int, True), 'header_version': (int, False)},
     'boot': {'fastboot_product': (str, True), 'cpus': (int, True), 'bootargs': ([str], True)},
 }
@@ -181,19 +185,20 @@ KEY_WITH_UNDERSCORE = re.compile(r'(?<![\w.])(' + '|'.join(sorted(
      if '_' in key} | {key for key in CAMERA_SENSOR if '_' in key}, key=len, reverse=True)) + r')(?![\w(=])')
 # what a feature needs of the SoC file: a board cannot list a feature its SoC has no addresses for
 FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virtio': ('virtio',), 'cpufreq-scmi': ('scmi_perf',), 'cpufreq-epss': ('cpufreq',), 'display-scan': ('display',), 'buttons-pmic': ('spmi',),
-                 'torch-pm8350c': ('spmi',), 'ddr-rpmh': ('rpmh',),
+                 'torch-pm8350c': ('spmi',), 'torch-pm6150l': ('spmi',), 'ddr-rpmh': ('rpmh',),
                  'camera-sm7325': ('spmi', 'pins', 'clocks', 'rpmh', 'smmu', 'camera'),
                  'gpu-a660': ('adreno', 'clocks', 'rpmh'),
                  # the part drivers that drive the SoC's pins, switch a bus's clocks on in the GCC, ask RPMh
                  # for a part's supply, and give a device its addresses in the SMMU
                  'touch-goodix': ('pins', 'clocks', 'rpmh'), 'touch-ft3658u': ('pins', 'clocks', 'rpmh'),
-                 'touch-ft5x06': ('pins',),      # (and rpmh, if its touch_i2c names a supply: feature_needs())
-                 'speaker-aw88261': ('pins', 'clocks', 'rpmh', 'smmu'), 'haptic-aw86927': ('pins',),
+                 'touch-ft5x06': ('pins',), 'touch-ftm5': ('spmi',), 'touch-ft8756': (), 'battery-pm6150': ('spmi',), 'battery-miatoll': ('spmi',), 'haptic-aw8624': (), 'wifi-wcn3990': ('spmi',), 'gpu-a618': (),      # (and rpmh, if its touch_i2c names a supply: feature_needs())
+                 'speaker-aw88261': ('pins', 'clocks', 'rpmh', 'smmu'), 'haptic-aw86927': ('pins',), 'haptic-drv2624': ('pins',),
                  'imu-lsm6dso': ('pins',), 'imu-bmi160': ('pins',),
-                 'adsp': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'mic-wcd938x': ('pins', 'lpass')}
+                 'adsp': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'mic-wcd938x': ('lpass',),
+                 'bluetooth-wcn6750': ('pins', 'clocks', 'rpmh')}
 # ... and the stream of the SMMU that a part's DMA comes in on: [stream ID, mask], from the device tree's iommus
 STREAM_OF = {'speaker-aw88261': 'audio_stream', 'wifi-wcn6750': 'wifi_stream', 'camera-sm7325': 'camera_stream'}
-WRITES_TO_PMIC = ('bluetooth-wcn-uart', 'torch-pm8350c', 'camera-sm7325')    # ... these through the arbiter's channels as well
+WRITES_TO_PMIC = ('bluetooth-wcn-uart', 'torch-pm8350c', 'torch-pm6150l', 'camera-sm7325')    # ... these through the arbiter's channels as well
 # The boot arguments that start a feature's driver, as a porter is to try them: the level that only looks
 # first where there is one. (Documentation/boot-args.md has every argument; a test holds these names to it.)
 FEATURE_BOOTARGS = {
@@ -210,27 +215,37 @@ FEATURE_BOOTARGS = {
     'touch-goodix': 'touchscreen=1',
     'touch-ft3658u': 'touchscreen=1',
     'touch-ft5x06': 'touchscreen=-1 looks; touchscreen=1',
+    'touch-ftm5': 'touchscreen=1 (touch_delay=N: seconds first)',
+    'touch-ft8756': 'touchscreen=1',
+    'battery-pm6150': 'pm6150_battery=1',
+    'battery-miatoll': 'qg=1',
+    'haptic-aw8624': 'haptic=5',
+    'wifi-wcn3990': 'mpss=1 (wlanprobe=8: the Wi-Fi after the modem)',
+    'gpu-a618': 'gpu=1 (adreno=N: steps 1..N only)',
     'speaker-aw88261': 'speaker_probe=N looks; sound=N with adsp=1',
     'haptic-aw86927': 'haptic=N',
+    'haptic-drv2624': 'haptic=N',
     'imu-lsm6dso': 'sensors=1 looks; sensors=2 follows the orientation',
     'imu-bmi160': 'sensors=1 looks; sensors=2 follows the orientation',
     'torch-pm8350c': 'torch=1 looks; torch=3 is the light for Darwin',
+    'torch-pm6150l': 'torch=1 looks; torch=3 is the light for Darwin',
     'camera-sm7325': 'cam=N',
     'wifi-wcn6750': 'wifi=1',
     'mic-wcd938x': 'mic=N with adsp=1',
     'modem-sm7325': 'modem=1',
+    'bluetooth-wcn6750': 'bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin',
 }
 # features that are a driver of one part as one phone has it wired, by the first word of their names
 PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'camera', 'wifi', 'mic', 'modem')
 # ... and of the board's own file
-FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch',
-                          'haptic-aw86927': 'haptic', 'speaker-aw88261': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
+FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch', 'torch-pm6150l': 'torch',
+                          'haptic-aw86927': 'haptic', 'haptic-drv2624': 'haptic', 'speaker-aw88261': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
                           'touch-ft3658u': 'touch', 'touch-ft5x06': 'touch_i2c', 'camera-sm7325': 'camera', 'imu-lsm6dso': 'imu',
-                          'imu-bmi160': 'imu'}
+                          'imu-bmi160': 'imu', 'bluetooth-wcn6750': 'bt_wcn6750'}
 # ... and what a controller's driver uses of [touch] beyond what every one needs
 TOUCH_NEEDS = {'touch-goodix': ('analog_enable', 'vendor_pins', 'coordinates'), 'touch-ft3658u': ('analog_supply',)}
 # the touch controllers' drivers, each a feature: a board has one controller (board/drivers.c starts one)
-TOUCH_CHIPS = ('touch-goodix', 'touch-ft3658u', 'touch-ft5x06')
+TOUCH_CHIPS = ('touch-goodix', 'touch-ft3658u', 'touch-ft5x06', 'touch-ftm5', 'touch-ft8756')
 # what a chip of the FT5x06 family can say (board/ft5x06_report.h): so many fingers, coordinates of 12 bits; and the
 # analog supply its data sheets allow, 2.6 to 3.6 V
 FT5X06_CONTACTS, FT5X06_COORDINATE_MAX, FT5X06_ANALOG_MV = 10, 0xfff, (2600, 3600)
@@ -311,8 +326,13 @@ def feature_needs(feature, board, soc):
     """What a board that lists the feature must have and has not, in words; [] when it has everything."""
     soc_file = 'soc.dtsi'
     needs = []
+    bt = board.get('bluetooth')
+    pulses = feature == 'bluetooth-wcn-uart' and isinstance(bt, dict) and bt.get('power') == 'pulses'
     for section in FEATURE_NEEDS.get(feature, ()):
-        if section not in soc:
+        # (a controller woken by pulses asks nothing of RPMh: its supplies are on already, there is no BT_EN)
+        # (... and a bluetooth { } that names its own TLMM tile needs no pins { } of the SoC file: bt_uart.c maps W->tlmm)
+        if section not in soc and not (pulses and section == 'rpmh') and \
+                not (section == 'pins' and isinstance(bt, dict) and bt.get('tlmm')):
             needs.append(f'[{section}] in {soc_file}')
     section = FEATURE_NEEDS_OF_BOARD.get(feature)
     if section and section not in board:
@@ -339,9 +359,6 @@ def feature_needs(feature, board, soc):
     radio = board.get('wifi')
     if feature == 'wifi-wcn6750' and not (isinstance(radio, dict) and 'dsp_memory' in radio and 'dsp_memory_size' in radio):
         needs.append('dsp_memory and dsp_memory_size in [wifi] of the board file')
-    light = board.get('backlight')
-    if feature == 'display-scan' and isinstance(light, dict) and light.get('panel_mode') == 'video':
-        needs.append('a command-mode panel ([backlight] says video)')
     return needs
 
 
@@ -391,7 +408,7 @@ def features_text():
     out += ['',
             'The brightness (`[backlight]`), the thermal floors (`[thermal]`), the PMIC\'s clock (`[rtc]`, which',
             'needs `[spmi]` in the SoC file) and the partition that may be written (`[storage]`) are not',
-            'features: a board has them by giving the section. `display-scan` is for a command-mode panel only.',
+            'features: a board has them by giving the section. `display-scan` follows a video panel\'s readout as well.',
             '`touch-ft5x06` needs `[rpmh]` in the SoC file as well when its `[touch_i2c]` names a regulator',
             '(`io_supply`, `analog_supply` with `analog_millivolts`): a supply that is always on is not named.',
             '',
@@ -554,17 +571,33 @@ def bluetooth_problems(where, bt, problems):
         problems.add(where, 'clocks, clock_source and vote_register are distinct aligned GCC offsets below 0x60000')
     if len(bt['votes']) != 5 or len(set(bt['votes'])) != 5 or any(not 0 <= n < 32 for n in bt['votes']):
         problems.add(where, 'votes are five distinct bit numbers, 0 to 31')
-    pins = bt['uart_pins'] + [bt['sw_ctrl']]
-    if len(bt['uart_pins']) != 4 or len(set(pins)) != 5 or any(not 0 <= n <= 255 for n in pins):
-        problems.add(where, 'uart_pins (CTS RTS TX RX) and sw_ctrl are five distinct TLMM pins, 0 to 255')
+    pulses = bt.get('power', 'enable') == 'pulses'
+    if bt.get('power', 'enable') not in ('enable', 'pulses'):
+        problems.add(where, 'power is "enable" (the PMIC\'s BT_EN GPIO, the supplies voted: a WCN6750) or "pulses" (the '
+                     'controller woken over the UART, its supplies already on: a WCN3990)')
+    if not pulses and any(key not in bt for key in ('enable_ppid', 'sw_ctrl', 'supplies', 'supply_mv', 'rf_clock')):
+        problems.add(where, 'enable_ppid, sw_ctrl, supplies, supply_mv and rf_clock are needed unless power is "pulses"')
+        return
+    pins = bt['uart_pins'] + ([bt['sw_ctrl']] if 'sw_ctrl' in bt else [])
+    if len(bt['uart_pins']) != 4 or len(set(pins)) != len(pins) or any(not 0 <= n <= 255 for n in pins):
+        problems.add(where, 'uart_pins (CTS RTS TX RX) and sw_ctrl are distinct TLMM pins, 0 to 255')
     if not 1 <= bt['uart_function'] <= 15:
         problems.add(where, 'uart_function is a TLMM alternate function, 1 to 15')
-    if not 0 < bt['enable_ppid'] <= 0xfff or bt['enable_ppid'] & 0xff < 0x88:
+    if 'tlmm' in bt and (not 0 < bt['tlmm'] <= 0xffffffff or bt['tlmm'] & 0xfffff):
+        problems.add(where, 'tlmm is the base of the TLMM tile the UART\'s pins are in (a whole megabyte)')
+    if bt.get('speed_index', 0) not in (0, 14) or ('speed_index' in bt and 'nvm_baud_byte' not in bt):
+        problems.add(where, 'speed_index is 14 (3,000,000 baud, the one rate the driver raises to) and needs nvm_baud_byte: the '
+                     'NVM is told the same speed')
+    if bt.get('nvm_baud_byte', 1) not in (1, 2):
+        problems.add(where, 'nvm_baud_byte is the byte of the NVM\'s tag 17 that holds the UART speed: 2 before the WCN3991, 1 from it')
+    if 'enable_ppid' in bt and (not 0 < bt['enable_ppid'] <= 0xfff or bt['enable_ppid'] & 0xff < 0x88):
         problems.add(where, 'enable_ppid is a PMIC GPIO PPID (sid << 8 | base >> 8)')
-    names = bt['supplies'] + [bt['rf_clock']]
-    if not 1 <= len(bt['supplies']) <= 8 or len(names) != len(set(names)) or any(not re.fullmatch(r'[A-Za-z0-9_]{1,8}', n) for n in names):
+    supplies = bt.get('supplies', [])
+    names = supplies + ([bt['rf_clock']] if 'rf_clock' in bt else [])
+    if (not pulses and not 1 <= len(supplies)) or len(supplies) > 8 or len(names) != len(set(names)) or \
+            any(not re.fullmatch(r'[A-Za-z0-9_]{1,8}', n) for n in names):
         problems.add(where, 'supplies and rf_clock are distinct command database names, 1 to 8 characters; at most eight supplies')
-    if len(bt['supplies']) != len(bt['supply_mv']) or any(not 1 <= n <= 5000 for n in bt['supply_mv']):
+    if len(supplies) != len(bt.get('supply_mv', [])) or any(not 1 <= n <= 5000 for n in bt.get('supply_mv', [])):
         problems.add(where, 'supply_mv matches supplies in order, each 1 to 5000 millivolts')
     for key in ('firmware', 'rampatch', 'nvm'):
         if key in bt and not re.fullmatch(r'[A-Za-z0-9._-]{1,63}', bt[key]):
@@ -672,10 +705,12 @@ def load(problems=None):
                 problems.add(rel, f'backlight type "dcs" needs {clocks_missing(soc)} in [clocks] of soc.dtsi')
         motor = data.get('haptic')
         if motor is not None:
-            wires = [motor[key] for key in ('sda', 'scl', 'reset', 'interrupt')]
+            wires = [motor[key] for key in ('sda', 'scl', 'reset', 'interrupt') if key in motor]
             if any(not 0 <= pin <= 255 for pin in wires) or len(set(wires)) != len(wires):
-                problems.add(f'{rel} [haptic]', 'sda, scl, reset and interrupt are four different pins of the SoC, 0 to 255')
-            if not 0 <= motor['f0_calibration'] <= 0x3f:
+                problems.add(f'{rel} [haptic]', 'sda, scl, reset and interrupt are four different pins of the SoC, 0 to 255 (interrupt where it is given)')
+            if 'haptic-aw86927' in data.get('features', []) and ('interrupt' not in motor or 'f0_calibration' not in motor):
+                problems.add(f'{rel} [haptic]', 'the AW86927 needs interrupt and f0_calibration')
+            if not 0 <= motor.get('f0_calibration', 0) <= 0x3f:
                 problems.add(f'{rel} [haptic]', 'f0_calibration is the six bits of the chip\'s trim register')
         imu = data.get('imu')
         if imu is not None:
@@ -976,8 +1011,12 @@ def table_text(socs, boards):
                 out.append(f'\t\t\t.dispcc_mdss_pclk0_cbcr = {clocks.get("dispcc_mdss_pclk0_cbcr", 0):#x}, '
                            f'.dispcc_mdss_mdp_cbcr = {clocks.get("dispcc_mdss_mdp_cbcr", 0):#x},')
             out.append('\t\t},')
-        if 'intf1' in soc.get('display', {}):
-            out.append(f'\t\t.display = {{ .intf = {soc["display"]["intf1"]:#010x} }},')
+        if 'intf1' in soc.get('display', {}) or 'pingpong' in soc.get('display', {}):
+            d = soc['display']
+            flip = board.get('screen', {}).get('flip_region', 0) if 'scanout_pipe' in d and 'ctl0' in d else 0
+            out.append(f'\t\t.display = {{ .intf = {d.get("intf1", 0):#010x}, .pingpong = {d.get("pingpong", 0):#010x}, '
+                       f'.scanout_pipe = {d.get("scanout_pipe", 0):#010x}, .ctl0 = {d.get("ctl0", 0):#010x}, '
+                       f'.scanout_flush_bit = {d.get("scanout_flush_bit", 0)}, .flip_region = {flip:#x} }},')
         kind = {'dcs': 'HAKIOS_BACKLIGHT_DCS', 'soft': 'HAKIOS_BACKLIGHT_SOFT'}.get(light.get('type'), 'HAKIOS_BACKLIGHT_NONE')
         if dcs:
             out += [
@@ -985,6 +1024,7 @@ def table_text(socs, boards):
                 f'\t\t\t.type = {kind}, .video_mode = {int(light["panel_mode"] == "video")}, .bytes = {light["bytes"]},',
                 f'\t\t\t.lsb_first = {int(light.get("byte_order") == "lsb-first")}, .dsi = {soc["display"]["dsi0"]:#010x},',
                 f'\t\t\t.raw_min = {light["min"]}, .raw_max = {light["max"]}, .raw_restore = {light.get("restore", 0)},',
+                f'\t\t\t.als_gain = {light.get("als_gain", 0)},',
                 '\t\t},',
             ]
         else:
@@ -1037,7 +1077,7 @@ def table_text(socs, boards):
         if lpass:
             out += ['\t\t.lpass = {',
                     f'\t\t\t.tx_macro = {lpass["tx_macro"]:#010x}, .va_macro = {lpass["va_macro"]:#010x},',
-                    f'\t\t\t.tx_swr = {lpass["tx_swr"]:#010x}, .tx_swr_hctl = {lpass["tx_swr_hctl"]:#010x},',
+                    f'\t\t\t.tx_swr = {lpass["tx_swr"]:#010x}, .tx_swr_hctl = {lpass.get("tx_swr_hctl", 0):#010x},',
                     f'\t\t\t.lpi = {lpass["lpi"]:#010x}, .lpi_slew = {lpass["lpi_slew"]:#010x},',
                     f'\t\t\t.swr_tx_pin_count = {len(lpass["swr_tx_pins"])}, '
                     f'.swr_tx_pins = {{ {", ".join(str(v) for v in lpass["swr_tx_pins"])} }}, '
@@ -1066,7 +1106,7 @@ def table_text(socs, boards):
         motor = board.get('haptic')
         if motor:
             out.append(f'\t\t.haptic = {{ .sda = {motor["sda"]}, .scl = {motor["scl"]}, .reset = {motor["reset"]}, '
-                       f'.interrupt = {motor["interrupt"]}, .f0_calibration = {motor["f0_calibration"]:#04x} }},')
+                       f'.interrupt = {motor.get("interrupt", 0)}, .f0_calibration = {motor.get("f0_calibration", 0):#04x} }},')
         imu = board.get('imu')
         if imu:
             axis, sign = imu_mounting(imu['mount'])
@@ -1074,7 +1114,7 @@ def table_text(socs, boards):
                        f'.address = {imu["address"]:#04x}, .full_scale = {imu["full_scale"]}, '
                        f'.axis = {{ {", ".join(map(str, axis))} }}, .sign = {{ {", ".join(map(str, sign))} }} }},')
         if board.get('mic'):
-            out.append(f'\t\t.mic = {{ .wired = 1, .codec_reset = {board["mic"]["codec_reset"]} }},')
+            out.append(f'\t\t.mic = {{ .wired = 1, .codec_reset = {board["mic"]["codec_reset"]}, .tlmm = {board["mic"].get("tlmm", 0):#010x} }},')
         own = board.get('storage')
         if own:
             out.append(f'\t\t.storage = {{ .first_lba = {own["first_lba"]}ULL, .blocks = {own["last_lba"] - own["first_lba"] + 1}ULL, '
@@ -1082,14 +1122,24 @@ def table_text(socs, boards):
         bt = board.get('bluetooth')
         if bt:
             out.append('\t\t.bluetooth = {')
-            for key in ('serial_engine', 'wrapper', 'clock_source', 'vote_register', 'uart_function', 'enable_ppid', 'sw_ctrl'):
-                out.append(f'\t\t\t.{key} = {bt[key]:#x},')
+            for key in ('serial_engine', 'wrapper', 'clock_source', 'vote_register', 'uart_function', 'enable_ppid', 'sw_ctrl',
+                        'tlmm', 'nvm_baud_byte', 'speed_index'):
+                if key in bt:
+                    out.append(f'\t\t\t.{key} = {bt[key]:#x},')
+            if bt.get('power') == 'pulses':
+                out.append('\t\t\t.power_pulses = 1,')
             for key in ('clocks', 'votes', 'uart_pins', 'supply_mv'):
-                out.append(f'\t\t\t.{key} = {{ {", ".join(str(n) for n in bt[key])} }},')
-            out.append(f'\t\t\t.supply_count = {len(bt["supplies"])}, .supplies = {{ {", ".join(c_string(n) for n in bt["supplies"])} }},')
-            out.append(f'\t\t\t.rf_clock = {c_string(bt["rf_clock"])},')
+                if key in bt:
+                    out.append(f'\t\t\t.{key} = {{ {", ".join(str(n) for n in bt[key])} }},')
+            if bt.get('supplies'):
+                out.append(f'\t\t\t.supply_count = {len(bt["supplies"])}, .supplies = {{ {", ".join(c_string(n) for n in bt["supplies"])} }},')
+            if 'rf_clock' in bt:
+                out.append(f'\t\t\t.rf_clock = {c_string(bt["rf_clock"])},')
             files = ', '.join(f'.{key} = {c_string(bt[key])}' for key in ('firmware', 'rampatch', 'nvm') if key in bt)
             out.append((f'\t\t\t{files},\n' if files else '') + '\t\t},')
+        wcn = board.get('bt_wcn6750')
+        if wcn:
+            out.append(f'\t\t.bt_wcn6750 = {{ .serial_engine = {wcn["serial_engine"]:#x}, .wrapper = {wcn["wrapper"]:#x} }},')
         touch = board.get('touch')
         if touch:
             pins, clocks = touch['bus_pins'], touch['clocks']
@@ -1243,6 +1293,11 @@ def platforms_text(socs, boards):
                    f'.timeout_scale = {platform.get("timeout_scale", 0)}',
                    f'.small_cores = {platform.get("small_cores", 0):#x}',
                    f'.fb_base = {loader.get("fb_base", 0):#010x}']
+        reason, cookie, spmi = loader.get('reboot_reason'), loader.get('reboot_cookie'), socs[name].get('spmi', {})
+        if reason and all(key in spmi for key in ('core', 'cnfg', 'channels')):
+            fields.append(f'.reboot = {{ .pmic = {reason[0]:#x}, .value = {reason[1]:#x}, .core = {spmi["core"]:#010x}, '
+                          f'.cnfg = {spmi["cnfg"]:#010x}, .channels = {spmi["channels"]:#010x}'
+                          + (f', .cookie_pa = {cookie[0]:#010x}, .cookie = {cookie[1]:#010x}' if cookie else '') + ' }')
         own = board.get('storage')
         if own:
             fields.append(f'.own = {{ .type = {c_guid(own["type_guid"])}, .unique = {c_guid(own["unique_guid"])},\n'
@@ -1274,12 +1329,13 @@ def user_boards_text(socs, boards):
            'struct hakios_user_board {',
            '\tconst char *name;',
            '\tint statusbar_leading_shift;    /* points the status bar\'s leading items move right, past a camera there */',
+           '\tint statusbar_leading_drop;     /* and down, to sit level with the camera */',
            '};',
            '',
            'static const struct hakios_user_board hakios_user_boards[] = {']
     for name in sorted(boards):
         screen = boards[name].get('screen', {})
-        out.append(f'\t{{ {c_string(name)}, {screen.get("statusbar_leading_shift", 0)} }},')
+        out.append(f'\t{{ {c_string(name)}, {screen.get("statusbar_leading_shift", 0)}, {screen.get("statusbar_leading_drop", 0)} }},')
     out += ['};',
             '',
             '#endif /* _HAKIOS_BOARDS_H */',

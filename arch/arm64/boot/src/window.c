@@ -9,9 +9,12 @@ static struct {
 	uint32_t width, height, stride;
 } SCREEN;
 static uint64_t win_base, win_size; /* XNU's physical memory window, claimed once */
+/* ram_low=1: [hole_lo, hole_hi) inside the window is not the kernel's (firmware's, low DMA): 0, 0 = no hole */
+static uint64_t hole_lo, hole_hi;
 static uint64_t resident_rd_size;   /* root image kept at win_base + RESIDENT_RD_OFFSET, 0 if none */
 static uint64_t download_ramdisk_patch; /* "oem ramdisk patch": where the next download goes in it */
 #define RAMDISK_CRC_CHUNK (256ULL << 20)
+static char peeked[32] = "none";       /* the last "oem peek"'s value (getvar peek) */
 static char last_result[64] = "idle";
 
 /* "getvar result": what the last command that runs the kernel came to, WHAT A (decimal) B (hex), at most 63 letters */
@@ -121,6 +124,54 @@ choose_window(const struct payload_info *pi)
 	}
 	win_base = best_base;
 	win_size = best_size;
+	hole_lo = hole_hi = 0;
+	/*
+	 * ram_low=1: the largest free block below the window, at most 512 MB under it, becomes the window's start; what
+	 * lies between (the firmware's, and the low DMA memory taken next) is the hole the kernel is told to leave alone.
+	 * At least 192 MB of it: the kernel, its ramdisk and its early tables go there, below the hole.
+	 */
+	int want_low = 0;
+	for (const char *c = pi->cmdline; c != NULL && *c; c++) {
+		want_low |= starts_with(c, "ram_low=1") && (c == pi->cmdline || c[-1] == ' ');
+	}
+	if (want_low && pi->forced_base == 0) {
+		uint64_t low_base = 0, low_top = 0;
+
+		map_size = sizeof(map_buf);
+		if (!EFI_ERROR(BS->get_memory_map(&map_size, map_buf, &map_key, &desc_size, &desc_ver))) {
+			for (uint64_t off = 0; off < map_size; off += desc_size) {
+				efi_memory_descriptor *d = (efi_memory_descriptor *)(map_buf + off);
+				uint64_t lo = d->phys_start, hi = d->phys_start + (d->pages << 12);
+
+				if (d->type != EfiConventionalMemory || hi > win_base || win_base - hi > 0x20000000ULL) {
+					continue;
+				}
+				if (lo < pay_hi && hi > pay_lo) {
+					continue;
+				}
+				lo = (lo + BASE_ALIGN - 1) & ~(BASE_ALIGN - 1);
+				hi &= ~(PAGE_SIZE_MAX - 1);
+				if (hi > lo && hi - lo >= 0xC000000ULL && hi - lo > low_top - low_base) {
+					low_base = lo;
+					low_top = hi;
+				}
+			}
+		}
+		if (low_base != 0) {
+			uint64_t c2 = low_base;
+			efi_status s2 = BS->allocate_pages(AllocateAddress, EfiLoaderData, (low_top - low_base) >> 12, &c2);
+			print("ram_low: %x - %x below the window, hole %x - %x, claim status %x\n", low_base, low_top, low_top,
+			    win_base, s2);
+			if (!EFI_ERROR(s2)) {
+				hole_lo = low_top;
+				hole_hi = win_base;
+				win_size += win_base - low_base;
+				win_base = low_base;
+			}
+		} else {
+			print("ram_low: no free block of 192 MB within 512 MB below the window\n");
+		}
+	}
 	/*
 	 * Memory below 4 GB for devices that take only 32-bit addresses (the audio DSP's buffers): every
 	 * page of the kernel's window is above. Once, kept for the kernel (UEFI stays alive), and handed to

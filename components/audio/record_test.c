@@ -110,6 +110,12 @@ session_up(void)
 	ok = ((BOOL (*)(id, SEL, BOOL, id *))objc_msgSend)(session, sel_registerName("setAllowHapticsAndSystemSoundsDuringRecording:error:"),
 	    YES, &error);
 	printf("record_test: haptics while recording: %s%s\n", ok ? "allowed" : "NOT ALLOWED: ", ok ? "" : text(error));
+	/* tests of what Darwin does to the input: RT_MODE=measurement (no input processing), RT_GAIN=0..1 (the session's input gain) */
+	if (getenv("RT_MODE") != NULL && strcmp(getenv("RT_MODE"), "measurement") == 0) {
+		ok = ((BOOL (*)(id, SEL, id, id *))objc_msgSend)(session, sel_registerName("setMode:error:"),
+		    (id)CFSTR("AVAudioSessionModeMeasurement"), &error);
+		printf("record_test: the mode measurement: %s%s\n", ok ? "set" : "NOT SET: ", ok ? "" : text(error));
+	}
 	ok = ((BOOL (*)(id, SEL, BOOL, id *))objc_msgSend)(session, sel_registerName("setActive:error:"), YES, &error);
 	printf("record_test: the session: %s%s\n", ok ? "active" : "NOT ACTIVE: ", ok ? "" : text(error));
 	if (!ok) {
@@ -117,6 +123,15 @@ session_up(void)
 	}
 	printf("record_test: input available: %s\n", ((BOOL (*)(id, SEL))objc_msgSend)(session,
 	    sel_registerName("isInputAvailable")) ? "yes" : "NO");
+	printf("record_test: the mode: %s; the input gain %.3f, %s\n", text(send(session, "mode")),
+	    ((float (*)(id, SEL))objc_msgSend)(session, sel_registerName("inputGain")),
+	    ((BOOL (*)(id, SEL))objc_msgSend)(session, sel_registerName("isInputGainSettable")) ? "settable" : "not settable");
+	if (getenv("RT_GAIN") != NULL) {
+		ok = ((BOOL (*)(id, SEL, float, id *))objc_msgSend)(session, sel_registerName("setInputGain:error:"),
+		    (float)atof(getenv("RT_GAIN")), &error);
+		printf("record_test: the input gain %s: %s%s; now %.3f\n", getenv("RT_GAIN"), ok ? "set" : "NOT SET: ", ok ? "" : text(error),
+		    ((float (*)(id, SEL))objc_msgSend)(session, sel_registerName("inputGain")));
+	}
 	ports("available inputs", send(session, "availableInputs"));
 	ports("the route's inputs", send(send(session, "currentRoute"), "inputs"));
 	ports("the route's outputs", send(send(session, "currentRoute"), "outputs"));

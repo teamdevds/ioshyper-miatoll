@@ -15,6 +15,11 @@ CXXFLAGS  ?= -O2 -g
 # `override`: a CXXFLAGS given on the command line replaces the variable, and the flags below used to go with it
 # (make test CXXFLAGS=-O1 then found no headers)
 override CXXFLAGS += -std=c++17 -Wall -Wextra -Werror -Iinclude
+# CHIP=618: the tables of the Adreno 618 (the Pixel 4a's, Mesa's a6xx gen1) instead of the A635's (include/hakios-metal/a6xx.hpp)
+CHIP      ?=
+ifeq ($(strip $(CHIP)),618)
+override CXXFLAGS += -DHAKIOS_METAL_A618=1
+endif
 SAN       ?=
 ifneq ($(SAN),)
 override CXXFLAGS += -fsanitize=$(SAN) -fno-omit-frame-pointer
@@ -99,6 +104,9 @@ darwin: ios
 
 # with MESA=1 the compiler goes to the phone too, against the iOS build of Mesa's libraries (IOS_MESA_BUILD, tools/compiler.mk)
 IOS_CXXFLAGS = -std=c++17 -O2 -Wall -Wextra -Werror
+ifeq ($(strip $(CHIP)),618)
+IOS_CXXFLAGS += -DHAKIOS_METAL_A618=1
+endif
 IOS_LIBS     =
 ifneq ($(strip $(MESA)),)
 IOS_CXXFLAGS += -DHAKIOS_METAL_MESA $(HAKIOS_METAL_IOS_MESA_CXXFLAGS)
@@ -108,12 +116,29 @@ IOS_LIBS     += $(HAKIOS_METAL_IOS_MESA_LIBS)
 # across boots (var_store) outlives a rebuild of the plug-in that changed nothing of the compiler
 IOS_CACHE_BUILD := $(shell cat src/compiler.cpp include/hakios-metal/*.hpp $(wildcard $(filter %.a,$(HAKIOS_METAL_IOS_MESA_LIBS))) 2>/dev/null \
 	| (sha256sum 2>/dev/null || shasum -a 256) | cut -c1-24)
+# tools/cache-pin, "KEY SOURCES": KEY in place of the computed key for as long as the computed one is still SOURCES -- an
+# edit of what the key covers that leaves every compiled stage as it was (compiler.cpp's lookup of the image's pack,
+# 2026-12-09), so that the stages on the phone and in the pack are still found. Any other change makes the computed key
+# differ from SOURCES and the pin lapses by itself: never a stale stage. After such an edit, tools/cache-pin.sh writes it.
+IOS_CACHE_PIN := $(shell cat tools/cache-pin 2>/dev/null)
+ifneq ($(strip $(IOS_CACHE_PIN)),)
+ifeq ($(word 2,$(IOS_CACHE_PIN)),$(IOS_CACHE_BUILD))
+IOS_CACHE_BUILD := $(word 1,$(IOS_CACHE_PIN))
+else
+$(info cache-pin: not for these sources (computed $(IOS_CACHE_BUILD)): the stage cache starts again)
+endif
+endif
 ifneq ($(strip $(IOS_CACHE_BUILD)),)
 IOS_CXXFLAGS += -DHAKIOS_METAL_CACHE_BUILD='"$(IOS_CACHE_BUILD)"'
 endif
 endif
 
-out/ios/libhakios-metal.a: $(CORE) src/fake_gpu.cpp src/iokit_transport.cpp $(wildcard include/hakios-metal/*.hpp)
+# the chip the objects were built for: a build for another CHIP rebuilds them (a stale A635 build refuses the A618)
+# (a file that names it, rewritten only when it changes: a missing stamp would not do, tools/kernels.mk's .SECONDARY)
+IOS_CHIP_STAMP := out/ios/chip
+$(shell mkdir -p out/ios && echo '$(strip $(CHIP))' | cmp -s - $(IOS_CHIP_STAMP) || echo '$(strip $(CHIP))' > $(IOS_CHIP_STAMP))
+
+out/ios/libhakios-metal.a: $(CORE) src/fake_gpu.cpp src/iokit_transport.cpp $(wildcard include/hakios-metal/*.hpp) $(IOS_CHIP_STAMP)
 	@mkdir -p out/ios/obj
 	cd out/ios/obj && for f in $(CORE) src/fake_gpu.cpp src/iokit_transport.cpp; do \
 		$(IOS_CXX) $(IOS_CXXFLAGS) -I../../../include -c ../../../$$f || exit 1; done
@@ -126,10 +151,11 @@ out/ios/hakios-metal-probe: tools/probe.cpp out/ios/libhakios-metal.a $(wildcard
 		-framework IOKit -framework CoreFoundation -framework IOSurface
 
 # render_test on the phone, the fake GPU as on the host: the same encoding timed on both processors
-# (HAKIOS_METAL_BENCH=N out/ios/hakios-metal-tests the_cost_of_a_draw)
+# (HAKIOS_METAL_BENCH=N out/ios/hakios-metal-tests the_cost_of_a_draw; hakios_bench_mark, the bracket a sampler may give
+# the timed loop, left undefined: a weak import)
 out/ios/hakios-metal-tests: tests/main.cpp tests/render_test.cpp tests/test.hpp out/ios/libhakios-metal.a $(wildcard tests/fixtures/*.hpp)
 	$(IOS_CXX) $(IOS_CXXFLAGS) -Iinclude -Itests -o $@ tests/main.cpp tests/render_test.cpp out/ios/libhakios-metal.a $(IOS_LIBS) \
-		-framework IOKit -framework CoreFoundation -framework IOSurface
+		-framework IOKit -framework CoreFoundation -framework IOSurface -Wl,-U,_hakios_bench_mark
 
 # a kernel's bitcode as a header, for a probe that compiles it on the phone (our own kernels only: tools/kernels/*.ll)
 tests/fixtures/%_bc.hpp: out/host/kernels/%.bc tools/bc-header.py

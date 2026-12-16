@@ -119,6 +119,11 @@ answered(void)
 static void
 answers(void)
 {
+	static const uint8_t wcn3990[] = { 4, 0xff, 3, 0, 4, 0 }, wcn3990_refused[] = { 4, 0xff, 3, 0, 4, 9 };
+
+	CHECK(bt_qca_segment_answer(wcn3990, sizeof(wcn3990)) == 1, "a WCN3990's answer (type 4)");
+	CHECK(bt_qca_segment_answer(wcn3990_refused, sizeof(wcn3990_refused)) == -1, "a WCN3990's refusal");
+
 	CHECK(bt_qca_segment_answer((const uint8_t[]){ 4, 0xff, 3, 0x00, 0x1e, 0x00 }, 6) == 1, "the vendor event, status 0");
 	CHECK(bt_qca_segment_answer((const uint8_t[]){ 4, 0xff, 3, 0x00, 0x1e, 0x05 }, 6) == -1, "the vendor event, an error");
 	CHECK(bt_qca_segment_answer((const uint8_t[]){ 4, 0x0e, 4, 1, 0x00, 0xfc, 0x00 }, 7) == 1, "a Command Complete, status 0");
@@ -138,11 +143,90 @@ answers(void)
 	CHECK(bt_qca_segment_answer((const uint8_t[]){ 4, 0x0e, 5, 1, 0x00, 0xfc, 0x00 }, 7) == 1, "one that says more than came: status");
 }
 
+/* An NVM record at P: tag, length, 8 reserved bytes, data. Its size. */
+static uint32_t
+record(uint8_t *p, unsigned tag, const uint8_t *data, unsigned length)
+{
+	p[0] = (uint8_t)tag; p[1] = (uint8_t)(tag >> 8); p[2] = (uint8_t)length; p[3] = (uint8_t)(length >> 8);
+	memset(p + 4, 0, 8);
+	memcpy(p + 12, data, length);
+	return 12 + length;
+}
+
+static void
+tlv_header(uint8_t *p, unsigned type, uint32_t length)
+{
+	p[0] = (uint8_t)type; p[1] = (uint8_t)length; p[2] = (uint8_t)(length >> 8); p[3] = (uint8_t)(length >> 16);
+}
+
+/* tag 17 turned to 115200 without in-band sleep: in a plain NVM, in one inside a type 4 (the Pixel 4a's crnv21.bin),
+ * by the byte the board names; nothing else changed */
+static void
+nvm_transport(void)
+{
+	static const uint8_t hci[] = { 0x82, 0x01, 0x11, 0x08, 0x04, 0x14, 0x28, 0x02, 0x15 }, other[] = { 0xaa, 0xbb, 0xcc };
+	uint8_t before[512];
+	uint32_t n = 4, inner;
+
+	n += record(file + n, 2, other, sizeof(other));
+	n += record(file + n, 17, hci, sizeof(hci));
+	tlv_header(file, 2, n - 4);
+	memcpy(before, file, n);
+	CHECK(bt_qca_nvm_transport(file, n, 2) == 1, "a plain NVM's tag 17");
+	CHECK(file[4 + 15 + 12] == 0x02 && file[4 + 15 + 14] == 0 && file[4 + 15 + 13] == 0x01, "IBS off, byte 2 the speed");
+	CHECK(memcmp(file, before, 4 + 15 + 12) == 0 && memcmp(file + 4 + 15 + 15, before + 4 + 15 + 15, n - 4 - 15 - 15) == 0,
+	    "nothing else");
+	memcpy(file, before, n);
+	CHECK(bt_qca_nvm_transport(file, n, 1) == 1 && file[4 + 15 + 13] == 0 && file[4 + 15 + 14] == 0x11, "byte 1 from the WCN3991");
+	memcpy(file, before, n);
+	CHECK(bt_qca_nvm_transport(file, n, 0) == 0 && memcmp(file, before, n) == 0, "no byte named: as it is");
+	CHECK(bt_qca_nvm_transport(file, n - 1, 2) == 0, "a header longer than the file");
+
+	/* a type 4 of a type 2 (the NVM) and a type 3 */
+	n = 8;
+	n += record(file + n, 17, hci, sizeof(hci));
+	inner = n - 8;
+	tlv_header(file + 4, 2, inner);
+	tlv_header(file + n, 3, 5);
+	memset(file + n + 4, 0x11, 5);      /* (a tag 17's look-alike outside the NVM: left alone) */
+	n += 9;
+	tlv_header(file, 4, n - 4);
+	CHECK(bt_qca_identify(file, n).kind == BT_QCA_NVM, "a type 4 is a configuration");
+	memcpy(before, file, n);
+	CHECK(bt_qca_nvm_transport(file, n, 2) == 1 && file[8 + 12] == 0x02 && file[8 + 14] == 0, "the NVM inside a type 4");
+	CHECK(memcmp(file + 8 + 12 + 9, before + 8 + 12 + 9, n - 8 - 12 - 9) == 0, "the type 3 untouched");
+	file[5] = 0xff;     /* the inner NVM says it is longer than the container */
+	memcpy(before, file, n);
+	CHECK(bt_qca_nvm_transport(file, n, 2) == 0 && memcmp(file, before, n) == 0, "an inner TLV too long: nothing changed");
+}
+
+/* tag 2 given the phone's address, least significant byte first, in a plain NVM and inside a type 4; nothing else */
+static void
+nvm_address(void)
+{
+	static const uint8_t old_address[6] = { 1, 2, 3, 4, 5, 6 }, hci[] = { 0x82, 0x01, 0x11 };
+	static const uint8_t own[6] = { 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5 };
+	uint8_t before[512];
+	uint32_t n = 8;
+
+	n += record(file + n, 2, old_address, 6);
+	n += record(file + n, 17, hci, sizeof(hci));
+	tlv_header(file + 4, 2, n - 8);
+	tlv_header(file, 4, n - 4);
+	memcpy(before, file, n);
+	CHECK(bt_qca_nvm_address(file, n, own) == 1, "the address record inside a type 4");
+	CHECK(file[8 + 12] == 0xa5 && file[8 + 17] == 0xa0, "least significant byte first");
+	CHECK(memcmp(file + 8 + 18, before + 8 + 18, n - 8 - 18) == 0 && memcmp(file, before, 8 + 12) == 0, "nothing else");
+	CHECK(bt_qca_nvm_address(file, n - 1, own) == 0, "a header longer than the file");
+	CHECK(bt_qca_nvm_address(NULL, n, own) == 0 && bt_qca_nvm_address(file, n, NULL) == 0, "nothing given");
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "kinds", kinds }, { "segments", segments }, { "answered", answered }, { "answers", answers },
+		{ "nvm_transport", nvm_transport }, { "nvm_address", nvm_address },
 	};
 
 	if (argc < 2) {

@@ -32,6 +32,7 @@
  *     answered, with that program's layers.
  */
 #include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CGGeometry.h>
 #include <IOKit/IOKitLib.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
@@ -41,14 +42,20 @@
 #include <notify.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <math.h>
 #include <stdarg.h>
 #include <sys/stat.h>
+#include <time.h>
+#include <pthread.h>
+#include <mach/mach.h>
+#include <ptrauth.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+#include <execinfo.h>
 
 /* where what is said goes: the standard error, which is the console's for SpringBoard (an application's is nowhere) */
 static int say_fd = 2;
@@ -79,6 +86,16 @@ say(const char *format, ...)
  */
 #define CA_COMMIT_ORDER 2000000
 static uint64_t main_woke, commit_began;
+static uint64_t main_cpu0;              /* the main thread's processor time when it woke, in microseconds */
+
+/* the calling thread's processor time, in microseconds */
+static uint64_t
+thread_cpu_us(void)
+{
+	struct timespec ts;
+
+	return clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0 ? (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u : 0;
+}
 static mach_timebase_info_data_t timebase;
 
 static uint64_t
@@ -92,11 +109,113 @@ main_loop_turn(__unused CFRunLoopObserverRef observer, CFRunLoopActivity activit
 {
 	if (activity == kCFRunLoopAfterWaiting) {
 		main_woke = now_us();
+		main_cpu0 = thread_cpu_us();
 	} else if (activity == kCFRunLoopBeforeWaiting && info == NULL) {
 		commit_began = now_us();
 	} else if (activity == kCFRunLoopBeforeWaiting && main_woke != 0) {
-		say("tl: a %llu %llu %llu\n", main_woke, commit_began, now_us());
+		/* (and the main thread's processor time over the turn: a long turn that is mostly not is a wait) */
+		say("tl: a %llu %llu %llu cpu %llu\n", main_woke, commit_began, now_us(), thread_cpu_us() - main_cpu0);
 		main_woke = 0;
+	}
+}
+
+/*
+ * Boot-arg sb_sample=1 (with touch_lat=1): while a turn of the main run loop has gone on 20 ms or more, the main thread's
+ * stack every 2 ms, from another thread (the main thread stopped for the read): "tl: S WOKE PC LR RET RET ...", the
+ * addresses in the shared cache unslid (as the cache was built: `ipsw dyld a2s` names them), others as they are, the
+ * WOKE of the turn they belong to. For telling what SpringBoard's main thread computes in its long turns.
+ */
+#define SAMPLE_FRAMES 28
+extern const void *_dyld_get_shared_cache_range(size_t *length);
+static uintptr_t slide;                 /* (set in hakios_springboard_init; defined again below) */
+static mach_port_t main_port;
+static uintptr_t main_stack_lo, main_stack_hi, cache_lo, cache_hi;
+static uint64_t sample_after_us = 20000;   /* (boot-arg sb_sample_ms=N: from N ms into a turn; 20 when not given) */
+
+static uintptr_t
+unsigned_address(uintptr_t a)
+{
+	return (uintptr_t)ptrauth_strip((void *)a, ptrauth_key_asia);
+}
+
+static uintptr_t
+unslid(uintptr_t a)
+{
+	return a >= cache_lo && a < cache_hi ? a - slide : a;
+}
+
+static void *
+sample_main(__unused void *arg)
+{
+	/* (above the main thread it reads, and its 2 ms sleeps not stretched by timer coalescing: at the default QoS it read one
+	 * sample in ~35 ms, run ios27-205017) */
+	pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+	for (;;) {
+		uintptr_t pcs[SAMPLE_FRAMES];
+		unsigned n = 0;
+		arm_thread_state64_t st;
+		mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
+		const uint64_t woke = main_woke;
+		char line[SAMPLE_FRAMES * 12 + 64];
+		int at;
+
+		usleep(2000);
+		if (woke == 0 || now_us() - woke < sample_after_us) {
+			continue;
+		}
+		if (thread_suspend(main_port) != KERN_SUCCESS) {
+			continue;
+		}
+		if (thread_get_state(main_port, ARM_THREAD_STATE64, (thread_state_t)&st, &count) == KERN_SUCCESS) {
+#if __DARWIN_OPAQUE_ARM_THREAD_STATE64
+			uintptr_t fp = unsigned_address((uintptr_t)st.__opaque_fp);
+			pcs[n++] = unsigned_address((uintptr_t)st.__opaque_pc);
+			pcs[n++] = unsigned_address((uintptr_t)st.__opaque_lr);
+#else
+			uintptr_t fp = unsigned_address((uintptr_t)st.__fp);
+			pcs[n++] = unsigned_address((uintptr_t)st.__pc);
+			pcs[n++] = unsigned_address((uintptr_t)st.__lr);
+#endif
+			/* (the frame chain, inside the main thread's stack only: a frame pointer that is not one ends it) */
+			while (n < SAMPLE_FRAMES && fp >= main_stack_lo && fp + 16 <= main_stack_hi && (fp & 7) == 0) {
+				const uintptr_t next = ((const uintptr_t *)fp)[0], ret = unsigned_address(((const uintptr_t *)fp)[1]);
+
+				if (ret == 0) {
+					break;
+				}
+				pcs[n++] = ret;
+				if (next <= fp) {
+					break;
+				}
+				fp = next;
+			}
+		}
+		thread_resume(main_port);
+		/* (the line made once the main thread runs again: nothing here may wait for a lock it held) */
+		at = snprintf(line, sizeof(line), "tl: S %llu", woke);
+		for (unsigned i = 0; i < n && at > 0 && at < (int)sizeof(line) - 14; i++) {
+			at += snprintf(line + at, sizeof(line) - (size_t)at, " %lx", (unsigned long)unslid(pcs[i]));
+		}
+		say("%s\n", line);
+	}
+	return NULL;
+}
+
+static void
+start_sampling(void)
+{
+	pthread_t self = pthread_self(), sampler;
+	size_t length = 0;
+	const uintptr_t cache = (uintptr_t)_dyld_get_shared_cache_range(&length);
+
+	main_port = pthread_mach_thread_np(self);
+	main_stack_hi = (uintptr_t)pthread_get_stackaddr_np(self);
+	main_stack_lo = main_stack_hi - pthread_get_stacksize_np(self);
+	cache_lo = cache;
+	cache_hi = cache + length;
+	if (pthread_create(&sampler, NULL, sample_main, NULL) == 0) {
+		pthread_detach(sampler);
+		say("hakios: SpringBoard's main thread sampled in turns of 20 ms or more (sb_sample=1)\n");
 	}
 }
 
@@ -122,12 +241,21 @@ watch_main_loop(void)
 		CFRunLoopAddObserver(CFRunLoopGetMain(), CFRunLoopObserverCreate(NULL, kCFRunLoopBeforeWaiting, true,
 		    CA_COMMIT_ORDER + 1, main_loop_turn, &after), kCFRunLoopCommonModes);
 	}
+	if ((arg = strstr(args, "sb_sample=1")) != NULL && (arg == args || arg[-1] == ' ')) {
+		const char *ms = strstr(args, "sb_sample_ms=");
+
+		if (ms != NULL) {
+			sample_after_us = (uint64_t)strtoul(ms + strlen("sb_sample_ms="), NULL, 10) * 1000;
+		}
+		start_sampling();
+	}
 }
 
 /* ---- methods of SpringBoard's classes, replaced --------------------------------------------------- */
 
 extern const void *_dyld_get_shared_cache_range(size_t *length);
 
+#include "coremotion_fix.h"
 #define CACHE_BASE 0x180000000UL                /* where the cache was built to be, before the slide */
 
 static uintptr_t slide;
@@ -243,8 +371,8 @@ snapshot_output_format(__unused id self, __unused SEL selector, id snapshot)
  * Darwin reads battery level through UIDevice.batteryLevel and UIDevice.batteryState; SpringBoard's
  * status bar reads it the same way via SBBatteryController. Where the battery has no power source
  * of its own in the kernel (battery=1, the loader's way through Qualcomm's UEFI charger protocols),
- * we hook the UIDevice accessors to return what XNU publishes as kern.redwood.battery_soc (0..100)
- * and kern.redwood.battery_charging.
+ * we hook the UIDevice accessors to return what XNU publishes as kern.hakios.battery_soc (0..100)
+ * and kern.hakios.battery_charging.
  * When the sysctl is missing (battery=1 not in boot-args, or the driver never started) we hand
  * back the value the real implementation computed; the status bar then shows whatever Darwin last
  * knew, which is better than crashing.
@@ -289,7 +417,7 @@ battery_power_source(void)
 static float
 battery_level(id self, SEL sel)
 {
-	int soc = sysctl_int("kern.redwood.battery_soc");
+	int soc = sysctl_int("kern.hakios.battery_soc");
 
 	if (soc < 0 || soc > 100 || battery_power_source()) {
 		return original_battery_level ? original_battery_level(self, sel) : -1.0f;
@@ -301,10 +429,10 @@ battery_level(id self, SEL sel)
 static long
 battery_state(id self, SEL sel)
 {
-	int charging = sysctl_int("kern.redwood.battery_charging");
-	int present = sysctl_int("kern.redwood.battery_present");
-	int plugged = sysctl_int("kern.redwood.battery_charger_present");
-	int soc = sysctl_int("kern.redwood.battery_soc");
+	int charging = sysctl_int("kern.hakios.battery_charging");
+	int present = sysctl_int("kern.hakios.battery_present");
+	int plugged = sysctl_int("kern.hakios.battery_charger_present");
+	int soc = sysctl_int("kern.hakios.battery_soc");
 
 	if (charging == -1 || present == -1 || plugged == -1 || soc < 0 || soc > 100 || battery_power_source()) {
 		return original_battery_state ? original_battery_state(self, sel) : 0;
@@ -322,7 +450,7 @@ battery_state(id self, SEL sel)
 static BOOL
 battery_view_shows_percentage(id self, SEL sel)
 {
-	int soc = sysctl_int("kern.redwood.battery_soc");
+	int soc = sysctl_int("kern.hakios.battery_soc");
 
 	if (soc >= 0 && soc <= 100 && !battery_power_source()) return YES;
 	return original_battery_view_shows_percentage ? original_battery_view_shows_percentage(self, sel) : NO;
@@ -331,7 +459,7 @@ battery_view_shows_percentage(id self, SEL sel)
 static void
 battery_view_set_shows_percentage(id self, SEL sel, BOOL shows)
 {
-	int soc = sysctl_int("kern.redwood.battery_soc");
+	int soc = sysctl_int("kern.hakios.battery_soc");
 
 	original_battery_view_set_shows_percentage(self, sel, (soc >= 0 && soc <= 100 && !battery_power_source()) ? YES : shows);
 }
@@ -339,9 +467,9 @@ battery_view_set_shows_percentage(id self, SEL sel, BOOL shows)
 static BOOL
 battery_view_should_show_bolt(id self, SEL sel)
 {
-	int charging = sysctl_int("kern.redwood.battery_charging");
-	int present = sysctl_int("kern.redwood.battery_present");
-	int plugged = sysctl_int("kern.redwood.battery_charger_present");
+	int charging = sysctl_int("kern.hakios.battery_charging");
+	int present = sysctl_int("kern.hakios.battery_present");
+	int plugged = sysctl_int("kern.hakios.battery_charger_present");
 
 	if (charging != -1 && present != -1 && plugged != -1 && !battery_power_source()) return charging && present && plugged;
 	return original_battery_view_should_show_bolt ? original_battery_view_should_show_bolt(self, sel) : NO;
@@ -357,7 +485,7 @@ battery_view_should_show_bolt(id self, SEL sel)
 static double
 battery_view_charge_percent(id self, SEL sel)
 {
-	int soc = sysctl_int("kern.redwood.battery_soc");
+	int soc = sysctl_int("kern.hakios.battery_soc");
 
 	if (soc >= 0 && soc <= 100 && !battery_power_source()) return (double)soc / 100.0;
 	return original_battery_view_charge_percent ? original_battery_view_charge_percent(self, sel) : 0.0;
@@ -366,7 +494,7 @@ battery_view_charge_percent(id self, SEL sel)
 static void
 battery_view_set_charge_percent(id self, SEL sel, double p)
 {
-	int soc = sysctl_int("kern.redwood.battery_soc");
+	int soc = sysctl_int("kern.hakios.battery_soc");
 
 	original_battery_view_set_charge_percent(self, sel, (soc >= 0 && soc <= 100 && !battery_power_source()) ? (double)soc / 100.0 : p);
 }
@@ -375,7 +503,7 @@ battery_view_set_charge_percent(id self, SEL sel, double p)
 static double
 ring_charging_level(id self, SEL sel)
 {
-	int soc = sysctl_int("kern.redwood.battery_soc");
+	int soc = sysctl_int("kern.hakios.battery_soc");
 
 	if (soc >= 0 && soc <= 100 && !battery_power_source()) return (double)soc / 100.0;
 	return original_ring_charging_level ? original_ring_charging_level(self, sel) : 0.0;
@@ -1224,10 +1352,32 @@ display_link_with(id self, SEL selector, id target, SEL action)
 	return link;
 }
 
+/*
+ * iOS 27 runs SpringBoard's own animations through AnimationKit (InProcessAnimationManager), whose display links it makes
+ * itself (not through +displayLinkWithTarget:selector:, so never marked above) and asks a rate by the animation's speed:
+ * a page of the home screen settling after the finger is lifted asked for 20..120, 30 a second, and went at exactly 30
+ * (frames 33.3 ms apart, the window server's work 3 ms of them, 27.11: animA). That is ProMotion's power saving --
+ * UIKit's C2LowRefreshRateEnabled -- on a panel that refreshes at 120 whatever is drawn, and the phone it passes for
+ * has a 60 Hz panel and no lower rates at all. So a display link AnimationKit sets a rate on is marked as UIKit's in-process
+ * one is, and runs at the panel's rate (dl_max=1, the default).
+ */
+static void
+mark_animationkit_link(id link, const void *caller_address)
+{
+	Dl_info info;
+
+	if (dl_max && link != NULL && !full_rate(link) && dladdr(caller_address, &info) != 0 && info.dli_fname != NULL &&
+	    strstr(info.dli_fname, "/AnimationKit.framework/") != NULL) {
+		objc_setAssociatedObject(link, &dl_full, (id)kCFBooleanTrue, OBJC_ASSOCIATION_ASSIGN);
+	}
+}
+
 static void
 set_fps(id self, SEL selector, long fps)
 {
 	char who[256];
+
+	mark_animationkit_link(self, __builtin_return_address(0));
 
 	if (dl_say && dl_said++ < DL_SAY_MAX) {
 		say("hakios: display link %p asked for %ld a second%s by %s\n", (void *)self, fps, full_rate(self) ? " (dropped)" : "",
@@ -1240,6 +1390,8 @@ static void
 set_range(id self, SEL selector, frame_rate_range range)
 {
 	char who[256];
+
+	mark_animationkit_link(self, __builtin_return_address(0));
 
 	if (dl_say && dl_said++ < DL_SAY_MAX) {
 		say("hakios: display link %p asked for %.0f..%.0f, %.0f a second%s by %s\n", (void *)self, range.minimum,
@@ -1368,6 +1520,1133 @@ display_link_rates(void)
 	    dl_max ? "; " DL_FULL_FOR "'s at the panel's rate (dl_max=1)" : "");
 }
 
+/*
+ * Control Center's flashlight, iOS 27: inside SpringBoard AVFlashlight never reaches cameracaptured's flashlight server
+ * (SBUIFlashlightController's _flashlight stays nil, a fresh one never becomes available; another process's lights the
+ * light), so here AVFlashlight drives the kernel's /dev/hakios-torch itself, as Yofuness/ios-sunfish did on iOS 16
+ * (phone/metal2/SweetMetal2.mm, MIT): no Fig object, always available, never overheated, the level written as thousandths.
+ * The kernel's driver keeps its own limits (Android's current, torch_max_s, temperatures); when its time limit puts the
+ * light out, the level here goes to 0 too, so the button does not stay lit. Applications still go through cameracaptured
+ * (libhakios-capture). Boot-arg sb_flashlight=0: Apple's AVFlashlight, said only (flashlight_check).
+ */
+static float torch_level, torch_last = 1.0f;
+static unsigned torch_generation, torch_max_s = 30;
+
+static BOOL
+torch_write(id self, float level)
+{
+	uint32_t thousandths = (uint32_t)((level < 0 ? 0 : level > 1 ? 1 : level) * 1000.0f + 0.5f);
+	int fd = open("/dev/hakios-torch", O_WRONLY);
+	bool done = fd >= 0 && write(fd, &thousandths, sizeof(thousandths)) == (ssize_t)sizeof(thousandths);
+	unsigned generation;
+
+	if (fd >= 0) {
+		close(fd);
+	}
+	say("hakios: flashlight: %u of 1000%s\n", thousandths, done ? "" : " (NOT TAKEN by /dev/hakios-torch)");
+	((void (*)(id, SEL, CFStringRef))objc_msgSend)(self, sel_registerName("willChangeValueForKey:"), CFSTR("flashlightLevel"));
+	torch_level = done ? level : 0.0f;
+	if (done && level > 0) {
+		torch_last = level;
+	}
+	generation = ++torch_generation;
+	((void (*)(id, SEL, CFStringRef))objc_msgSend)(self, sel_registerName("didChangeValueForKey:"), CFSTR("flashlightLevel"));
+	if (done && level > 0) {
+		/* (the driver's time limit: the light is out then, and so is the button) */
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)torch_max_s * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+			if (generation == torch_generation && torch_level > 0) {
+				say("hakios: flashlight: the kernel's %u s are over: off\n", torch_max_s);
+				torch_write(self, 0.0f);
+			}
+		});
+	}
+	return done;
+}
+
+static id
+torch_init(id self, __unused SEL selector)
+{
+	struct objc_super super = { self, objc_getClass("NSObject") };
+
+	return ((id (*)(struct objc_super *, SEL))objc_msgSendSuper)(&super, sel_registerName("init"));
+}
+
+static void
+torch_dealloc(id self, __unused SEL selector)
+{
+	struct objc_super super = { self, objc_getClass("NSObject") };
+
+	((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&super, sel_registerName("dealloc"));
+}
+
+static BOOL torch_yes(__unused id self, __unused SEL selector) { return YES; }
+static BOOL torch_no(__unused id self, __unused SEL selector) { return NO; }
+static float torch_zero(__unused id self, __unused SEL selector) { return 0.0f; }
+static void torch_set_width(__unused id self, __unused SEL selector, __unused float width) { }
+static float torch_get_level(__unused id self, __unused SEL selector) { return torch_level; }
+static BOOL torch_power_on(id self, __unused SEL selector, __unused id *error) { return torch_write(self, torch_last); }
+static void torch_power_off(id self, __unused SEL selector) { torch_write(self, 0.0f); }
+static BOOL torch_set_level(id self, __unused SEL selector, float level, __unused id *error) { return torch_write(self, level); }
+
+/* a method's type encoding without its offsets ("B28@0:8f16^@20" is "B@:f^@") against what is wanted */
+static bool
+torch_types_are(const char *types, const char *want)
+{
+	for (;;) {
+		while (*types >= '0' && *types <= '9') {
+			types++;
+		}
+		while (*want >= '0' && *want <= '9') {
+			want++;
+		}
+		if (*types != *want) {
+			return false;
+		}
+		if (*types == 0) {
+			return true;
+		}
+		types++, want++;
+	}
+}
+
+/*
+ * A board without a flashlight (no /dev/hakios-torch: torch=0, or no torch { } in its board.dts). SpringBoardUI's
+ * -[SBUIFlashlightController _performAsyncDefaultInitalization] makes an AVFlashlight on a queue of its own whatever
+ * +[AVFlashlight hasFlashlight] says, and where that is false -[AVFlashlight init] throws NSGenericException: uncaught,
+ * SpringBoard aborted ~3 minutes into the miatoll boot of 5 December 2026 (the throw's stack, symbolicated against
+ * 24B119's cache: SBUIFlashlightController _performAsyncDefaultInitalization block -> AVFCapture). So that method goes on
+ * only where +hasFlashlight is true (torch_take_avflashlight's, or Apple's); otherwise the controller stays unavailable
+ * and Control Center's button grey.
+ */
+static IMP sbui_default_init;
+
+static void
+sbui_default_init_if_light(id self, SEL cmd)
+{
+	static bool said;
+	Class avf = objc_getClass("AVFlashlight");
+
+	if (avf != NULL && ((BOOL (*)(Class, SEL))objc_msgSend)(avf, sel_registerName("hasFlashlight"))) {
+		((void (*)(id, SEL))sbui_default_init)(self, cmd);
+		return;
+	}
+	if (!said) {
+		said = true;
+		say("hakios: flashlight: +hasFlashlight is false: SBUIFlashlightController not initialised (no AVFlashlight made)\n");
+	}
+}
+
+static void
+flashlight_none_guard(void)
+{
+	Class sbui;
+	Method m;
+
+	dlopen("/System/Library/PrivateFrameworks/SpringBoardUI.framework/SpringBoardUI", RTLD_NOW);
+	dlopen("/System/Library/PrivateFrameworks/AVFCapture.framework/AVFCapture", RTLD_NOW);
+	sbui = objc_getClass("SBUIFlashlightController");
+	m = sbui ? class_getInstanceMethod(sbui, sel_registerName("_performAsyncDefaultInitalization")) : NULL;
+	if (m == NULL || !torch_types_are(method_getTypeEncoding(m), "v16@0:8")) {
+		say("hakios: flashlight: SBUIFlashlightController -_performAsyncDefaultInitalization is %s: not guarded\n",
+		    m ? method_getTypeEncoding(m) : "missing");
+		return;
+	}
+	sbui_default_init = method_setImplementation(m, (IMP)sbui_default_init_if_light);
+}
+
+/* AVFlashlight's methods as SpringBoard's Control Center uses them; false where the class is not as iOS 27.2 has it */
+static bool
+torch_take_avflashlight(const char *args)
+{
+	Class avf, meta;
+	const char *arg = strstr(args, "torch_max_s=");
+	struct { bool meta; const char *selector, *types; IMP with; } table[] = {
+		{ true, "hasFlashlight", "B16@0:8", (IMP)torch_yes },
+		{ false, "init", "@16@0:8", (IMP)torch_init },
+		{ false, "dealloc", "v16@0:8", (IMP)torch_dealloc },
+		{ false, "isAvailable", "B16@0:8", (IMP)torch_yes },
+		{ false, "isOverheated", "B16@0:8", (IMP)torch_no },
+		{ false, "flashlightLevel", "f16@0:8", (IMP)torch_get_level },
+		{ false, "setFlashlightLevel:withError:", "B28@0:8f16^@20", (IMP)torch_set_level },
+		{ false, "turnPowerOnWithError:", "B24@0:8^@16", (IMP)torch_power_on },
+		{ false, "turnPowerOff", "v16@0:8", (IMP)torch_power_off },
+		{ false, "beamWidthControlSupported", "B16@0:8", (IMP)torch_no },
+		{ false, "beamWidth", "f16@0:8", (IMP)torch_zero },
+		{ false, "minBeamWidth", "f16@0:8", (IMP)torch_zero },
+		{ false, "maxBeamWidth", "f16@0:8", (IMP)torch_zero },
+		{ false, "setBeamWidth:", "v20@0:8f16", (IMP)torch_set_width },
+	};
+	Method methods[sizeof(table) / sizeof(table[0])];
+
+	if (access("/dev/hakios-torch", W_OK) != 0) {
+		say("hakios: flashlight: no /dev/hakios-torch (torch=3): Apple's AVFlashlight\n");
+		return false;
+	}
+	if (arg != NULL && (arg == args || arg[-1] == ' ')) {
+		torch_max_s = (unsigned)atoi(arg + 12);
+		torch_max_s = torch_max_s < 1 ? 1 : torch_max_s > 120 ? 120 : torch_max_s;
+	}
+	dlopen("/System/Library/PrivateFrameworks/AVFCapture.framework/AVFCapture", RTLD_NOW);
+	avf = objc_getClass("AVFlashlight");
+	meta = avf ? object_getClass((id)avf) : NULL;
+	if (avf == NULL) {
+		say("hakios: flashlight: no AVFlashlight class: Apple's\n");
+		return false;
+	}
+	/* all found first: a class unlike 27.2's is left whole, not half replaced */
+	for (unsigned i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
+		methods[i] = table[i].meta ? class_getClassMethod(avf, sel_registerName(table[i].selector)) :
+		    class_getInstanceMethod(avf, sel_registerName(table[i].selector));
+		if (methods[i] == NULL || !torch_types_are(method_getTypeEncoding(methods[i]), table[i].types)) {
+			say("hakios: flashlight: AVFlashlight %s%s is %s, not %s: Apple's\n", table[i].meta ? "+" : "-", table[i].selector,
+			    methods[i] ? method_getTypeEncoding(methods[i]) : "missing", table[i].types);
+			return false;
+		}
+	}
+	(void)meta;
+	for (unsigned i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
+		method_setImplementation(methods[i], table[i].with);
+	}
+	say("hakios: flashlight: SpringBoard's AVFlashlight drives /dev/hakios-torch (off after %u s, the kernel's limit)\n",
+	    torch_max_s);
+	return true;
+}
+
+/*
+ * Control Center's flashlight (iOS 27): its button follows SBUIFlashlightController, which is available only once its
+ * AVFlashlight's session with cameracaptured's flashlight server says so. On the Pixel 4a the button stayed grey while
+ * an AVFlashlight made in another process (torch_test) lit the light: SpringBoard's never reached the server. Said at
+ * 20 s and 60 s and on notify "com.hakios.flashlight"; where the controller is not available and a fresh AVFlashlight
+ * is, the controller is configured with that one (boot-arg sb_flashlight=0: said only).
+ */
+static void
+flashlight_check(const char *when, bool fix)
+{
+	Class sbui = objc_getClass("SBUIFlashlightController"), avf = objc_getClass("AVFlashlight");
+	Ivar light_ivar, available_ivar;
+	id ctl, light;
+
+	if (sbui == NULL || avf == NULL) {
+		say("hakios: flashlight (%s): no %s\n", when, sbui == NULL ? "SBUIFlashlightController" : "AVFlashlight");
+		return;
+	}
+	ctl = ((id (*)(Class, SEL))objc_msgSend)(sbui, sel_registerName("sharedInstance"));
+	light_ivar = class_getInstanceVariable(sbui, "_flashlight");
+	available_ivar = class_getInstanceVariable(sbui, "_available");
+	light = ctl != NULL && light_ivar != NULL ? object_getIvar(ctl, light_ivar) : NULL;
+	bool available = ctl != NULL && available_ivar != NULL && *((unsigned char *)ctl + ivar_getOffset(available_ivar));
+	say("hakios: flashlight (%s): +hasFlashlight %d, controller %p available %d level %lu, its AVFlashlight %p%s%d\n", when,
+	    ((BOOL (*)(Class, SEL))objc_msgSend)(avf, sel_registerName("hasFlashlight")), (void *)ctl, available,
+	    ctl ? ((unsigned long (*)(id, SEL))objc_msgSend)(ctl, sel_registerName("level")) : 0UL, (void *)light,
+	    light ? " available " : " ", light ? ((BOOL (*)(id, SEL))objc_msgSend)(light, sel_registerName("isAvailable")) : -1);
+	if (!fix || ctl == NULL || available) {
+		return;
+	}
+	/*
+	 * -[AVFlashlight init] throws NSGenericException where +hasFlashlight is false (no /dev/hakios-torch, torch=0, as on
+	 * a board's first runs): uncaught, it aborted SpringBoard (miatoll, iOS 27.2, 5 December 2026). No light, no fix.
+	 */
+	if (!((BOOL (*)(Class, SEL))objc_msgSend)(avf, sel_registerName("hasFlashlight"))) {
+		say("hakios: flashlight (%s): no flashlight on this board: nothing to configure\n", when);
+		return;
+	}
+	id fresh = ((id (*)(id, SEL))objc_msgSend)(((id (*)(Class, SEL))objc_msgSend)(avf, sel_registerName("alloc")),
+	    sel_registerName("init"));
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		BOOL ok = fresh != NULL && ((BOOL (*)(id, SEL))objc_msgSend)(fresh, sel_registerName("isAvailable"));
+		SEL configure = sel_registerName("_main_configureWithFlashlight:");
+
+		say("hakios: flashlight: a fresh AVFlashlight %p is %savailable%s\n", (void *)fresh, ok ? "" : "NOT ",
+		    ok && class_respondsToSelector(sbui, configure) ? ": the controller configured with it" : "");
+		if (ok && class_respondsToSelector(sbui, configure)) {
+			((void (*)(id, SEL, id))objc_msgSend)(ctl, configure, fresh);
+			flashlight_check("after", false);
+		}
+	});
+}
+
+/*
+ * The data volume saved before the system shuts down or restarts (init/var_store_guard.c): iOS 27's launchd gives every
+ * job ~3 s between SIGTERM and SIGKILL at a shutdown, whatever its ExitTimeOut, and a save takes ~20 s. So SpringBoard's
+ * shutdowns and restarts (SBRestartManager: the power-off slider, Settings' restart, ...) first post
+ * com.hakios.var_save.now -- the guard, root's, asks var_store for the save -- and go on when com.hakios.var_save.done
+ * comes, or after SAVE_WAIT_S. Only with boot-arg var_store=1.
+ */
+#define SAVE_WAIT_S             45
+typedef void (*restart_fn)(id, SEL, id);
+static restart_fn restart_originals[9];
+static bool saving_before_exit;
+static uint64_t saved_before_exit_us;           /* (now_us(): a save of the last minute is not made again) */
+
+static void
+save_then(const char *what, void (^go)(void))
+{
+	__block bool gone = false;
+	int token = -1;
+	void (^finish)(const char *) = ^(const char *why) {
+		if (!gone) {
+			gone = true;
+			saving_before_exit = false;
+			saved_before_exit_us = now_us();
+			say("hakios: %s: %s; on with it\n", what, why);
+			go();
+		}
+	};
+
+	if (saved_before_exit_us != 0 && now_us() - saved_before_exit_us < 60000000ull) {
+		say("hakios: %s: the data volume was saved a moment ago\n", what);
+		go();
+		return;
+	}
+	if (saving_before_exit) {
+		say("hakios: %s while the save is under way: after it\n", what);
+	}
+	saving_before_exit = true;
+	say("\nhakios: %s: the data volume is saved first (com.hakios.var_save.now, %d s at most)\n", what, SAVE_WAIT_S);
+	notify_register_dispatch("com.hakios.var_save.done", &token, dispatch_get_main_queue(), ^(int t) {
+		notify_cancel(t);
+		finish("saved");
+	});
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)SAVE_WAIT_S * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		finish("no answer from the guard");
+	});
+	notify_post("com.hakios.var_save.now");
+}
+
+static void
+msg_retain(id o)
+{
+	if (o != NULL) {
+		((id (*)(id, SEL))objc_msgSend)(o, sel_registerName("retain"));
+	}
+}
+
+static void
+msg_release(id o)
+{
+	if (o != NULL) {
+		((void (*)(id, SEL))objc_msgSend)(o, sel_registerName("release"));
+	}
+}
+
+#define RESTART_HOOK(n, what)                                                           \
+	static void                                                                     \
+	restart_hook_##n(id self, SEL selector, id argument)                            \
+	{                                                                               \
+		msg_retain(self);                                                       \
+		msg_retain(argument);                                                   \
+		save_then(what, ^{                                                      \
+			restart_originals[n](self, selector, argument);                 \
+			msg_release(argument);                                          \
+			msg_release(self);                                              \
+		});                                                                     \
+	}
+RESTART_HOOK(0, "shutdown")
+RESTART_HOOK(1, "shutdown")
+RESTART_HOOK(2, "restart")
+RESTART_HOOK(3, "restart")
+RESTART_HOOK(4, "power off (the slider)")
+RESTART_HOOK(5, "shutdown (options)")
+RESTART_HOOK(6, "restart transition")
+RESTART_HOOK(7, "restart transition")
+RESTART_HOOK(8, "restart transition")
+
+static void
+save_before_exit(const char *args)
+{
+	/* (iOS 27.2's power-off slider does not pass the first four: -powerDownViewRequestPowerDown: is where it begins) */
+	/* (and SBRestartManager's inner ones, where every shutdown and restart passes: which one iOS 27.2 takes is said) */
+	static const char *const selectors[9] = { "shutdownWithContext:", "shutdownForReason:", "rebootWithContext:", "rebootForReason:",
+		                                  "powerDownViewRequestPowerDown:", "_shutdownUsingOptions:",
+		                                  "restartWithTransitionRequest:", "_restartWithTransitionRequest:",
+		                                  "_reallyRestartWithTransitionRequest:" };
+	static const char *const classes[9] = { "SBRestartManager", "SBRestartManager", "SBRestartManager", "SBRestartManager",
+		                                "SBPowerDownViewController", "SBRestartManager", "SBRestartManager", "SBRestartManager",
+		                                "SBRestartManager" };
+	const IMP hooks[9] = { (IMP)restart_hook_0, (IMP)restart_hook_1, (IMP)restart_hook_2, (IMP)restart_hook_3, (IMP)restart_hook_4,
+		               (IMP)restart_hook_5, (IMP)restart_hook_6, (IMP)restart_hook_7, (IMP)restart_hook_8 };
+	Class manager = objc_getClass("SBRestartManager");
+	const char *arg = strstr(args, "var_store=1");
+	unsigned taken = 0;
+
+	if (arg == NULL || (arg != args && arg[-1] != ' ') || (arg[11] != 0 && arg[11] != ' ')) {
+		return;
+	}
+	for (unsigned i = 0; i < 9; i++) {
+		Class cls = objc_getClass(classes[i]);
+		Method m = cls ? class_getInstanceMethod(cls, sel_registerName(selectors[i])) : NULL;
+
+		if (m != NULL && torch_types_are(method_getTypeEncoding(m), "v24@0:8@16")) {
+			restart_originals[i] = (restart_fn)method_setImplementation(m, hooks[i]);
+			taken++;
+		}
+	}
+	say("\nhakios: SpringBoard: %u of 9 ways to shut down or restart save the data volume first%s\n", taken,
+	    manager == NULL ? " (no SBRestartManager)" : "");
+}
+
+/*
+ * UIKit's focus system in SpringBoard: its updates do nothing. With a hardware keyboard connected -- a Bluetooth
+ * game pad in its keyboard mode is one -- UIKit moves focus with the keys, and while the home screen's pages scroll it
+ * looks for the item to focus over and over (-[UIFocusSystem _updateFocusUpdateThrottle], updateFocusIfNeeded:
+ * -[UIFocusUpdateContext nextFocusedItem], the deepest preferred focusable item searched through every icon): 48 % of
+ * the main thread's samples in its turns of 30 ms and more, frames of 25 to 60 ms as a page swipe begins and ends, and
+ * 0.6 to 1.1 s more of SpringBoard's processor time in ten swipes than with the pad off (28.11, waitstack=sbfull).
+ * The keys still work in SpringBoard and in the applications, whose focus is their own; what is lost is moving
+ * between the home screen's icons with the arrow keys. Boot-arg sb_focus=1: as it was.
+ */
+static void
+focus_update_nothing(__unused id self, __unused SEL selector)
+{
+}
+
+static void
+focus_updates_off(void)
+{
+	char arguments[1024] = "";
+	size_t size = sizeof(arguments) - 1;
+	Class focus = objc_getClass("UIFocusSystem");
+	static const char *const selectors[] = { "updateFocusIfNeeded", "_updateFocusUpdateThrottle" };
+	unsigned done = 0;
+
+	if (focus == NULL || (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 && boot_arg(arguments, "sb_focus=1"))) {
+		return;
+	}
+	for (unsigned i = 0; i < sizeof(selectors) / sizeof(selectors[0]); i++) {
+		Method m = class_getInstanceMethod(focus, sel_registerName(selectors[i]));
+
+		if (m != NULL) {
+			method_setImplementation(m, (IMP)focus_update_nothing);
+			done++;
+		}
+	}
+	say("hakios: SpringBoard's focus system updates nothing (%u of 2 methods; sb_focus=1: as it was)\n", done);
+}
+
+/*
+ * The home screen's pages without the work of a swipe's start and end. SpringBoardHome keeps icon views for the grid
+ * cells in view and a few "prefetched" past them (-[SBIconListView setCellVisibility:visibleGridCellIndexes:
+ * prefetchedGridCellIndexes:]): a page's icon views go back to a pool as it scrolls away and are made anew as it
+ * comes back -- 20 to 40 ms each here, an icon's gesture recognizers, label, image and, for a widget, its controller
+ * and scene -- in the update cycle's idle time while the page moves (-[SBFolderView _updateCycleIdleUntil:] ->
+ * _prefetchNextIconIfPossible:) or as the cells come into view; and every icon's content visibility goes "visible
+ * (transitioning)" as a swipe begins and back as it settles, and a page's out of view "hidden", each change taking a
+ * widget through its appearance and its scene's settings (-[SBHWidgetStackViewController viewIsAppearing:],
+ * -[CHUISWidgetHostViewController setPresentationMode:], setAnimationsPaused:, -[FBScene updateSettings...]). On the
+ * phone that was a turn of 35 to 60 ms of the main thread as the pan began and frames of 25 to 60 ms through and after
+ * the swipe (28.11, waitstack=sbfull waitstack_ms=6). So, for the home screen (root folder) pages:
+ *   - every cell counted prefetched: icon views made once and kept;
+ *   - while the folder itself is visible, a page and its icons scrolled out of view stay "visible", and no icon goes
+ *     "visible (transitioning)" (an application in front still hides them, through the folder's own visibility);
+ *   - no idle-time prefetching, which has nothing left to make.
+ * Ten swipes there and back: frames over 20 ms 33-35 (930-993 ms in them) -> 15 (465 ms), the way back with none.
+ * (Tried and left: keeping the neighbouring pages in view, -additionalPartialPagesToKeepVisible 1, which made the Today
+ * view's widgets anew at each return to the first page, 400 ms; prefetching while settled, which moved the work to
+ * the swipe's end; every cell counted in view, which kept the clock and widgets of the page out of view drawing.)
+ * Boot-arg sb_pages=0: as it was.
+ */
+/*
+ * Boot-arg sb_rebuild_log=1: what SpringBoard's home screen makes and takes away, a line each, on the main thread:
+ *   tl: R add LOC LIST n=N US us at T C1 C2 C3 C4   icon views made for N icons (-[SBIconListView _addIconViewsForIcons:metrics:])
+ *   tl: R rm LOC LIST n=N US us at T C1 C2 C3 C4    icon views taken away (_removeIconViewsForIcons:)
+ *   tl: R rmall LOC LIST at T C1 C2 C3 C4           every icon view taken away (removeAllIconViews)
+ *   tl: R purge LOC LIST P at T                     setPurged:
+ *   tl: R cells LOC LIST vis=V pre=P at T           setCellVisibility:... as it reaches SpringBoardHome (after sb_pages)
+ *   tl: R stack STACK app=A fv=F kids B->A US us at T  -[SBHWidgetStackViewController _updateWidgetViewsWithAnimationUpdateMode:]:
+ *                                                   its appear state, forcesVisible, its child controllers before and after
+ * LOC the list's icon location less "SBIconLocation", LIST and STACK the object's address (low 32 bits), C1.. the callers'
+ * return addresses (shared cache ones unslid, for ipsw dyld a2s). For telling what a page swipe makes anew, and why.
+ */
+static bool rebuild_log;
+static void (*original_add_icon_views)(id, SEL, id, id);
+static void (*original_remove_icon_views)(id, SEL, id);
+static void (*original_remove_all_icon_views)(id, SEL);
+static void (*original_set_purged)(id, SEL, BOOL);
+static void (*original_update_widget_views)(id, SEL, long);
+
+static const char *
+list_location(id list, char *out, size_t size)
+{
+	id location = ((id (*)(id, SEL))objc_msgSend)(list, sel_registerName("iconLocation"));
+
+	out[0] = 0;
+	if (location == nil || CFGetTypeID((CFTypeRef)location) != CFStringGetTypeID() ||
+	    !CFStringGetCString((CFStringRef)location, out, (CFIndex)size, kCFStringEncodingUTF8)) {
+		snprintf(out, size, "?");
+	} else if (strncmp(out, "SBIconLocation", 14) == 0) {
+		memmove(out, out + 14, strlen(out + 14) + 1);
+	}
+	return out;
+}
+
+/* " C1 C2 C3 C4": the four callers above the replacement */
+static const char *
+callers(char *out, size_t size)
+{
+	void *frames[7];
+	int n = backtrace(frames, 7), at = 0;
+
+	out[0] = 0;
+	for (int i = 2; i < n && at >= 0 && at < (int)size - 12; i++) {
+		at += snprintf(out + at, size - (size_t)at, " %lx", (unsigned long)unslid(unsigned_address((uintptr_t)frames[i])));
+	}
+	return out;
+}
+
+static unsigned long
+count_of(id collection)
+{
+	return collection == nil ? 0 : ((unsigned long (*)(id, SEL))objc_msgSend)(collection, sel_registerName("count"));
+}
+
+static void
+logged_add_icon_views(id self, SEL selector, id icons, id metrics)
+{
+	char loc[64], who[64];
+	const uint64_t t0 = now_us();
+
+	original_add_icon_views(self, selector, icons, metrics);
+	if (pthread_main_np()) {
+		say("tl: R add %s %x n=%lu %llu us at %llu%s\n", list_location(self, loc, sizeof(loc)), (unsigned)(uintptr_t)self,
+		    count_of(icons), now_us() - t0, t0, callers(who, sizeof(who)));
+	}
+}
+
+static void
+logged_remove_icon_views(id self, SEL selector, id icons)
+{
+	char loc[64], who[64];
+	const uint64_t t0 = now_us();
+
+	original_remove_icon_views(self, selector, icons);
+	if (pthread_main_np()) {
+		say("tl: R rm %s %x n=%lu %llu us at %llu%s\n", list_location(self, loc, sizeof(loc)), (unsigned)(uintptr_t)self,
+		    count_of(icons), now_us() - t0, t0, callers(who, sizeof(who)));
+	}
+}
+
+static void
+logged_remove_all_icon_views(id self, SEL selector)
+{
+	char loc[64], who[64];
+
+	say("tl: R rmall %s %x at %llu%s\n", list_location(self, loc, sizeof(loc)), (unsigned)(uintptr_t)self, now_us(),
+	    callers(who, sizeof(who)));
+	original_remove_all_icon_views(self, selector);
+}
+
+static void
+logged_set_purged(id self, SEL selector, BOOL purged)
+{
+	char loc[64];
+
+	say("tl: R purge %s %x %d at %llu\n", list_location(self, loc, sizeof(loc)), (unsigned)(uintptr_t)self, purged, now_us());
+	original_set_purged(self, selector, purged);
+}
+
+static void
+logged_update_widget_views(id self, SEL selector, long mode)
+{
+	const unsigned long before = count_of(((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("childViewControllers")));
+	const uint64_t t0 = now_us();
+	const int appear = ((int (*)(id, SEL))objc_msgSend)(self, sel_registerName("_appearState"));
+	const BOOL forces = ((BOOL (*)(id, SEL))objc_msgSend)(self, sel_registerName("forcesVisible"));
+	unsigned long after;
+
+	original_update_widget_views(self, selector, mode);
+	after = count_of(((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("childViewControllers")));
+	if (after != before || now_us() - t0 >= 2000) {
+		say("tl: R stack %x app=%d fv=%d kids %lu->%lu %llu us at %llu\n", (unsigned)(uintptr_t)self, appear, forces, before,
+		    after, now_us() - t0, t0);
+	}
+}
+
+/*
+ * Boot-arg sb_today_keep=0: as it was. Otherwise the Today view's icon views kept once made. Every swipe to the first page made all of them
+ * (-[SBRootFolderController willBeginTransitionToState:...] -> -[SBHTodayViewController _updateVisibleRowRangeForListView:]
+ * -> -[SBIconListView _addIconViewsForIcons:metrics:], 7 widget stacks, 184 to 194 ms) and the swipe away took them
+ * all away again (+[SBFolderView updateVisibleCells...] -> setCellVisibility:... -> removeAllIconViews), 172 to 179 ms
+ * with their widgets (run 010322, sb_rebuild_log=1). Here the Today view's list ignores removeAllIconViews; its icon
+ * views stay, out of view, and the next visit finds them made.
+ */
+static bool today_keep;
+static void (*original_remove_all_for_today)(id, SEL);
+
+static void
+remove_all_unless_today(id self, SEL selector)
+{
+	char loc[64];
+
+	if (today_keep && strcmp(list_location(self, loc, sizeof(loc)), "TodayView") == 0) {
+		if (rebuild_log) {
+			say("tl: R keep %s %x at %llu\n", loc, (unsigned)(uintptr_t)self, now_us());
+		}
+		return;
+	}
+	original_remove_all_for_today(self, selector);
+}
+
+static void
+today_keep_start(const char *arguments)
+{
+	Method m = class_getInstanceMethod(objc_getClass("SBIconListView"), sel_registerName("removeAllIconViews"));
+
+	if (boot_arg(arguments, "sb_today_keep=0") || m == NULL) {
+		return;
+	}
+	today_keep = true;
+	original_remove_all_for_today = (void (*)(id, SEL))method_setImplementation(m, (IMP)remove_all_unless_today);
+	say("hakios: the Today view's icon views kept once made (sb_today_keep=0: as it was)\n");
+}
+
+/*
+ * (sb_rebuild_log=1, more) the Today view's visibility as it changes, and what each change costs:
+ *   tl: R tvis OLD->NEW US us at T C1 C2 C3 C4      -[SBHTodayViewController setContentVisibility:]
+ *   tl: R lvis LOC LIST OLD->NEW US us at T C1..    -[SBIconListView setContentVisibility:] (value as it reaches SpringBoardHome)
+ *   tl: R tctx US us at T                           -[SBHTodayViewController _updatePresentationModeContextForIconViews]
+ * (SBHContentVisibility: 0 visible, 1 obscured, 2 hidden, 3 visible while transitioning)
+ */
+static void (*original_today_visibility)(id, SEL, unsigned long);
+static void (*original_list_visibility_logged)(id, SEL, long);
+static void (*original_today_context)(id, SEL);
+
+static void
+logged_today_visibility(id self, SEL selector, unsigned long visibility)
+{
+	char who[64];
+	const unsigned long old = ((unsigned long (*)(id, SEL))objc_msgSend)(self, sel_registerName("contentVisibility"));
+	const uint64_t t0 = now_us();
+
+	original_today_visibility(self, selector, visibility);
+	say("tl: R tvis %lu->%lu %llu us at %llu%s\n", old, visibility, now_us() - t0, t0, callers(who, sizeof(who)));
+}
+
+static void
+logged_list_visibility(id self, SEL selector, long visibility)
+{
+	char loc[64], who[64];
+	const long old = ((long (*)(id, SEL))objc_msgSend)(self, sel_registerName("contentVisibility"));
+	const uint64_t t0 = now_us();
+
+	original_list_visibility_logged(self, selector, visibility);
+	if (old != visibility || now_us() - t0 >= 2000) {
+		say("tl: R lvis %s %x %ld->%ld %llu us at %llu%s\n", list_location(self, loc, sizeof(loc)), (unsigned)(uintptr_t)self,
+		    old, visibility, now_us() - t0, t0, callers(who, sizeof(who)));
+	}
+}
+
+static void
+logged_today_context(id self, SEL selector)
+{
+	const uint64_t t0 = now_us();
+
+	original_today_context(self, selector);
+	if (now_us() - t0 >= 1000) {
+		say("tl: R tctx %llu us at %llu\n", now_us() - t0, t0);
+	}
+}
+
+static void
+today_visibility_log_start(void)
+{
+	Class today = objc_getClass("SBHTodayViewController"), list = objc_getClass("SBIconListView");
+	Method m;
+
+	if (today != NULL && (m = class_getInstanceMethod(today, sel_registerName("setContentVisibility:"))) != NULL) {
+		original_today_visibility = (void (*)(id, SEL, unsigned long))method_setImplementation(m, (IMP)logged_today_visibility);
+	}
+	if (today != NULL && (m = class_getInstanceMethod(today, sel_registerName("_updatePresentationModeContextForIconViews"))) != NULL) {
+		original_today_context = (void (*)(id, SEL))method_setImplementation(m, (IMP)logged_today_context);
+	}
+	if (list != NULL && (m = class_getInstanceMethod(list, sel_registerName("setContentVisibility:"))) != NULL) {
+		original_list_visibility_logged = (void (*)(id, SEL, long))method_setImplementation(m, (IMP)logged_list_visibility);
+	}
+}
+
+static void
+rebuild_log_start(const char *arguments)
+{
+	Class list = objc_getClass("SBIconListView"), stack = objc_getClass("SBHWidgetStackViewController");
+	static const struct { const char *sel; IMP with; void **original; bool of_stack; } hooks[] = {
+		{ "_addIconViewsForIcons:metrics:", (IMP)logged_add_icon_views, (void **)&original_add_icon_views, false },
+		{ "_removeIconViewsForIcons:", (IMP)logged_remove_icon_views, (void **)&original_remove_icon_views, false },
+		{ "removeAllIconViews", (IMP)logged_remove_all_icon_views, (void **)&original_remove_all_icon_views, false },
+		{ "setPurged:", (IMP)logged_set_purged, (void **)&original_set_purged, false },
+		{ "_updateWidgetViewsWithAnimationUpdateMode:", (IMP)logged_update_widget_views, (void **)&original_update_widget_views, true },
+	};
+	unsigned done = 0;
+
+	if (!boot_arg(arguments, "sb_rebuild_log=1") || list == NULL || stack == NULL) {
+		return;
+	}
+	if (cache_hi == 0) {
+		size_t length = 0;
+
+		cache_lo = (uintptr_t)_dyld_get_shared_cache_range(&length);
+		cache_hi = cache_lo + length;
+	}
+	for (unsigned i = 0; i < sizeof(hooks) / sizeof(hooks[0]); i++) {
+		Method m = class_getInstanceMethod(hooks[i].of_stack ? stack : list, sel_registerName(hooks[i].sel));
+
+		if (m != NULL) {
+			*hooks[i].original = (void *)method_setImplementation(m, hooks[i].with);
+			done++;
+		} else {
+			say("hakios: sb_rebuild_log: %s not found\n", hooks[i].sel);
+		}
+	}
+	rebuild_log = true;
+	today_visibility_log_start();
+	say("hakios: the home screen's icon views and widgets made and taken away are logged, tl: R (sb_rebuild_log=1, %u of 5)\n", done);
+}
+
+typedef struct { unsigned long location, length; } index_range;
+static Class root_folder_view, icon_view_class;
+static id every_cell;
+static SEL icon_location;
+static void (*original_set_cell_visibility)(id, SEL, long, id, id);
+static void (*original_idle_until)(id, SEL, uint64_t);
+static void (*original_update_visible_cells)(id, SEL, BOOL, long, id);
+static void (*original_set_icon_visibility)(id, SEL, long);
+static void (*original_set_list_visibility)(id, SEL, long);
+static long updating_cells_visibility = -1;
+static long home_visibility = -1;       /* (the folder's visibility at the last visible-cells pass; main thread) */     /* (the folder's own visibility, inside the class method below; main thread) */
+
+static bool
+is_root_folder_view(id self)
+{
+	for (Class c = object_getClass(self); c != NULL && root_folder_view != NULL; c = class_getSuperclass(c)) {
+		if (c == root_folder_view) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+set_cell_visibility(id self, SEL selector, long cells, id visible, id prefetched)
+{
+	id location = ((id (*)(id, SEL))objc_msgSend)(self, icon_location);
+
+	if (location != nil && CFGetTypeID((CFTypeRef)location) == CFStringGetTypeID() &&
+	    CFEqual((CFStringRef)location, CFSTR("SBIconLocationRoot"))) {
+		prefetched = every_cell;
+	}
+	if (rebuild_log && pthread_main_np()) {
+		char loc[64];
+
+		say("tl: R cells %s %x vis=%lu pre=%lu at %llu\n", list_location(self, loc, sizeof(loc)), (unsigned)(uintptr_t)self,
+		    count_of(visible), count_of(prefetched), now_us());
+	}
+	original_set_cell_visibility(self, selector, cells, visible, prefetched);
+}
+
+static void
+idle_until(id self, SEL selector, uint64_t deadline)
+{
+	if (is_root_folder_view(self)) {
+		return;
+	}
+	original_idle_until(self, selector, deadline);
+}
+
+static void
+update_visible_cells(id self, SEL selector, BOOL prefetch, long visibility, id context)
+{
+	long saved = updating_cells_visibility;
+
+	updating_cells_visibility = visibility;
+	home_visibility = visibility;
+	original_update_visible_cells(self, selector, prefetch, visibility, context);
+	updating_cells_visibility = saved;
+}
+
+/* (-[SBIconListView updateIconViewVisibility] too, which hides the icons of a page that left view as the swipe
+ * settles, under the page's own visibility: while that is "visible", so are they) */
+static void (*original_update_icon_view_visibility)(id, SEL);
+static SEL content_visibility;
+
+static void
+update_icon_view_visibility(id self, SEL selector)
+{
+	long saved = updating_cells_visibility;
+
+	updating_cells_visibility = ((long (*)(id, SEL))objc_msgSend)(self, content_visibility);
+	original_update_icon_view_visibility(self, selector);
+	updating_cells_visibility = saved;
+}
+
+/*
+ * Boot-arg sb_today_follow=0: as it was. Otherwise the Today view (the page before the first) left out of the above, its list and its widgets'
+ * icons hidden as SpringBoard says. Held visible by it, the Today list went hidden and back three times as a swipe left
+ * it -- SpringBoard hiding it, the visible-cells pass showing it, a layout hiding it again, the pass showing it again --
+ * each a turn of 58 to 81 ms over its seven widget stacks' presentation modes (run 100625), and it stayed "visible" out
+ * of view.
+ */
+static bool today_follows;
+static SEL view_location;
+
+/*
+ * Boot-arg sb_today_awake=1: the Today view kept visible out of view while the home screen is in front, as the root
+ * pages are. With it hidden (sb_today_follow), a swipe into it showed it at the swipe's start (2->3, 42-58 ms, a turn of
+ * 69-88 ms) and a swipe out of it hid it as the swipe landed (0->2, 63 ms, a turn of ~102 ms): run 102045. An
+ * application in front still hides it: the visible-cells pass then carries the folder's own visibility, 2 (tap-icon:
+ * Today 3->2 in that pass).
+ */
+static bool today_awake;
+
+static bool in_today_view(id self, SEL location_selector);
+static bool
+today_kept_awake(id self, SEL location_selector, long visibility)
+{
+	const long home = updating_cells_visibility >= 0 ? updating_cells_visibility : home_visibility;
+
+	return today_awake && (visibility == 1 || visibility == 2) && home == 0 && in_today_view(self, location_selector);
+}
+
+static bool
+in_today_view(id self, SEL location_selector)
+{
+	id location = ((id (*)(id, SEL))objc_msgSend)(self, location_selector);
+
+	return location != nil && CFGetTypeID((CFTypeRef)location) == CFStringGetTypeID() &&
+	    CFEqual((CFStringRef)location, CFSTR("SBIconLocationTodayView"));
+}
+
+/* (SBHContentVisibility: 0 visible, 1 obscured, 2 hidden, 3 visible while transitioning) */
+static void
+set_list_visibility(id self, SEL selector, long visibility)
+{
+	if (updating_cells_visibility == 0 && (visibility == 1 || visibility == 2) &&
+	    !(today_follows && in_today_view(self, icon_location))) {
+		visibility = 0;
+	}
+	if (today_kept_awake(self, icon_location, visibility)) {
+		visibility = 0;
+	}
+	original_set_list_visibility(self, selector, visibility);
+}
+
+static void
+set_icon_visibility(id self, SEL selector, long visibility)
+{
+	if (((updating_cells_visibility == 0 && (visibility == 1 || visibility == 2)) ||
+	    (visibility == 3 && object_getClass(self) == icon_view_class)) &&
+	    !(today_follows && in_today_view(self, view_location))) {
+		visibility = 0;
+	}
+	if (today_kept_awake(self, view_location, visibility)) {
+		visibility = 0;
+	}
+	original_set_icon_visibility(self, selector, visibility);
+}
+
+/*
+ * (and a widget's icon on a page out of view not taken for obscured by its being paused: -[SBIconView
+ * effectiveContentVisibility] is its content visibility, one step less while -isPaused, which an icon out of view is --
+ * and the widget's controller disappeared as its page left view and appeared again as it came back, at the start of
+ * the swipe back: -[SBIconView updateContentVisibilityOnCurrentImageView] -> +updateAppearStateForViewController:
+ * forContentVisibility: -> -[SBHWidgetStackViewController viewIsAppearing:]. An icon without such a controller -- the
+ * clock's, any application's -- is left paused as it was, its animations stopped out of view.)
+ */
+static long (*original_effective_visibility)(id, SEL);
+static SEL custom_controller;
+
+static long
+effective_visibility(id self, SEL selector)
+{
+	long visibility = original_effective_visibility(self, selector);
+
+	if (visibility == 1 && object_getClass(self) == icon_view_class &&
+	    ((id (*)(id, SEL))objc_msgSend)(self, custom_controller) != nil &&
+	    ((long (*)(id, SEL))objc_msgSend)(self, sel_registerName("contentVisibility")) == 0) {
+		visibility = 0;
+	}
+	return visibility;
+}
+
+/*
+ * (and the App Library, the page after the last, left warm: arriving at the last page asks it to prewarm its content
+ * and leaving asks it not to -- -[SBRootFolderView setShouldPrewarmContent:ofNonIconPageAtIndex:] ->
+ * -[SBHLibraryViewController setShouldPrewarmContent:] -> updateIconVisibility over every pod's icons, a turn of 21 to
+ * 38 ms as a swipe to the last page settled, each time (28.11). Once warm, it stays so.)
+ */
+static void (*original_library_prewarm)(id, SEL, BOOL);
+static bool library_warm;
+
+static void
+library_prewarm(id self, SEL selector, BOOL warm)
+{
+	if (!warm && library_warm) {
+		return;
+	}
+	library_warm = library_warm || warm;
+	original_library_prewarm(self, selector, warm);
+}
+
+/*
+ * Boot-arg sb_widgets_keep=0: as it was. Otherwise a widget stack's widget kept while the stack is out of view. -[SBHWidgetStackViewController
+ * _updateWidgetViewsWithAnimationUpdateMode:] (run from _layoutWithAnimationUpdateMode:, which viewDidDisappear: and
+ * viewIsAppearing: both call) takes every widget's container controller away -- hidden, presentation mode 2,
+ * bs_removeChildViewController:, the delegate's widgetStackViewController:didRemoveViewController: (the multiplexing
+ * manager discards it) -- when the stack has disappeared (_appearState 0) and does not force itself visible; the next
+ * appearance makes it anew (_createViewControllerForWidgetIfNecessary:usingIconImageInfo: -> controller, host, scene):
+ * the turns of 344 to 403 ms as a swipe headed for the first page (runs 231008, 232927). With forcesVisible answered YES
+ * the controller stays; out of view it is still hidden and paused, since the presentation mode, the pause and the
+ * content visibility come from the stack's own state, not from forcesVisible (_updatePresentationModeForWidgetView
+ * Controllers, _updatePauseReasonForWidgetViewControllers, _updateVisiblySettledForWidgetViewControllers). Widgets
+ * of a stack other than its current one and its neighbours go as before.
+ */
+static BOOL
+widget_stack_forces_visible(__unused id self, __unused SEL selector)
+{
+	return YES;
+}
+
+static void
+widgets_keep(const char *arguments)
+{
+	Method m = class_getInstanceMethod(objc_getClass("SBHWidgetStackViewController"), sel_registerName("forcesVisible"));
+
+	if (boot_arg(arguments, "sb_widgets_keep=0")) {
+		return;
+	}
+	if (m == NULL) {
+		say("hakios: widget stacks: -forcesVisible not found; their widgets go as before\n");
+		return;
+	}
+	method_setImplementation(m, (IMP)widget_stack_forces_visible);
+	say("hakios: widget stacks keep their widget out of view (sb_widgets_keep=0: as it was)\n");
+}
+
+static void
+home_screen_pages(void)
+{
+	char arguments[1024] = "";
+	size_t size = sizeof(arguments) - 1;
+	Class folder = objc_getClass("SBFolderView"), list = objc_getClass("SBIconListView"), index_set = objc_getClass("NSIndexSet");
+	Method cells = list ? class_getInstanceMethod(list, sel_registerName("setCellVisibility:visibleGridCellIndexes:prefetchedGridCellIndexes:")) : NULL;
+	Method idle = folder ? class_getInstanceMethod(folder, sel_registerName("_updateCycleIdleUntil:")) : NULL;
+	Method update = folder ? class_getClassMethod(folder,
+	    sel_registerName("updateVisibleCellsPrefetchingNextIconIfPossible:defaultContentVisibility:prefetchingContext:")) : NULL;
+	Method list_visibility = list ? class_getInstanceMethod(list, sel_registerName("setContentVisibility:")) : NULL;
+	Method icon_visibility;
+
+	root_folder_view = objc_getClass("SBRootFolderView");
+	icon_view_class = objc_getClass("SBIconView");
+	icon_location = sel_registerName("iconLocation");
+	icon_visibility = icon_view_class ? class_getInstanceMethod(icon_view_class, sel_registerName("setContentVisibility:")) : NULL;
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 && boot_arg(arguments, "sb_pages=0")) {
+		say("hakios: the home screen's pages: as they were (sb_pages=0)\n");
+		return;
+	}
+	if (cells == NULL || idle == NULL || update == NULL || list_visibility == NULL || icon_visibility == NULL || index_set == NULL ||
+	    root_folder_view == NULL || !class_respondsToSelector(list, icon_location)) {
+		say("hakios: the home screen's pages: as they were (methods not found)\n");
+		return;
+	}
+	rebuild_log_start(arguments);
+	today_keep_start(arguments);
+	widgets_keep(arguments);
+	view_location = sel_registerName("location");
+	if (!boot_arg(arguments, "sb_today_follow=0") && class_respondsToSelector(icon_view_class, view_location)) {
+		today_follows = true;
+		say("hakios: the Today view hidden as SpringBoard says (sb_today_follow=0: as it was)\n");
+	}
+	if (boot_arg(arguments, "sb_today_awake=1") && class_respondsToSelector(icon_view_class, view_location)) {
+		today_awake = true;
+		say("hakios: the Today view kept visible out of view while the home screen is in front (sb_today_awake=1)\n");
+	}
+	every_cell = ((id (*)(Class, SEL, index_range))objc_msgSend)(index_set, sel_registerName("indexSetWithIndexesInRange:"),
+	    (index_range){ 0, 64 });
+	CFRetain((CFTypeRef)every_cell);
+	original_set_cell_visibility = (void (*)(id, SEL, long, id, id))method_setImplementation(cells, (IMP)set_cell_visibility);
+	original_idle_until = (void (*)(id, SEL, uint64_t))method_setImplementation(idle, (IMP)idle_until);
+	original_update_visible_cells = (void (*)(id, SEL, BOOL, long, id))method_setImplementation(update, (IMP)update_visible_cells);
+	original_set_list_visibility = (void (*)(id, SEL, long))method_setImplementation(list_visibility, (IMP)set_list_visibility);
+	original_set_icon_visibility = (void (*)(id, SEL, long))method_setImplementation(icon_visibility, (IMP)set_icon_visibility);
+	{
+		Method m = class_getInstanceMethod(objc_getClass("SBHLibraryViewController"), sel_registerName("setShouldPrewarmContent:"));
+
+		if (m != NULL) {
+			original_library_prewarm = (void (*)(id, SEL, BOOL))method_setImplementation(m, (IMP)library_prewarm);
+		}
+	}
+	content_visibility = sel_registerName("contentVisibility");
+	{
+		Method m = class_getInstanceMethod(list, sel_registerName("updateIconViewVisibility"));
+
+		if (m != NULL && class_respondsToSelector(list, content_visibility)) {
+			original_update_icon_view_visibility = (void (*)(id, SEL))method_setImplementation(m, (IMP)update_icon_view_visibility);
+		}
+	}
+	custom_controller = sel_registerName("customIconImageViewController");
+	{
+		Method effective = class_getInstanceMethod(icon_view_class, sel_registerName("effectiveContentVisibility"));
+
+		if (effective != NULL && class_respondsToSelector(icon_view_class, custom_controller)) {
+			original_effective_visibility = (long (*)(id, SEL))method_setImplementation(effective, (IMP)effective_visibility);
+		}
+	}
+	say("hakios: the home screen keeps its pages' icons and their visibility through swipes (sb_pages=0: as it was)\n");
+}
+
+/*
+ * The card's clip held through the close gesture's end. When the finger lets go of an app being closed, SpringBoard
+ * lays the switcher out for the end of the close -- the card's clipping view (_SBFActualClippingView) goes to its final
+ * bounds, 414x414 of the 896 points the card is tall -- and commits that (-[SBFluidSwitcherGestureWorkspaceTransaction
+ * handleTransitionRequestForGestureComplete:fromGestureManager:] flushes; else UIKit's next update cycle does); the
+ * presentation modifiers that animate the clip there from the whole card are attached only after that commit
+ * (BSRunLoopPerformAfterCACommit), by a later update cycle. On an iPhone the clip has modifiers already, from the finger
+ * dragging the card. Here, for a close begun right after the app opened, SpringBoard's main thread is still busy with
+ * the opening (150-400 ms of processor time a transition, app-open-limits) and the drag never got its modifiers: the
+ * window server drew the card clipped to its upper 46% -- the "half" of the close animation, straight across under
+ * Bluetooth, 2-4 frames (01.12: 2 of 18 such closes, the commits logged in SpringBoard, the frames recorded). So a
+ * clip that jumps with no modifiers and no animation of its own keeps its old bounds and position on screen (an
+ * animation from the old value to the old value) until its first modifier comes, 0.6 s at most.
+ * /private/var/tmp/hakios-no-clip-hold turns it off.
+ */
+#define SB_HOLD_SECONDS 0.6
+static void (*sb_uiview_set_bounds)(id, SEL, CGRect);
+static void (*sb_uiview_set_center)(id, SEL, CGPoint);
+static void (*sb_old_add_modifier)(id, SEL, id);
+
+static bool
+sb_hold_off(void)
+{
+	static int off = -1;
+	if (off < 0) off = access("/private/var/tmp/hakios-no-clip-hold", F_OK) == 0;
+	return off;
+}
+
+static long
+sb_modifier_count(id layer)
+{
+	id mods = ((id (*)(id, SEL))objc_msgSend)(layer, sel_registerName("presentationModifiers"));
+	return mods != nil ? ((long (*)(id, SEL))objc_msgSend)(mods, sel_registerName("count")) : 0;
+}
+
+static bool sb_animated(id layer, const char *keyPath);
+
+static void
+sb_hold(id layer, const char *keyPath, const void *value, const char *type, size_t size)
+{
+	(void)size;
+	/* (a hold already there is what the screen shows: layout sets the frame several times over, the later old values
+	 * are the new ones -- replacing it held the clip at its final 414 points, the very "half") */
+	{
+		char k[48];
+		snprintf(k, sizeof(k), "hakios.hold.%s", keyPath);
+		if (sb_animated(layer, k)) return;
+	}
+	id key = ((id (*)(id, SEL, const char *))objc_msgSend)((id)objc_getClass("NSString"), sel_registerName("stringWithUTF8String:"), keyPath);
+	char holdKey[48];
+	snprintf(holdKey, sizeof(holdKey), "hakios.hold.%s", keyPath);
+	id hk = ((id (*)(id, SEL, const char *))objc_msgSend)((id)objc_getClass("NSString"), sel_registerName("stringWithUTF8String:"), holdKey);
+	id v = ((id (*)(id, SEL, const void *, const char *))objc_msgSend)((id)objc_getClass("NSValue"), sel_registerName("valueWithBytes:objCType:"), value, type);
+	id a = ((id (*)(id, SEL, id))objc_msgSend)((id)objc_getClass("CABasicAnimation"), sel_registerName("animationWithKeyPath:"), key);
+	((void (*)(id, SEL, id))objc_msgSend)(a, sel_registerName("setFromValue:"), v);
+	((void (*)(id, SEL, id))objc_msgSend)(a, sel_registerName("setToValue:"), v);
+	((void (*)(id, SEL, double))objc_msgSend)(a, sel_registerName("setDuration:"), SB_HOLD_SECONDS);
+	((void (*)(id, SEL, id, id))objc_msgSend)(layer, sel_registerName("addAnimation:forKey:"), a, hk);
+}
+
+static bool
+sb_animated(id layer, const char *keyPath)
+{
+	id key = ((id (*)(id, SEL, const char *))objc_msgSend)((id)objc_getClass("NSString"), sel_registerName("stringWithUTF8String:"), keyPath);
+	return ((id (*)(id, SEL, id))objc_msgSend)(layer, sel_registerName("animationForKey:"), key) != nil;
+}
+
+static void
+sb_clip_set_bounds(id self, SEL cmd, CGRect b)
+{
+	id layer = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("layer"));
+	CGRect old = ((CGRect (*)(id, SEL))objc_msgSend)(layer, sel_registerName("bounds"));
+	long nm = sb_modifier_count(layer);
+
+	sb_uiview_set_bounds(self, cmd, b);
+	if (sb_hold_off() || nm != 0 || old.size.height < 100 || fabs(b.size.height - old.size.height) < old.size.height * 0.2 ||
+	    sb_animated(layer, "bounds")) {
+		return;
+	}
+	sb_hold(layer, "bounds", &old, "{CGRect={CGPoint=dd}{CGSize=dd}}", sizeof(old));
+}
+
+static void
+sb_clip_set_center(id self, SEL cmd, CGPoint c)
+{
+	id layer = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("layer"));
+	CGPoint old = ((CGPoint (*)(id, SEL))objc_msgSend)(layer, sel_registerName("position"));
+	long nm = sb_modifier_count(layer);
+	bool holding = ((id (*)(id, SEL, id))objc_msgSend)(layer, sel_registerName("animationForKey:"),
+	    ((id (*)(id, SEL, const char *))objc_msgSend)((id)objc_getClass("NSString"), sel_registerName("stringWithUTF8String:"), "hakios.hold.bounds")) != nil;
+
+	sb_uiview_set_center(self, cmd, c);
+	/* (with its bounds: the position that went with them) */
+	if (sb_hold_off() || nm != 0 || !holding || sb_animated(layer, "position")) {
+		return;
+	}
+	sb_hold(layer, "position", &old, "{CGPoint=dd}", sizeof(old));
+}
+
+static void (*sb_uiview_set_frame)(id, SEL, CGRect);
+
+static void
+sb_clip_set_frame(id self, SEL cmd, CGRect f)
+{
+	id layer = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("layer"));
+	CGRect old = ((CGRect (*)(id, SEL))objc_msgSend)(layer, sel_registerName("bounds"));
+	CGPoint oldp = ((CGPoint (*)(id, SEL))objc_msgSend)(layer, sel_registerName("position"));
+	long nm = sb_modifier_count(layer);
+
+	sb_uiview_set_frame(self, cmd, f);
+	if (sb_hold_off() || nm != 0 || old.size.height < 100 || fabs(f.size.height - old.size.height) < old.size.height * 0.2 ||
+	    sb_animated(layer, "bounds")) {
+		return;
+	}
+	sb_hold(layer, "bounds", &old, "{CGRect={CGPoint=dd}{CGSize=dd}}", sizeof(old));
+	if (!sb_animated(layer, "position")) sb_hold(layer, "position", &oldp, "{CGPoint=dd}", sizeof(oldp));
+}
+
+static void
+sb_add_modifier(id self, SEL cmd, id modifier)
+{
+	sb_old_add_modifier(self, cmd, modifier);
+	for (int k = 0; k < 2; k++) {
+		id hk = ((id (*)(id, SEL, const char *))objc_msgSend)((id)objc_getClass("NSString"), sel_registerName("stringWithUTF8String:"),
+		    k == 0 ? "hakios.hold.bounds" : "hakios.hold.position");
+		if (((id (*)(id, SEL, id))objc_msgSend)(self, sel_registerName("animationForKey:"), hk) != nil) {
+			((void (*)(id, SEL, id))objc_msgSend)(self, sel_registerName("removeAnimationForKey:"), hk);
+		}
+	}
+}
+
+static void
+sb_clip_hold_install(void)
+{
+	Class clip = objc_getClass("_SBFActualClippingView"), view = objc_getClass("UIView"), layer = objc_getClass("CALayer");
+	Method b = class_getInstanceMethod(view, sel_registerName("setBounds:")), c = class_getInstanceMethod(view, sel_registerName("setCenter:"));
+	Method fr = class_getInstanceMethod(view, sel_registerName("setFrame:"));
+	Method m = class_getInstanceMethod(layer, sel_registerName("addPresentationModifier:"));
+
+	if (clip == Nil || b == NULL || c == NULL || m == NULL) {
+		say("hakios: SpringBoard: the card's clip hold: %s\n", clip == Nil ? "no _SBFActualClippingView" : "a method is missing");
+		return;
+	}
+	sb_uiview_set_bounds = (void (*)(id, SEL, CGRect))method_getImplementation(b);
+	sb_uiview_set_center = (void (*)(id, SEL, CGPoint))method_getImplementation(c);
+	/* (the clipping view's own setBounds:/setCenter:, calling UIView's: no other view pays for it) */
+	class_addMethod(clip, sel_registerName("setBounds:"), (IMP)sb_clip_set_bounds, method_getTypeEncoding(b));
+	class_addMethod(clip, sel_registerName("setCenter:"), (IMP)sb_clip_set_center, method_getTypeEncoding(c));
+	if (fr != NULL) {
+		sb_uiview_set_frame = (void (*)(id, SEL, CGRect))method_getImplementation(fr);
+		class_addMethod(clip, sel_registerName("setFrame:"), (IMP)sb_clip_set_frame, method_getTypeEncoding(fr));
+	}
+	sb_old_add_modifier = (void (*)(id, SEL, id))method_getImplementation(m);
+	method_setImplementation(m, (IMP)sb_add_modifier);
+}
+
 __attribute__((constructor))
 static void
 hakios_springboard_init(void)
@@ -1395,6 +2674,19 @@ hakios_springboard_init(void)
 		});
 		return;
 	}
+	{
+		char args[1024] = "";
+		size_t size = sizeof(args) - 1;
+		const char *arg;
+
+		sysctlbyname("kern.bootargs", args, &size, NULL, 0);
+		flashlight_none_guard();
+		arg = strstr(args, "sb_flashlight=0");
+		if (arg == NULL || (arg != args && arg[-1] != ' ')) {
+			torch_take_avflashlight(args);
+		}
+		save_before_exit(args);
+	}
 	/*
 	 * The tweaks of the package manager's prefix, if one is installed: ElleKit's loader
 	 * (/var/jb/usr/lib/TweakLoader.dylib) reads /var/jb/usr/lib/TweakInject and opens the tweaks
@@ -1405,6 +2697,8 @@ hakios_springboard_init(void)
 	load_tweaks();
 	/* (the rates SpringBoard's display links and animations ask the window server for: dl_max, anim_max) */
 	display_link_rates();
+	focus_updates_off();
+	home_screen_pages();
 	/*
 	 * Everything the Metal driver says, it says with printf, and SpringBoard's standard output
 	 * goes nowhere -- so inside this process every refusal our driver prints has been invisible.
@@ -1425,6 +2719,7 @@ hakios_springboard_init(void)
 	 */
 	setvbuf(stdout, NULL, _IONBF, 0);
 	slide = (uintptr_t)_dyld_get_shared_cache_range(&length) - CACHE_BASE;
+	coremotion_orientation_fix(slide, say);
 	activation = replace_method("SBLockdownManager", "_setupActivationState", 0x1c4bc8dfcUL, (IMP)setup_activation_state,
 	    NULL);
 	_dyld_register_func_for_add_image(image_added);         /* Siri's orb, whose framework comes late */
@@ -1460,6 +2755,7 @@ hakios_springboard_init(void)
 	    (IMP *)&original_ring_charging_level);
 	battery_lvl = (IMP)original_battery_level;
 	battery_st  = (IMP)original_battery_state;
+	sb_clip_hold_install();
 	say("hakios: SpringBoard: activation %s, setup assistant %s, application snapshots %s, the side button's long press %s, "
 	    "battery level %s, battery state %s, poster switcher %s\n",
 	    activation ? "answered here" : "NOT replaced", original_set_setup_required_reason ? "refused" : "NOT replaced",
@@ -1507,12 +2803,21 @@ hakios_springboard_init(void)
 			}
 		}
 		say("hakios: battery: SOC=%d%% battery=%d charger=%d charging=%d\n",
-	    sysctl_int("kern.redwood.battery_soc"), sysctl_int("kern.redwood.battery_present"),
-	    sysctl_int("kern.redwood.battery_charger_present"), sysctl_int("kern.redwood.battery_charging"));
+	    sysctl_int("kern.hakios.battery_soc"), sysctl_int("kern.hakios.battery_present"),
+	    sysctl_int("kern.hakios.battery_charger_present"), sysctl_int("kern.hakios.battery_charging"));
 		battery_post_notifications();
 	});
 	notify_register_dispatch("com.hakios.unlock", &token, dispatch_get_main_queue(), ^(__unused int t) {
 		unlock();
+	});
+	/* com.hakios.open.settings (rwtouch notify ...): Settings opened, for job lists that look at an app without a finger */
+	notify_register_dispatch("com.hakios.open.settings", &token, dispatch_get_main_queue(), ^(__unused int t) {
+		Class workspace = objc_getClass("LSApplicationWorkspace");
+		id ws = workspace != NULL ? ((id (*)(id, SEL))objc_msgSend)((id)workspace, sel_registerName("defaultWorkspace")) : nil;
+		bool opened = ws != nil && ((bool (*)(id, SEL, id))objc_msgSend)(ws, sel_registerName("openApplicationWithBundleID:"),
+		    (id)CFSTR("com.apple.Preferences"));
+
+		say("hakios: open.settings: %s\n", opened ? "Settings opened" : "Settings NOT opened");
 	});
 	notify_register_dispatch("com.hakios.layers", &token, dispatch_get_main_queue(), ^(__unused int t) {
 		layers();
@@ -1520,6 +2825,26 @@ hakios_springboard_init(void)
 	notify_register_dispatch("com.hakios.switcher", &token, dispatch_get_main_queue(), ^(__unused int t) {
 		switcher();
 	});
+	{
+		char args[1024] = "";
+		size_t size = sizeof(args) - 1;
+		const char *arg;
+		__block bool fix = true;
+
+		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && (arg = strstr(args, "sb_flashlight=0")) != NULL &&
+		    (arg == args || arg[-1] == ' ')) {
+			fix = false;
+		}
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+			flashlight_check("20 s", fix);
+		});
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+			flashlight_check("60 s", fix);
+		});
+		notify_register_dispatch("com.hakios.flashlight", &token, dispatch_get_main_queue(), ^(__unused int t) {
+			flashlight_check("asked", fix);
+		});
+	}
 	/*
 	 * Belt-and-suspenders unlock. The user can always swipe up to open the home screen -- that
 	 * works fine when the touch driver is doing its job. But if touch is still probing, has

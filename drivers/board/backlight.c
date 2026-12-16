@@ -59,6 +59,7 @@
  * then the boot-args above do the same, and a board not described at all gets backend soft.
  */
 #include <kern/clock.h>
+#include <kern/startup.h>
 #include <kern/locks.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
@@ -78,8 +79,8 @@
 
 /* ---- what differs between devices ----------------------------------------------------------------- */
 
-enum bl_backend { BL_NONE, BL_DCS, BL_SOFT };
-static const char *const bl_backend_names[] = { "none", "dcs", "soft" };
+enum bl_backend { BL_NONE, BL_DCS, BL_SOFT, BL_WLED };
+static const char *const bl_backend_names[] = { "none", "dcs", "soft", "wled" };
 
 /*
  * What is used: the board's values (board/board.h: arch/arm64/boot/dts/NAME/board.dts backlight { }, and its SoC's
@@ -92,6 +93,7 @@ struct bl_profile {
 	uint32_t dsi;                   /* the DSI controller's registers (dt: mdss_dsi0 "dsi_ctrl") */
 	uint32_t raw_min, raw_max;      /* the panel's numbers: qcom,mdss-dsi-bl-min-level, -max-level (without HBM) */
 	uint32_t raw_restore;           /* what the panel is left at for the loader (qcom,mdss-brightness-init-level) */
+	uint32_t als_gain;              /* percent a light sensor's lux is taken at (board: backlight { als-gain }); 0: 100 */
 	uint8_t bytes;                  /* 0x51 takes 1 or 2 bytes */
 	bool little_endian;             /* (2 bytes) least significant first: no qcom,mdss-dsi-bl-inverted-dbv */
 	bool video_mode;                /* a video-mode panel: commands go between frames */
@@ -132,6 +134,7 @@ bl_choose(void)
 		profile.raw_min = board->backlight.raw_min;
 		profile.raw_max = board->backlight.raw_max;
 		profile.raw_restore = board->backlight.raw_restore;
+		profile.als_gain = board->backlight.als_gain;
 		profile.bytes = board->backlight.bytes;
 		profile.little_endian = board->backlight.lsb_first != 0;
 		profile.video_mode = board->backlight.video_mode != 0;
@@ -146,7 +149,8 @@ bl_choose(void)
 	}
 	mode = mode > 2 ? 2 : mode;
 	if (PE_parse_boot_argn("bl_backend", backend, sizeof(backend))) {
-		profile.backend = strcmp(backend, "dcs") == 0 ? BL_DCS : strcmp(backend, "soft") == 0 ? BL_SOFT : BL_NONE;
+		profile.backend = strcmp(backend, "dcs") == 0 ? BL_DCS : strcmp(backend, "soft") == 0 ? BL_SOFT :
+		    strcmp(backend, "wled") == 0 ? BL_WLED : BL_NONE;
 	}
 	if (PE_parse_boot_argn("bl_dsi", &value, sizeof(value))) {
 		profile.dsi = value;
@@ -362,13 +366,16 @@ int_clear(uint32_t bits)
  * to take that for what was found and put it back so.
  */
 static bool found_known, found_cmd_mode;
+/* boot-arg bl_log=1: each brightness sent said, the first 40 (whether the slider reaches the panel at all) */
+static TUNABLE(uint32_t, bl_log, "bl_log", 0);
+static uint32_t bl_logged;
 static uint32_t found_dma_control;
 
+/* one command (`what` and `value` for the log) through the FIFO: false when it was not sent */
 static bool
-dcs_send(uint32_t raw)
+dcs_words(const uint32_t *words, unsigned n, uint32_t length, const char *what, uint32_t value)
 {
-	uint32_t words[4], length = 0, control, dma_control;
-	unsigned n = bl_dcs_brightness_words(raw, profile.bytes, profile.little_endian, 0, words, &length);
+	uint32_t control, dma_control;
 	bool sent, error;
 	uint64_t began = now_us();
 
@@ -435,18 +442,349 @@ dcs_send(uint32_t raw)
 	if (!sent) {
 		/* (one may be lost to a moment's trouble; more in a row and the controller is not listening) */
 		broken = broken || ++unsent >= DCS_UNSENT_MAX;
-		say("backlight: dcs: brightness %u NOT SENT in 20 ms (int %#x, status %#x)%s\n", raw, rd(dsi + DSI_INT_CTRL),
+		say("backlight: dcs: %s %#x NOT SENT in 20 ms (int %#x, status %#x)%s\n", what, value, rd(dsi + DSI_INT_CTRL),
 		    rd(dsi + DSI_STATUS), broken ? ": no more commands this run" : "");
 		return false;
 	}
 	unsent = 0;
+	if (bl_log && bl_logged < 40) {
+		bl_logged++;
+		say("backlight: dcs: %s %#x sent (%llu us, words %#x %#x, status was %#x)\n", what, value,
+		    (unsigned long long)(now_us() - began), words[0], words[1], rd(dsi + DSI_STATUS));
+	}
 	/* said once, not again for every command after it while the controller keeps saying it */
 	error = (rd(dsi + DSI_INT_CTRL) & INT_ERROR) != 0;
 	if (error && !error_said) {
-		say("backlight: dcs: the controller reports an error after brightness %u (int %#x)\n", raw, rd(dsi + DSI_INT_CTRL));
+		say("backlight: dcs: the controller reports an error after %s %#x (int %#x)\n", what, value, rd(dsi + DSI_INT_CTRL));
 	}
 	error_said = error;
 	(void)began;
+	return true;
+}
+
+static bool
+dcs_send(uint32_t raw)
+{
+	uint32_t words[4], length = 0;
+	unsigned n = bl_dcs_brightness_words(raw, profile.bytes, profile.little_endian, 0, words, &length);
+
+	return dcs_words(words, n, length, "brightness", raw);
+}
+
+/*
+ * A DCS command without parameters (display off 0x28, enter sleep 0x10, exit sleep 0x11, display on 0x29) as a long write
+ * of one byte: the Pixel 4a's panel acknowledged the short form of these and did not act on it (the 16.5 port's
+ * measurements, 2026-11-19).
+ */
+static bool
+dcs_command(uint8_t command)
+{
+	uint32_t words[2] = {
+		1u | (uint32_t)DSI_DT_DCS_LONG_WRITE << 16 | (uint32_t)(DSI_CMD_LAST | DSI_CMD_LONG) << 24,
+		0xffffff00u | command,
+	};
+
+	return dcs_words(words, 2, 8, "command", command);
+}
+
+/*
+ * ---- backend wled: a Qualcomm PMIC's WLED of the fifth generation (bl_backend=wled) -------------------------------
+ *
+ * miatoll's LCD (ft8756 huaxing, video mode) is lit by the PM6150L's WLED (SPMI slave 5: 0xd800 its control, 0xd900 its
+ * current sinks; MiCode curtana drivers/video/backlight/qcom-spmi-wled.c). Ported from the 16.5 port's
+ * hakios.miatoll_backlight.c, which drove it there through the run: the firmware leaves the WLED running, set up as
+ * Android sets it up, and none of that is touched. Brightness is the active modulator's 12-bit level (0x53/0x54 for A,
+ * 0x63/0x64 for B) followed by its bit in the sync register (0x65) set and cleared again -- the rising edge is what
+ * hands the level over (setting it alone latched one level and no other). Those three registers of the sink block are
+ * the only ones written; the level registers are read back after every write, and any surprise ends the writing for
+ * the run.
+ */
+#define WLED_SINK_ID            0x5d9   /* slave 5, peripheral 0xd9 */
+#define WLED_RAW_MIN            48      /* about 1 %: the lowest of the slider, still readable */
+#define WLED_RAW_MAX            4095    /* the panel's qcom,mdss-dsi-bl-max-level */
+#define WLED_SYNC               0x65
+#define WLED_CTRL_ID            0x5d8   /* slave 5, peripheral 0xd8: the WLED's control block */
+#define WLED_CTRL_MOD_EN        0x46    /* bit 7: the whole module on (Linux qcom-wled.c, wled_module_enable()) */
+#define WLED_CTRL_MOD_EN_BIT    0x80
+
+#include <sys/board/input.h>        /* hakios_spmi_lock() */
+#include "spmi.h"
+
+static struct hakios_spmi wled_arb;
+static uint32_t wled_channel;
+static vm_offset_t wled_observer, wled_write;
+static uint8_t wled_lsb, wled_msb, wled_sync_bit;
+static uint32_t wled_found;             /* the level the firmware left: put back at the run's end */
+static bool wled_unlocked;              /* the run's end: the other cores are stopped, perhaps holding the bus */
+/*
+ * Level 0 alone leaves the LEDs glowing (09.12: the display off, level 0 read back, the modulator and the strings still on,
+ * the panel's light seen through the black). Linux's driver turns the whole module off at brightness 0 and on again
+ * before any other: so here, through the control block's 0x46 bit 7 and nothing else of that block.
+ */
+static uint32_t wled_ctrl_channel;
+static vm_offset_t wled_ctrl_observer, wled_ctrl_write;
+static bool wled_module_off;
+
+static void
+wled_lock(void)
+{
+	if (!wled_unlocked) {
+		hakios_spmi_lock();
+	}
+}
+
+static void
+wled_unlock(void)
+{
+	if (!wled_unlocked) {
+		hakios_spmi_unlock();
+	}
+}
+
+static const char *
+wled_get(uint8_t reg, uint8_t *bytes, uint32_t count)
+{
+	const char *problem = "no channel";
+
+	for (int tries = 0; wled_observer != 0 && tries < 3; tries++) {
+		wled_lock();
+		problem = hakios_spmi_read(wled_observer, reg, bytes, count);
+		wled_unlock();
+		if (problem == NULL || strcmp(problem, SPMI_SAYS_DROPPED) != 0) {
+			break;
+		}
+	}
+	return problem;
+}
+
+static bool
+wled_put(uint8_t reg, uint8_t value)
+{
+	const char *problem = NULL;
+	uint8_t back = 0xff;
+
+	if (broken || wled_write == 0 || wled_lsb == 0 || (reg != wled_lsb && reg != wled_msb && reg != WLED_SYNC)) {
+		say("backlight: wled: a write of %#04x that may not be made: no more writing this run\n", reg);
+		broken = true;
+		return false;
+	}
+	if (SPMI_ID_OF(hakios_spmi_channel_map(&wled_arb, wled_channel)) != WLED_SINK_ID) {
+		say("backlight: wled: the arbiter's channel is no longer the WLED sinks': no more writing this run\n");
+		broken = true;
+		return false;
+	}
+	for (int tries = 0; tries < 3; tries++) {
+		wled_lock();
+		problem = hakios_spmi_write(wled_write, reg, value);
+		wled_unlock();
+		if (problem == NULL || strcmp(problem, SPMI_SAYS_DROPPED) != 0) {
+			break;
+		}
+	}
+	if (problem != NULL) {
+		say("backlight: wled: %#04x <- %#04x: %s: no more writing this run\n", reg, value, problem);
+		broken = true;
+		return false;
+	}
+	if (reg != WLED_SYNC) {
+		/*
+		 * Read back: a wrong answer looked at twice more (1 ms apart), then the same register written once more and read
+		 * again, before the run gives up writing. Once was "no more writing" at the first wrong read: twice in 329 runs
+		 * (2026-12-09 22:14, 2026-12-12 01:31) it read 0000 -- next to a dropped transfer of the power button's on the
+		 * same bus -- and with the writing stopped the LEDs stayed lit after the lock for the rest of the run.
+		 */
+		int tries = 0;
+		bool ok = false;
+
+		for (; tries < 4 && !ok; tries++) {
+			if (tries > 0) {
+				delay(1000);
+			}
+			if (tries == 3) {
+				wled_lock();
+				problem = hakios_spmi_write(wled_write, reg, value);
+				wled_unlock();
+				if (problem != NULL) {
+					break;
+				}
+			}
+			ok = wled_get(reg, &back, 1) == NULL && back == value;
+		}
+		if (!ok) {
+			say("backlight: wled: %#04x <- %#04x, but it reads %#04x (read 3 times, written again): no more writing this "
+			    "run\n", reg, value, back);
+			broken = true;
+			return false;
+		}
+		if (tries > 1) {
+			say("backlight: wled: %#04x <- %#04x read back wrong at first; right on try %d (%s)\n", reg, value, tries,
+			    tries == 4 ? "after writing it again" : "read again only");
+		}
+	}
+	return true;
+}
+
+/* a level (0 to 4095) to the modulator: the two level registers, then the sync bit's rising edge */
+static bool
+wled_send(uint32_t raw)
+{
+	uint8_t sync = 0;
+
+	raw = raw > WLED_RAW_MAX ? WLED_RAW_MAX : raw;
+	if (!wled_put(wled_lsb, (uint8_t)(raw & 0xff)) || !wled_put(wled_msb, (uint8_t)(raw >> 8))) {
+		return false;
+	}
+	if (wled_get(WLED_SYNC, &sync, 1) != NULL) {
+		say("backlight: wled: the sync register cannot be read: no more writing this run\n");
+		broken = true;
+		return false;
+	}
+	sync &= (uint8_t)~0x03;
+	if (!wled_put(WLED_SYNC, sync) || !wled_put(WLED_SYNC, (uint8_t)(sync | wled_sync_bit)) || !wled_put(WLED_SYNC, sync)) {
+		return false;
+	}
+	if (bl_log && bl_logged < 40) {
+		bl_logged++;
+		say("backlight: wled: level %u sent\n", raw);
+	}
+	return true;
+}
+
+/* the module on or off: 0x46 of the control block, bit 7 alone changed, read back */
+static bool
+wled_module(bool on)
+{
+	const char *problem;
+	uint8_t value = 0, back = 0;
+
+	if (wled_ctrl_write == 0) {
+		return true;                    /* (no control channel to write: level 0 is all there is) */
+	}
+	if (broken || SPMI_ID_OF(hakios_spmi_channel_map(&wled_arb, wled_ctrl_channel)) != WLED_CTRL_ID) {
+		broken = true;
+		return false;
+	}
+	wled_lock();
+	problem = hakios_spmi_read(wled_ctrl_observer, WLED_CTRL_MOD_EN, &value, 1);
+	if (problem == NULL) {
+		value = on ? (uint8_t)(value | WLED_CTRL_MOD_EN_BIT) : (uint8_t)(value & ~WLED_CTRL_MOD_EN_BIT);
+		problem = hakios_spmi_write(wled_ctrl_write, WLED_CTRL_MOD_EN, value);
+	}
+	if (problem == NULL) {
+		problem = hakios_spmi_read(wled_ctrl_observer, WLED_CTRL_MOD_EN, &back, 1);
+	}
+	wled_unlock();
+	if (problem != NULL || back != value) {
+		say("backlight: wled: the module %s: %s (wrote %#04x, reads %#04x): no more writing this run\n", on ? "on" : "off",
+		    problem != NULL ? problem : "not as written", value, back);
+		broken = true;
+		return false;
+	}
+	wled_module_off = !on;
+	return true;
+}
+
+/* what the WLED reads now (the display off and on again): the level, the modulator's enable, the sync register, the strings */
+static void
+wled_report(const char *when)
+{
+	uint8_t level[2] = { 0 }, enable = 0, sync = 0, strings = 0, module = 0xff;
+
+	if (wled_get(wled_lsb, level, 2) != NULL || wled_get((uint8_t)(wled_lsb - 3), &enable, 1) != NULL ||
+	    wled_get(WLED_SYNC, &sync, 1) != NULL || wled_get(0x46, &strings, 1) != NULL) {
+		say("backlight: wled: %s: the sinks cannot be read\n", when);
+		return;
+	}
+	if (wled_ctrl_observer != 0) {
+		wled_lock();
+		(void)hakios_spmi_read(wled_ctrl_observer, WLED_CTRL_MOD_EN, &module, 1);
+		wled_unlock();
+	}
+	say("backlight: wled: %s: level %u, modulator enable %#x, sync %#x, strings %#x, module %#x\n", when,
+	    level[0] | (level[1] & 0x0f) << 8, enable, sync, strings, module);
+}
+
+static bool
+wled_start(void)
+{
+	uint8_t en_a = 0, en_b = 0, wid_a = 0, wid_b = 0, a[2] = { 0 }, b[2] = { 0 }, type[2] = { 0 }, strings = 0;
+	bool found = false;
+	uint32_t owner = 0;
+
+	if (!hakios_spmi_map(&wled_arb)) {
+		say("backlight: wled: no PMIC arbiter of version 5 to 8 in the SoC file: nothing done\n");
+		return false;
+	}
+	for (uint32_t n = 0; n < wled_arb.channels; n++) {
+		if (SPMI_ID_OF(hakios_spmi_channel_map(&wled_arb, n)) != WLED_SINK_ID) {
+			continue;
+		}
+		owner = hakios_spmi_channel_owner(&wled_arb, n);
+		if (!found || owner == wled_arb.system) {
+			found = true;
+			wled_channel = n;
+		}
+		if (owner == wled_arb.system) {
+			break;
+		}
+	}
+	if (!found) {
+		say("backlight: wled: no channel of the arbiter is the WLED sinks' (%#x): nothing done\n", WLED_SINK_ID);
+		return false;
+	}
+	owner = hakios_spmi_channel_owner(&wled_arb, wled_channel);
+	wled_observer = hakios_spmi_observer(&wled_arb, wled_channel);
+	if (wled_get(0x04, type, 2) != NULL || wled_get(0x50, &en_a, 1) != NULL || wled_get(0x60, &en_b, 1) != NULL ||
+	    wled_get(0x52, &wid_a, 1) != NULL || wled_get(0x62, &wid_b, 1) != NULL || wled_get(0x53, a, 2) != NULL ||
+	    wled_get(0x63, b, 2) != NULL || wled_get(0x46, &strings, 1) != NULL) {
+		say("backlight: wled: the sinks cannot be read: nothing done\n");
+		return false;
+	}
+	say("backlight: wled: sinks on channel %u (written by system %u, we are %u): type %#x subtype %#x, strings on %#x; "
+	    "modulator A %s (%s) at %u, B %s (%s) at %u\n", wled_channel, owner, wled_arb.system, type[0], type[1], strings,
+	    (en_a & 0x80) ? "on" : "off", wid_a ? "15 bits" : "12 bits", a[0] | (a[1] & 0x7f) << 8,
+	    (en_b & 0x80) ? "on" : "off", wid_b ? "15 bits" : "12 bits", b[0] | (b[1] & 0x7f) << 8);
+	if ((en_a & 0x80) && wid_a == 0) {
+		wled_lsb = 0x53, wled_msb = 0x54, wled_sync_bit = 0x01, wled_found = a[0] | (a[1] & 0x0f) << 8;
+	} else if ((en_b & 0x80) && wid_b == 0) {
+		wled_lsb = 0x63, wled_msb = 0x64, wled_sync_bit = 0x02, wled_found = b[0] | (b[1] & 0x0f) << 8;
+	} else {
+		say("backlight: wled: no modulator on at 12 bits, as Android's driver leaves it: nothing written\n");
+		return false;
+	}
+	if (mode < 2) {
+		return false;
+	}
+	if (owner != wled_arb.system) {
+		say("backlight: wled: the sinks' channel is not ours to write through: nothing written\n");
+		return false;
+	}
+	wled_write = hakios_spmi_map_write(&wled_arb, wled_channel);
+	if (wled_write == 0) {
+		say("backlight: wled: the SoC file has no write channels of the arbiter: nothing written\n");
+		return false;
+	}
+	for (uint32_t n = 0; n < wled_arb.channels; n++) {
+		if (SPMI_ID_OF(hakios_spmi_channel_map(&wled_arb, n)) == WLED_CTRL_ID &&
+		    hakios_spmi_channel_owner(&wled_arb, n) == wled_arb.system) {
+			wled_ctrl_channel = n;
+			wled_ctrl_observer = hakios_spmi_observer(&wled_arb, n);
+			wled_ctrl_write = hakios_spmi_map_write(&wled_arb, n);
+			break;
+		}
+	}
+	if (wled_ctrl_write == 0) {
+		say("backlight: wled: no control channel of ours: the display off is level 0 alone\n");
+	} else {
+		uint8_t module = 0;
+
+		wled_lock();
+		(void)hakios_spmi_read(wled_ctrl_observer, WLED_CTRL_MOD_EN, &module, 1);
+		wled_unlock();
+		say("backlight: wled: control block on channel %u, module enable %#x\n", wled_ctrl_channel, module);
+	}
+	shown_raw = wled_found;
+	say("backlight: wled: the level is ours: %u now, %u to %u\n", wled_found, WLED_RAW_MIN, WLED_RAW_MAX);
 	return true;
 }
 
@@ -470,6 +808,21 @@ apply(uint32_t level)
 		shown_raw = raw;
 		break;
 	}
+	case BL_WLED: {
+		uint32_t raw = bl_level_to_raw(level, WLED_RAW_MIN, WLED_RAW_MAX);
+
+		if (raw == shown_raw && !wled_module_off) {
+			break;
+		}
+		if (broken || !wled_send(raw)) {
+			return false;
+		}
+		shown_raw = raw;
+		if (wled_module_off && raw != 0 && !wled_module(true)) {
+			return false;
+		}
+		break;
+	}
 	case BL_SOFT: {
 		uint32_t dim = bl_level_to_dim(level, soft_floor);
 
@@ -488,8 +841,147 @@ apply(uint32_t level)
 }
 
 /*
+ * The panel asleep while the display is off (boot-arg panel_sleep=1; a command-mode panel whose frames board/cmdpanel.c
+ * keeps coming): the display engine's autorefresh stopped, then display off and enter sleep; awake again with exit sleep,
+ * the panel's 120 ms, display on and the autorefresh. Dark at brightness 0 alone, the panel stays powered and the engine
+ * reads the whole framebuffer from memory at every refresh (DDR was the SoC's hottest sensor, 59 C, on a locked phone
+ * drawing 600 mA, 2 December 2026); the 16.5 port measured 100-150 mA less with the panel asleep.
+ */
+void hakios_rpmh_ddr_screen(bool on);
+static TUNABLE(uint32_t, panel_sleep, "panel_sleep", 0);
+static bool panel_asleep;
+extern bool hakios_cmdpanel_autorefresh(bool on);
+
+/*
+ * A video-mode panel asleep while the display is off (boot-arg panel_sleep=1 with the WLED backend; miatoll's ft8756,
+ * bl_dsi= its DSI controller): display off and enter sleep between two frames, then the interface's timing engine
+ * stopped (Linux's order for a video panel: dsi_panel_disable(), then the timing engine off). Dark at the WLED alone the
+ * panel stays powered and the engine reads the whole framebuffer from memory at every refresh (a locked phone drew
+ * ~300 mA, 10 December 2026). Woken again: the engine on, exit sleep, the panel's 120 ms, display on.
+ */
+static vm_offset_t video_intf;          /* the interface's page */
+static uint32_t video_intf_at;          /* INTF_TIMING_ENGINE_EN's offset in it */
+static bool video_sleep_failed;         /* tried and went wrong: not tried again this run */
+
+static bool
+video_panel_to_sleep(void)
+{
+	const struct hakios_board *board = hakios_board();
+	uint32_t control;
+	bool off, in, was_broken = broken;
+
+	if (video_sleep_failed || profile.dsi == 0 || profile.gcc == 0 || profile.dispcc == 0 || board == NULL ||
+	    board->display.intf == 0) {
+		return false;
+	}
+	if (dsi == 0) {
+		gcc = ml_io_map(profile.gcc, 0x80000);
+		dispcc = ml_io_map(profile.dispcc, 0x4000);
+		dsi = ml_io_map(profile.dsi, DSI_SIZE);
+		video_intf = ml_io_map(board->display.intf & ~0xfffu, 0x1000);
+		video_intf_at = board->display.intf & 0xfffu;
+	}
+	if (video_intf == 0 || !dsi_reachable(true)) {
+		video_sleep_failed = true;
+		say("backlight: panel sleep: the display block is not reachable: only dark\n");
+		return false;
+	}
+	control = rd(dsi + DSI_CTRL);
+	if (!(control & DSI_CTRL_ENABLE) || !(control & DSI_CTRL_VIDEO_MODE) || !(rd(video_intf + video_intf_at) & 1)) {
+		video_sleep_failed = true;
+		say("backlight: panel sleep: not a running video panel (DSI ctrl %#x, timing engine %#x): only dark\n", control,
+		    rd(video_intf + video_intf_at));
+		return false;
+	}
+	profile.video_mode = true;              /* (commands go between frames) */
+	off = dcs_command(0x28);
+	delay(20000);
+	in = off && dcs_command(0x10);
+	broken = was_broken;                    /* (the WLED's own sends are not stopped by the DSI's trouble) */
+	if (!off || !in) {
+		video_sleep_failed = true;
+		say("backlight: panel sleep: display off %s, enter sleep %s: the panel left on\n", off ? "sent" : "NOT sent",
+		    in ? "sent" : "NOT sent");
+		if (off) {
+			(void)dcs_command(0x29);
+			broken = was_broken;
+		}
+		return false;
+	}
+	delay(20000);
+	wr(video_intf + video_intf_at, 0);      /* the timing engine stopped: no more reads of the framebuffer */
+	delay(20000);
+	panel_asleep = true;
+	say("backlight: panel sleep: the panel asleep, the timing engine stopped\n");
+	return true;
+}
+
+static void
+video_panel_wake(void)
+{
+	bool out, on, was_broken = broken;
+
+	wr(video_intf + video_intf_at, 1);      /* the timing engine on again: frames, and the blanking commands go in */
+	delay(40000);
+	out = dcs_command(0x11);
+	delay(120000);                          /* the panel's own time to wake */
+	on = dcs_command(0x29);
+	broken = was_broken;
+	panel_asleep = false;
+	say("backlight: panel sleep: the panel awake (exit sleep %s, display on %s)\n", out ? "sent" : "NOT sent",
+	    on ? "sent" : "NOT sent");
+}
+
+static bool
+panel_to_sleep(void)
+{
+	bool off;
+
+	/* (the display block's registers are behind the same clocks as the controller's) */
+	if (!dsi_reachable(true) || !hakios_cmdpanel_autorefresh(false)) {
+		return false;                   /* not a panel whose frames are ours to stop */
+	}
+	delay(20000);                           /* a frame on its way finishes */
+	off = dcs_command(0x28);
+	if (off) {
+		delay(20000);
+		(void)dcs_command(0x10);
+	}
+	if (!off) {
+		(void)hakios_cmdpanel_autorefresh(true);
+		say("backlight: the panel did not take display off: only dark\n");
+		return false;
+	}
+	panel_asleep = true;
+	shown_raw = 0;                          /* the brightness sent again once it is awake */
+	return true;
+}
+
+static void
+panel_wake(void)
+{
+	bool out, on;
+
+	if (profile.backend == BL_WLED) {
+		video_panel_wake();
+		return;
+	}
+
+	out = dcs_command(0x11);
+	delay(120000);                          /* the panel's own time to wake */
+	on = dcs_command(0x29);
+	if (dsi_reachable(true)) {
+		(void)hakios_cmdpanel_autorefresh(true);
+	}
+	panel_asleep = false;
+	if (!out || !on) {
+		say("backlight: the panel woke with exit sleep %s, display on %s\n", out ? "sent" : "NOT sent", on ? "sent" : "NOT sent");
+	}
+}
+
+/*
  * The display off: the panel dark (a DSI panel at brightness 0: black, and back at once; the software light:
- * every pixel black). Not the panel's display-off command, which would need its power-on sequence again.
+ * every pixel black), or with panel_sleep=1 a command-mode panel asleep (panel_to_sleep()).
  * False, as apply()'s, when the panel could not be told.
  */
 static bool
@@ -498,6 +990,12 @@ apply_dark(void)
 	shown_level = 0;
 	switch (profile.backend) {
 	case BL_DCS:
+		if (panel_asleep) {
+			break;
+		}
+		if (panel_sleep && !profile.video_mode && !broken && panel_to_sleep()) {
+			break;
+		}
 		if (shown_raw == 0) {
 			break;
 		}
@@ -505,6 +1003,20 @@ apply_dark(void)
 			return false;
 		}
 		shown_raw = 0;
+		break;
+	case BL_WLED:
+		if (shown_raw == 0 && (wled_module_off || wled_ctrl_write == 0)) {
+			break;
+		}
+		if (broken || !wled_send(0)) {
+			return false;
+		}
+		shown_raw = 0;
+		(void)wled_module(false);
+		wled_report("dark");
+		if (panel_sleep && !panel_asleep) {
+			(void)video_panel_to_sleep();
+		}
 		break;
 	case BL_SOFT:
 		if (soft_dim != 0) {
@@ -547,6 +1059,9 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 			/* dark once the panel was told; until then tried again every tick (no use once broken) */
 			if (!dark) {
 				dark = apply_dark();
+				if (dark) {
+					hakios_rpmh_ddr_screen(false);  /* memory at ddr_cap while dark (board/sm7150_rpmh.c) */
+				}
 			}
 			behind = true;                  /* lit again at once, where it was, when it is switched on */
 			if (dark || broken) {
@@ -561,7 +1076,16 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 			thread_block(THREAD_CONTINUE_NULL);
 			continue;
 		}
+		if (dark && profile.backend == BL_WLED) {
+			wled_report("lit again");
+		}
+		if (dark) {
+			hakios_rpmh_ddr_screen(true);           /* memory uncapped while lit */
+		}
 		dark = false;
+		if (panel_asleep) {
+			panel_wake();                   /* (then lit by `behind', set while it was off) */
+		}
 
 		if (by_hand) {
 			target = want;
@@ -634,11 +1158,27 @@ hakios_backlight_set_cap(uint32_t level)
 	}
 }
 
+/*
+ * A light sensor's reading as the curve takes it: times the board's gain. A sensor that sees the room through the
+ * screen's glass and the camera's hole (the Pixel 4a's TCS3701) reads less light than the eye gets, and the curve
+ * (backlight_core.h, shared by the boards) is for the light around the phone.
+ */
+static uint32_t
+als_taken(uint32_t millilux)
+{
+	uint64_t v = millilux;
+
+	if (profile.als_gain != 0) {
+		v = v * profile.als_gain / 100;
+	}
+	return v > UINT32_MAX ? UINT32_MAX : (uint32_t)v;
+}
+
 /* a light sensor's reading */
 void
 hakios_als_report(uint32_t millilux, const char *source)
 {
-	ambient_mlx = millilux;
+	ambient_mlx = als_taken(millilux);
 	ambient_source = source;
 	if (automatic) {
 		bl_poke();
@@ -674,9 +1214,13 @@ sysctl_level SYSCTL_HANDLER_ARGS
 		}
 		automatic = value;
 	} else if (arg1 == &power) {
-		power = value > 2 ? 1 : value;
+		value = value > 2 ? 1 : value;
+		if (value != power) {
+			say("backlight: the display %s\n", value == 0 ? "off" : value == 2 ? "dimmed" : "on");
+		}
+		power = value;
 	} else if (arg1 == &ambient_mlx) {
-		ambient_mlx = value;
+		ambient_mlx = als_taken(value);
 		ambient_source = "virtual";
 	}
 	bl_poke();
@@ -710,7 +1254,7 @@ sysctl_names SYSCTL_HANDLER_ARGS
 }
 
 SYSCTL_PROC(_hw_backlight, OID_AUTO, backend, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_names, "A",
-    "dcs, soft or none");
+    "dcs, soft, wled or none");
 SYSCTL_PROC(_hw_backlight, OID_AUTO, als, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 1, sysctl_names, "A",
     "where the light readings come from");
 
@@ -743,6 +1287,10 @@ hakios_backlight_init(void)
 		    profile.raw_max, profile.bytes, profile.bytes == 1 ? "" : "s", profile.bytes == 2 ?
 		    (profile.little_endian ? " LSB first" : " MSB first") : "", profile.video_mode ? "video" : "command");
 	}
+	if (profile.backend == BL_WLED && !wled_start()) {
+		profile.backend = BL_NONE;
+		return;
+	}
 	if (profile.backend == BL_NONE) {
 		return;
 	}
@@ -760,8 +1308,25 @@ hakios_backlight_init(void)
 void
 hakios_backlight_quiesce(void)
 {
+	if (profile.backend == BL_WLED) {
+		/* the level the firmware left (the loader's screen lit even when iOS had it dark); the bus without its lock */
+		wled_unlocked = true;
+		if (panel_asleep) {
+			video_panel_wake();        /* the loader shows its text on it next */
+		}
+		if (wled_module_off) {
+			(void)wled_module(true);
+		}
+		if (!broken && wled_found != 0 && wled_send(wled_found)) {
+			say("backlight: at the run's end: the WLED back at %u\n", wled_found);
+		}
+		return;
+	}
 	if (profile.backend != BL_DCS || profile.raw_restore == 0) {
 		return;
+	}
+	if (panel_asleep) {
+		panel_wake();                   /* the loader draws on it next */
 	}
 	if (dcs_send(profile.raw_restore)) {
 		say("backlight: at the run's end: the panel back at %u\n", profile.raw_restore);

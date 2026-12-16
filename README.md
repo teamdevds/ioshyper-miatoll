@@ -6,6 +6,31 @@ Qualcomm phones and in QEMU: our loader, our drivers, and stand-ins for Apple's 
 Nothing of Apple's is in this repository: no firmware, no IPSW, no system images, no screenshots. They are made
 on your machine from files you have.
 
+## This branch: the Google Pixel 4a (sunfish, SM7150), iOS 27.2
+
+Branch `sunfish-27` of lopro104/hakios_kernel_google_sunfish is upstream's `common` with the Pixel 4a's drivers.
+The board package, the build and boot scripts and the step-by-step guide are in lopro104/hakios_device_google_sunfish
+(branch `sunfish-27`): **[ios27/BUILDING.md](https://github.com/lopro104/hakios_device_google_sunfish/blob/sunfish-27/ios27/BUILDING.md)**,
+and the boot arguments in plain words in [ios27/BOOT-ARGS.md](https://github.com/lopro104/hakios_device_google_sunfish/blob/sunfish-27/ios27/BOOT-ARGS.md).
+On the phone, iOS 27.2 (24B119), December 2026:
+
+| What | State |
+| --- | --- |
+| Boot | From RAM (`fastboot boot` of U-Boot and the loader, nothing flashed); the system image in the phone's own `darwin` partition (`root_darwin=1`). Lock screen about 90 s after the kernel starts. |
+| CPU | All 8 cores, OSM frequency scaling (`cpufreq=1`), temperature limit (`thermal=2`). |
+| Display | The command-mode panel through `panel_autorefresh=1`; brightness slider and auto-brightness (`backlight=2`). |
+| Touch, buttons, battery | FTM5 touch screen, power and volume keys, battery level and charging from the PM6150. |
+| Wi-Fi | The modem and the WCN3990: scan, WPA2 join from Settings, DHCP, Safari, SSH. Stopping the modem hangs (`mpss_no_shutdown=1`). |
+| Bluetooth | The WCN3990's Bluetooth over the UART (`bt=2`): on and off from Settings and Control Center, pairing, and audio to Bluetooth headphones and speakers. |
+| GPU | The Adreno 618 and the Metal plug-in built for it (`HAKIOS_METAL_CHIP=618`): Liquid Glass, blur, wallpapers (`gpu=1 metal=1`). |
+| Sound | The speaker through the audio DSP (`adsp=9`), quieter than Android: without its protection firmware the amplifier is kept at low gain. The microphone records in the kernel but is not connected to iOS yet. |
+| Sensors | Accelerometer, gyroscope, light sensor through the sensors DSP (`fastrpc=1 sns=2`): auto-rotate, auto-brightness. |
+| Storage | `/private/var` on the flash, in `darwin` from 8 GiB on (`var_hfs=` or `var_apfs=1`). |
+| Flashlight, vibration | `torch=3` (Control Center's button), `haptic=5` (the DRV2624 motor). |
+| Not yet | Cellular, camera, the 3.5 mm jack, booting without the PC. |
+
+The drivers are listed in [Documentation/drivers.md](Documentation/drivers.md#the-google-pixel-4as-own-sunfish-sm7150).
+
 ## Where things are
 
 | Directory | What |

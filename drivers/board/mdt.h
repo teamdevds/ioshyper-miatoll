@@ -95,7 +95,12 @@ mdt_header_whole(const uint8_t *header, uint32_t count, uint64_t size, uint32_t 
 		}
 	}
 	*hashes = seen == 1 ? found.file_size : 0;
-	return seen == 1 && found.file_size != 0 && found.offset == MDT_ELF_HEADER + (uint64_t)MDT_SEGMENT * count &&
+	/*
+	 * The header file is the ELF header, its segments' table, and the hash segment right after them, whatever offset the
+	 * table gives that segment: an image split for /vendor/firmware_mnt (miatoll's adsp: the hashes at 0x1000) has them
+	 * packed at the table's end all the same, as .b01 too -- Linux's qcom_mdt_read_metadata() takes either.
+	 */
+	return seen == 1 && found.file_size != 0 && found.offset >= MDT_ELF_HEADER + (uint64_t)MDT_SEGMENT * count &&
 	       MDT_ELF_HEADER + (uint64_t)MDT_SEGMENT * count + found.file_size == size;
 }
 

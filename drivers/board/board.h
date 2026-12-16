@@ -65,6 +65,20 @@ enum {
 	                                         * board lists one of the two */
 	HAKIOS_HAS_TOUCH_FT5X06    = 1u << 21,  /* a FocalTech controller of the FT5x06 register family (FT5x06, FT5x46,
 	                                         * FT6x36 ...) on I2C, wired as touch-i2c { } says (board/ft5x06.c) */
+	HAKIOS_HAS_TOUCH_FTM5      = 1u << 22,  /* an ST FTM5 on I2C serial engine 7, as the Pixel 4a has it (board/ftm5.c) */
+	HAKIOS_HAS_BATTERY_PM6150  = 1u << 23,  /* the battery read off a PM6150's BMS and charger, as the Pixel 4a has it (board/pm6150_battery.c) */
+	HAKIOS_HAS_WIFI_WCN3990    = 1u << 24,  /* a WCN3990 run through an SM7150's modem, as the Pixel 4a has it (board/sm7150_mpss.c) */
+	HAKIOS_HAS_GPU_A618        = 1u << 25,  /* an SM7150's Adreno 618, as the Pixel 4a has it (board/adreno_a618.c) */
+	HAKIOS_HAS_TORCH_PM6150L   = 1u << 26,  /* the flash LED module of a PM6150L, as the Pixel 4a has it (board/torch.c) */
+	HAKIOS_HAS_HAPTIC_DRV2624  = 1u << 27,  /* a TI DRV2624 vibration motor driver, as the Pixel 4a has it (board/haptic_drv2624.c) */
+	HAKIOS_HAS_BLUETOOTH_WCN6750 = 1u << 28, /* a WCN6750's Bluetooth on serial engine 7 of the first QUP, BT_EN on pin 85,
+	                                         * as redwood has it (board/bt_wcn6750.c, board/bt_host.c) */
+	HAKIOS_HAS_TOUCH_FT8756    = 1u << 29,  /* the FocalTech FT8756 in miatoll's Huaxing panel, on SPI by hand on GPIO
+	                                         * 53-56, its firmware loaded from fw/ft8756.bin (board/ft8756.c) */
+	HAKIOS_HAS_BATTERY_MIATOLL = 1u << 30,  /* miatoll's battery: the PM6150's fuel gauge (QG) and charger, read through the
+	                                         * PMIC arbiter (board/miatoll_battery.c, boot-arg qg=1; charge=1 pets the charger's watchdog) */
+	HAKIOS_HAS_HAPTIC_AW8624   = 1u << 31,  /* miatoll's Awinic AW8624 vibration motor driver, I2C by hand on GPIO 115/116,
+	                                         * reset GPIO 52, waveforms from fw/aw8624_haptic.bin (board/haptic_aw8624.c) */
 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
 };
 
@@ -108,6 +122,15 @@ struct hakios_board {
 	/* the display controller (soc: display { }) */
 	struct {
 		uint32_t intf;                  /* the interface the panel hangs on (INTF_*): its timing and counters */
+		uint32_t pingpong;              /* PINGPONG_0's registers (PINGPONG_n 0x800 n further): a command-mode
+		                                 * panel's tear check and autorefresh (cmdpanel.c); 0: not known */
+		/* the source pipe the firmware left scanning out its framebuffer (an SSPP: its SRC0_ADDR is where the frame
+		 * is fetched from), the control path whose flush makes a new address take at the next refresh (CTL_FLUSH, the
+		 * pipe's bit), and the length of the firmware's reservation the framebuffer begins (board: screen
+		 * flip-region): room for frames shown by address. 0: not known, frames are written into the one buffer */
+		uint32_t scanout_pipe, ctl0;
+		uint32_t scanout_flush_bit;
+		uint32_t flip_region;
 	} display;
 
 	/* the panel's light (board: backlight { }; soc: display { }) */
@@ -119,6 +142,7 @@ struct hakios_board {
 		uint32_t dsi;                   /* the DSI controller's registers */
 		uint32_t raw_min, raw_max;      /* the panel's numbers for the lowest and highest brightness */
 		uint32_t raw_restore;           /* what the panel is left at for the loader */
+		uint32_t als_gain;              /* percent the light sensor's lux is taken at (behind dark glass: more); 0: 100 */
 	} backlight;
 
 	/* the Adreno's blocks (soc: adreno { }); what differs from one phone to the next is gpu { } below */
@@ -229,8 +253,8 @@ struct hakios_board {
 	struct {
 		uint8_t sda, scl;               /* its I2C bus's two lines */
 		uint8_t reset;                  /* high: the chip runs */
-		uint8_t interrupt;              /* low when the chip has something to say (only looked at) */
-		uint8_t f0_calibration;         /* what Android's driver found for this motor's resonance (its trim register) */
+		uint8_t interrupt;              /* low when the chip has something to say (only looked at; the AW86927's) */
+		uint8_t f0_calibration;         /* what Android's driver found for this motor's resonance (the AW86927's trim register) */
 	} haptic;
 
 	/*
@@ -288,7 +312,14 @@ struct hakios_board {
 		uint32_t serial_engine, wrapper;
 		uint32_t clocks[3], clock_source, vote_register;
 		uint8_t votes[5], uart_pins[4], uart_function, sw_ctrl;
-		uint16_t enable_ppid;
+		uint16_t enable_ppid;           /* 0 with power_pulses: no BT_EN */
+		uint8_t power_pulses;           /* power = "pulses": the supplies already on (shared with Wi-Fi), the controller
+		                                 * woken over the UART (0xC0 at 2400 baud, 0xFC at 115200), no sw-ctrl: a WCN3990 */
+		uint8_t nvm_baud_byte;          /* the byte of the NVM's tag 17 with the UART speed (2 before the WCN3991, 1 from
+		                                 * it): set to 115200 and the in-band sleep bit cleared; 0: the NVM as it is */
+		uint32_t tlmm;                  /* the TLMM tile the UART's pins are in; 0: pins { }'s */
+		uint8_t speed_index;            /* QCA speed index the link is raised to before the firmware (14: 3,000,000 baud from
+		                                 * a 96 MHz source); 0: it stays at 115200 */
 		uint8_t supply_count;
 		const char *supplies[8], *rf_clock;
 		uint16_t supply_mv[8];
@@ -296,6 +327,12 @@ struct hakios_board {
 		 * (NULL: none, the controller runs its ROM) */
 		const char *firmware, *rampatch, *nvm;
 	} bluetooth;
+
+	/* a WCN6750's Bluetooth wired as redwood's (board: bt-wcn6750 { }, feature "bluetooth-wcn6750"): its UART's serial
+	 * engine and that engine's QUP wrapper */
+	struct {
+		uint32_t serial_engine, wrapper;
+	} bt_wcn6750;
 
 	/* the speaker's two amplifiers (board: speaker { }): the I2C bus they share and what tells them apart */
 	struct {
@@ -335,6 +372,7 @@ struct hakios_board {
 	struct {
 		uint8_t wired;                  /* the board gives the section */
 		uint8_t codec_reset;            /* the SoC's pin the codec's reset is on */
+		uint32_t tlmm;                  /* the TLMM tile that pin is in, when it is not pins { }'s (0: pins { }) */
 	} mic;
 
 	/* the Wi-Fi radio (board: wifi { }), for the driver's layer under it (board/lx.c) */

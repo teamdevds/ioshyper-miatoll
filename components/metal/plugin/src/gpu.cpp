@@ -1,3 +1,11 @@
+#include <cstdio>
+#include <time.h>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
+#if defined(__APPLE__)
+#include <stdlib.h>
+#endif
 #include "hakios-metal/gpu.hpp"
 #include "hakios-metal/pm4.hpp"
 
@@ -41,11 +49,84 @@ uint64_t Gpu::faults() {
     return param(kParamFaults, &v) == 0 ? v : 0;
 }
 
-std::unique_ptr<Bo> Gpu::newBo(uint64_t size, uint32_t flags, int* error) {
+namespace {
+// (boot-arg gpu_log=1: "tl: N" a buffer that took 3 ms or more to make, by step -- the kernel's GEM_NEW, its address,
+// the mapping into this process -- in microseconds of the monotonic clock)
+bool boPhasesOn() {
+    static int on = -1;
+    if (on < 0) {
+        char args[1024] = {0};
+        size_t size = sizeof(args) - 1;
+#if defined(__APPLE__)
+        on = sysctlbyname("kern.bootargs", args, &size, nullptr, 0) == 0 && strstr(args, "gpu_log=1") != nullptr;
+#else
+        (void)size, on = 0;
+#endif
+    }
+    return on != 0;
+}
+uint64_t boNowUs() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return uint64_t(ts.tv_sec) * 1000000u + uint64_t(ts.tv_nsec) / 1000u;
+}
+}  // namespace
+
+namespace {
+// the pool's bounds: the window server's own buffers come and go every frame; every other process that draws keeps less
+uint64_t poolMaxBytes() {
+#if defined(__APPLE__)
+    static const uint64_t max = strcmp(getprogname(), "backboardd") == 0 ? 128ull << 20 : 16ull << 20;
+    return max;
+#else
+    return 128ull << 20;
+#endif
+}
+constexpr uint64_t kMaxPoolEntry = 16ull << 20;
+constexpr size_t kMaxPoolCount = 256;
+}  // namespace
+
+std::unique_ptr<Bo> Gpu::newBo(uint64_t size, uint32_t flags, int* error, bool zero, bool* reused) {
     *error = 0;
+    if (reused != nullptr) *reused = false;
+    const uint64_t t0 = boNowUs();
     if (size == 0) {
         *error = EINVAL;
         return nullptr;
+    }
+    if (poolEnabled_) {
+        const uint64_t want = (size + kPage - 1) & ~(kPage - 1);
+        const uint64_t maxAccept = want >= 65536 ? want + (want >> 2) : want;
+        PooledBo found{};
+        bool hit = false;
+        {
+            std::lock_guard<std::mutex> g(poolLock_);
+            size_t best = pool_.size();
+            for (size_t i = pool_.size(); i > 0; --i) {
+                const PooledBo& p = pool_[i - 1];
+                if (p.flags != flags || p.size < want || p.size > maxAccept) continue;
+                if (p.size == want) {
+                    best = i - 1;
+                    break;
+                }
+                if (best == pool_.size() || p.size < pool_[best].size) best = i - 1;
+            }
+            if (best != pool_.size()) {
+                found = pool_[best];
+                pool_.erase(pool_.begin() + ptrdiff_t(best));
+                poolBytes_ -= found.size;
+                hit = true;
+            }
+        }
+        if (hit) {
+            if (zero) memset(found.cpu, 0, found.size);
+            std::unique_ptr<Bo> bo(new Bo(*this, found.handle, found.size, found.iova, found.cpu, false, flags));
+            bo->counted_ = true;
+            bo->poolable_ = true;
+            allocated_ += found.size;
+            if (reused != nullptr) *reused = true;
+            return bo;
+        }
     }
     MsmGemNew n{};
     n.size = (size + kPage - 1) & ~(kPage - 1);
@@ -53,6 +134,7 @@ std::unique_ptr<Bo> Gpu::newBo(uint64_t size, uint32_t flags, int* error) {
     if ((*error = t_->call(kGemNew, &n, sizeof(n))) != 0) {
         return nullptr;
     }
+    const uint64_t t1 = boNowUs();
     MsmGemInfo info{};
     info.handle = n.handle;
     info.info = kInfoGetIova;
@@ -61,15 +143,17 @@ std::unique_ptr<Bo> Gpu::newBo(uint64_t size, uint32_t flags, int* error) {
         t_->call(kGemClose, &c, sizeof(c));
         return nullptr;
     }
-    void* cpu = t_->map(n.handle, n.size);
-    if (cpu == nullptr) {
-        DrmGemClose c{n.handle, 0};
-        t_->call(kGemClose, &c, sizeof(c));
-        *error = ENOMEM;
-        return nullptr;
+    const uint64_t t2 = boNowUs();
+    void* cpu = nullptr;   // (mapped when first asked for: Bo::cpu)
+    const uint64_t t3 = boNowUs();
+    if (boPhasesOn() && t3 - t0 >= 3000) {
+        fprintf(stderr, "tl: N %llu us for %llu KB: new %llu, address %llu, map %llu\n", (unsigned long long)(t3 - t0),
+                (unsigned long long)(n.size >> 10), (unsigned long long)(t1 - t0), (unsigned long long)(t2 - t1),
+                (unsigned long long)(t3 - t2));
     }
-    std::unique_ptr<Bo> bo(new Bo(*this, n.handle, n.size, info.value, cpu));
+    std::unique_ptr<Bo> bo(new Bo(*this, n.handle, n.size, info.value, cpu, true, flags));
     bo->counted_ = true;
+    bo->poolable_ = true;
     allocated_ += n.size;
     return bo;
 }
@@ -92,10 +176,29 @@ std::unique_ptr<Bo> Gpu::surfaceBo(uint32_t surfaceId, SurfaceInfo* out, int* er
     return std::unique_ptr<Bo>(new Bo(*this, s.handle, s.size, info.value, t_->map(s.handle, s.size)));
 }
 
+void* Bo::cpu() const {
+    void* p = cpu_.load(std::memory_order_acquire);
+    return p != nullptr || !lazy_ ? p : gpu_.mapLazily(*this);
+}
+
+void* Gpu::mapLazily(const Bo& bo) {
+    std::lock_guard<std::mutex> g(mapLock_);
+    void* p = bo.cpu_.load(std::memory_order_acquire);
+    if (p == nullptr && bo.lazy_) {
+        p = t_->map(bo.handle_, bo.size_);
+        bo.lazy_ = false;
+        bo.cpu_.store(p, std::memory_order_release);
+    }
+    return p;
+}
+
 void Gpu::disown(Bo& bo) {
-    if (bo.cpu_ != nullptr) {
-        t_->unmap(bo.handle_, bo.cpu_);
-        bo.cpu_ = nullptr;
+    {
+        std::lock_guard<std::mutex> g(mapLock_);
+        bo.lazy_ = false;   // (not mapped from now on: the handle is another's)
+    }
+    if (void* p = bo.cpu_.exchange(nullptr); p != nullptr) {
+        t_->unmap(bo.handle_, p);
     }
     bo.owned_ = false;
     if (bo.counted_) {
@@ -118,8 +221,36 @@ void Gpu::release(Bo& bo) {
         allocated_ -= bo.size_;
         bo.counted_ = false;
     }
-    if (bo.cpu_ != nullptr) {
-        t_->unmap(bo.handle_, bo.cpu_);
+    void* mapped = bo.cpu_.load(std::memory_order_acquire);
+    if (poolEnabled_ && bo.poolable_ && mapped != nullptr && bo.size_ <= kMaxPoolEntry) {
+        std::vector<PooledBo> evict;
+        bool kept = false;
+        {
+            std::lock_guard<std::mutex> g(poolLock_);
+            if (!closing_) {
+                pool_.push_back(PooledBo{bo.handle_, bo.flags_, bo.size_, bo.iova_, mapped});
+                poolBytes_ += bo.size_;
+                kept = true;
+                while ((poolBytes_ > poolMaxBytes() || pool_.size() > kMaxPoolCount) && !pool_.empty()) {
+                    evict.push_back(pool_.front());
+                    poolBytes_ -= pool_.front().size;
+                    pool_.erase(pool_.begin());
+                }
+            }
+        }
+        for (const PooledBo& e : evict) {
+            t_->unmap(e.handle, e.cpu);
+            DrmGemClose c{e.handle, 0};
+            t_->call(kGemClose, &c, sizeof(c));
+        }
+        if (kept) {
+            bo.cpu_.store(nullptr, std::memory_order_release);
+            bo.owned_ = false;
+            return;
+        }
+    }
+    if (void* p = bo.cpu_.exchange(nullptr); p != nullptr) {
+        t_->unmap(bo.handle_, p);
     }
     DrmGemClose c{bo.handle_, 0};
     t_->call(kGemClose, &c, sizeof(c));
@@ -131,6 +262,18 @@ Gpu::~Gpu() {
         queuesGone_.wait(g, [this] { return queues_ == 0; });
     }
     forgetSurfaceBuffers(this);
+    std::vector<PooledBo> drain;
+    {
+        std::lock_guard<std::mutex> g(poolLock_);
+        closing_ = true;
+        drain.swap(pool_);
+        poolBytes_ = 0;
+    }
+    for (const PooledBo& e : drain) {
+        t_->unmap(e.handle, e.cpu);
+        DrmGemClose c{e.handle, 0};
+        t_->call(kGemClose, &c, sizeof(c));
+    }
 }
 
 Gpu::QueueHold::QueueHold(Gpu& gpu) : gpu_(gpu) {
@@ -179,6 +322,7 @@ int Gpu::submit(uint32_t queue, const Bo& commands, const std::vector<std::pair<
     }
     // the command buffer is the first of the buffers; the others follow it once each, read or written
     std::vector<MsmSubmitBo> bos;
+    bos.reserve(uses.size() + 1);
     bos.push_back(MsmSubmitBo{kSubmitBoRead, commands.handle(), commands.gpuAddress()});
     for (const BoUse& u : uses) {
         if (u.bo == &commands) {
@@ -189,6 +333,7 @@ int Gpu::submit(uint32_t queue, const Bo& commands, const std::vector<std::pair<
             if (b.handle == u.bo->handle()) {
                 b.flags |= u.write ? kSubmitBoWrite : kSubmitBoRead;
                 seen = true;
+                break;
             }
         }
         if (!seen) {

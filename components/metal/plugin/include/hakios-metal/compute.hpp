@@ -25,6 +25,7 @@
 #include <string>
 #include <vector>
 
+#include "hakios-metal/a6xx.hpp"
 #include "hakios-metal/kernel.hpp"
 #include "hakios-metal/pm4.hpp"
 
@@ -61,6 +62,10 @@ struct Bindings {
     // a dispatch's threadgroup memory in bytes when more than the kernel's own (Kernel::sharedSize): the encoder's
     // setThreadgroupMemoryLength: past the static arrays (CompiledKernel::threadgroupArgBase); 0 is the kernel's own
     uint32_t sharedBytes = 0;
+    // a kernel with more than one [[threadgroup(n)]] argument: the byte bases of the second and later (word i - 1 is
+    // argument i's), for its constant buffer threadgroupBasesUbo - 1 (CompiledKernel), pushed into its constants
+    std::vector<uint32_t> threadgroupBases = {};
+    uint32_t threadgroupBasesUbo = 0;
     // texture slots holding the queue's null texture because the application bound nothing there (a draw's own doing,
     // CommandBuffer::draw): sampled as the null slot is, in whatever dimension and class the shader declares
     uint32_t nullMask = 0;
@@ -79,15 +84,15 @@ constexpr uint32_t kMaxSharedBytes = 32 * 1024; // threadgroup memory a group ca
 constexpr uint32_t kTableBytes = 8192;
 constexpr uint32_t kTableIbosAt = 0;
 constexpr uint32_t kMaxIbos = 64;
-constexpr uint32_t kTableTexConstAt = 4096;     // kMaxTextureSlots * 64 = 1024 bytes
-constexpr uint32_t kTableTexSampAt = 5120;      // kMaxTextureSlots * 16 = 256 bytes
-constexpr uint32_t kTableBorderColorAt = 6144;  // Metal's three border colours (texture.hpp: writeBorderColors)
-constexpr uint32_t kTableHoleAt = 5504;         // 64 bytes nobody addresses: what the hole descriptors point at
-constexpr uint32_t kTableTimestampsAt = 5632;   // the two timestamp words the cache flush writes and waits for
+constexpr uint32_t kTableTexConstAt = 4096;     // kMaxTextureSlots * 64 = 2048 bytes
+constexpr uint32_t kTableTexSampAt = 6144;      // kMaxTextureSlots * 16 = 512 bytes
+constexpr uint32_t kTableBorderColorAt = 6784;  // Metal's three border colours (texture.hpp: writeBorderColors)
+constexpr uint32_t kTableHoleAt = 6656;         // 64 bytes nobody addresses: what the hole descriptors point at
+constexpr uint32_t kTableTimestampsAt = 6720;   // the two timestamp words the cache flush writes and waits for
 // an indirect dispatch's group counts, copied in by the CP from the caller's buffer (which Metal aligns to 4 bytes,
 // and CP_LOAD_STATE6 reads from 16): two vec4s, one under the kernel's own count slot, one under the driver params,
 // each with the word its fourth lane would otherwise overwrite
-constexpr uint32_t kTableIndirectAt = 5648;
+constexpr uint32_t kTableIndirectAt = 6736;
 static_assert(kTableTexConstAt % 64 == 0 && kTableTexSampAt % 16 == 0 && kTableBorderColorAt % 128 == 0, "the tables' alignments");
 static_assert(kTableIbosAt + kMaxIbos * 64 <= kTableTexConstAt && kTableTexConstAt + kMaxTextureSlots * 64 <= kTableTexSampAt &&
               kTableTexSampAt + kMaxTextureSlots * 16 <= kTableHoleAt && kTableIndirectAt + 32 <= kTableBorderColorAt &&
@@ -106,7 +111,7 @@ static_assert(kTableIbosAt + kMaxIbos * 64 <= kTableTexConstAt && kTableTexConst
 struct Options {
     bool prelude = true;        // SP_MODE_CONTROL, SP_PERFCTR_ENABLE, SP_FLOAT_CNTL, as computerator opens with
     bool invalidateCmd = true;  // HLSQ_INVALIDATE_CMD before the program
-    bool hlsqCopies = true;     // the gen4 (has_lpac) copies: HLSQ_CS_CTRL_REG1, SP_CS_CNTL_0/1
+    bool hlsqCopies = a6xx::kHasLpac;   // the gen4 (has_lpac) copies: HLSQ_CS_CTRL_REG1, SP_CS_CNTL_0/1 (not on the A618: Mesa writes them only with has_lpac)
     bool pvtmemZero = true;     // the private-memory registers written as zero (Gallium does; computerator leaves them)
     bool invalidate = true;     // CP_EVENT_WRITE CACHE_INVALIDATE before the dispatch (Gallium's barrier)
     bool marker = true;         // CP_SET_MARKER RM6_COMPUTE

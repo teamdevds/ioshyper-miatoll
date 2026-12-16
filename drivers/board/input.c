@@ -23,6 +23,7 @@
 #include <sys/kauth.h>
 #include <sys/proc.h>
 #include <sys/board/input.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/uio.h>
 #include <pexpert/pexpert.h>
@@ -88,7 +89,9 @@ static uint32_t touch_head, touch_tail;        /* read from head, add at tail */
 /*
  * The way out when nothing else is at hand: five fingers held on the screen for a second and a
  * half end the run -- control goes back to the loader, as when loader_return_after expires.
- * Only a driver's fingers count, not samples a program writes to the device.
+ * Only a driver's fingers count, not samples a program writes to the device. Off unless boot-arg
+ * touch_exit=1: on the Pixel 4a it ended an unattended run 57 s after the kernel started (2026-12-03,
+ * no one touching the phone), and the loader's fastboot (reboot) is the way back from the computer.
  */
 #define EXIT_FINGERS    5
 #define EXIT_HOLD_MS    1500
@@ -103,6 +106,36 @@ exit_hold_elapsed(__unused thread_call_param_t p0, __unused thread_call_param_t 
 	hakios_adreno_stop();
 	loader_return();
 }
+
+/*
+ * And when there is no loader to go back to -- its USB gone while the kernel runs on, which a modem run on
+ * seven cores once did --: sysctl kern.hakios.restart_phone=1 (root) restarts the whole phone through
+ * PSCI SYSTEM_RESET, into Android, where `reboot` would hand control to a loader that no longer answers.
+ * The modem is shut down first, as at the end of a run.
+ */
+extern void psci_system_reset(void);
+extern void hakios_mpss_stop(void);
+
+static int
+sysctl_restart_phone SYSCTL_HANDLER_ARGS
+{
+	int value = 0, error;
+
+#pragma unused(oidp, arg1, arg2)
+	error = sysctl_handle_int(oidp, &value, 0, req);
+	if (error != 0 || req->newptr == USER_ADDR_NULL || value != 1) {
+		return error;
+	}
+	printf("\n--- kern.hakios.restart_phone: the whole phone restarts (PSCI SYSTEM_RESET), into Android ---\n");
+	hakios_mpss_stop();
+	hakios_adreno_stop();
+	psci_system_reset();
+	return EIO;
+}
+
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_PROC(_kern_hakios, OID_AUTO, restart_phone, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_restart_phone, "I", "1: restart the whole phone (PSCI SYSTEM_RESET), into Android");
 
 /* With touch_lock held. */
 static void
@@ -128,10 +161,14 @@ count_fingers(uint32_t type, uint32_t finger)
 	}
 }
 
+extern void hakios_cpufreq_hint(void);         /* board/cpufreq.c */
+
 static void
 touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_driver)
 {
 	struct hakios_touch *t;
+
+	hakios_cpufreq_hint();          /* (the interface is about to move: board/cpufreq.c GOV_HINT_MS) */
 
 	lck_mtx_lock(&touch_lock);
 	if (touch_tail - touch_head == TOUCH_QUEUE) {
@@ -284,5 +321,11 @@ hakios_input_init(void)
 	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-touch") == NULL) {
 		printf("hakios-touch: cannot create the device\n");
 	}
-	exit_call = thread_call_allocate(exit_hold_elapsed, NULL);
+	{
+		int exit_on = 0;
+
+		if (PE_parse_boot_argn("touch_exit", &exit_on, sizeof(exit_on)) && exit_on != 0) {
+			exit_call = thread_call_allocate(exit_hold_elapsed, NULL);
+		}
+	}
 }

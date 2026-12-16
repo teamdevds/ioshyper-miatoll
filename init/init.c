@@ -797,7 +797,9 @@ graft_tree(const char *from, const char *to, int top, int *made, int *linked)
 		return 0;
 	}
 	mode = st.st_mode & 07777;
-	if (mkdir(to, mode) != 0 || chown(to, 0, 0) != 0) {
+	/* (on the data volume kept on the flash the tree is there from a boot before: brought up to date, not made) */
+	if ((mkdir(to, mode) != 0 && !(errno == EEXIST && lstat(to, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR)) ||
+	    chown(to, 0, 0) != 0) {
 		return 0;
 	}
 	(*made)++;
@@ -834,11 +836,22 @@ graft_tree(const char *from, const char *to, int top, int *made, int *linked)
 			if (lstat(f, &st) != 0) {
 				ok = 0;
 			} else if (copy_it) {
-				ok = copy_tree(f, t, linked);
+				struct stat was;
+
+				/* a copy made before is the prefix's own state now (its packages' database): kept */
+				ok = lstat(t, &was) == 0 ? 1 : copy_tree(f, t, linked);
 			} else if ((st.st_mode & S_IFMT) == S_IFDIR) {
 				ok = graft_tree(f, t, 0, made, linked);
 			} else {
-				ok = symlink(f, t) == 0;
+				struct stat was;
+
+				/* a link made before is made again (the image may have moved on); a real file put there is kept */
+				if (lstat(t, &was) == 0 && (was.st_mode & S_IFMT) != S_IFLNK) {
+					ok = 1;
+				} else {
+					(void)unlink(t);
+					ok = symlink(f, t) == 0;
+				}
 				(*linked)++;
 			}
 			if (!ok) {
@@ -997,6 +1010,29 @@ boot_arg_preferences(void)
 			write_preferences(path, plist, "bluetoothd's low-power-core scan off");
 		}
 	}
+
+	/*
+	 * ipconfig_verbose=1: configd's IPConfiguration (DHCP, ARP, the Wi-Fi lease) says what it does -- its
+	 * SCPreferences "com.apple.IPConfiguration.control.plist", Verbose. Without it a Wi-Fi join's ~64 s in which
+	 * configd answered nothing (2026-11-26) left no line at all.
+	 */
+	{
+		const char *d = boot_arg("ipconfig_verbose");
+
+		if (d && *d == '1') {
+			static const char path[] =
+			    "/private/var/preferences/SystemConfiguration/com.apple.IPConfiguration.control.plist";
+			static const char plist[] =
+			    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+			    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+			    "<plist version=\"1.0\">\n<dict>\n\t<key>Verbose</key>\n\t<true/>\n</dict>\n</plist>\n";
+			int put = put_preferences(path, plist, strlen(plist), 0644, 0, 0, "IPConfiguration verbose");
+
+			if (put != -2) {
+				printf("  IPConfiguration verbose: %s\n", put == 0 ? "set" : strerror(errno));
+			}
+		}
+	}
 }
 
 #define EPOCH_2100      4102444800L     /* 1 January 2100, in seconds since 1970 */
@@ -1025,6 +1061,326 @@ rtc_count(long *seconds)
 static long host_rtc_offset;
 static int host_rtc_offset_known;
 
+/*
+ * The data volume on the phone's flash (boot-arg var_hfs=DEV, DEV a node of /dev: ufs_darwin_data, darwin from 8 GiB on,
+ * bsd/dev/board/ufs.c): HFS Plus, which this kernel has built in (bsd/hfs), so that what Darwin keeps in /private/var
+ * is on the flash as it is written -- not in memory, packed into a store every few minutes and lost to a shutdown in
+ * between. Journaled: a phone reset in the middle of a write finds the volume whole at the next mount. If it does not
+ * mount (no volume made there yet, or this kernel cannot write it), the memory filesystem as before. (The 16.5 port's.)
+ */
+static int var_kept;            /* /private/var is the volume on the flash: what is in it stays */
+
+static int
+mount_data_volume(void)
+{
+	const char *name = boot_arg("var_hfs");
+	static char dev[64];
+	/* struct hfs_mount_args (bsd/hfs/hfs_mount.h) */
+	struct {
+		const char *fspec;
+		uint32_t uid, gid;
+		uint16_t mask, pad;
+		uint32_t encoding;
+		int tz[2];
+		int flags, journal_tbuffer_size, journal_flags, journal_disable;
+	} args;
+
+	if (name == NULL || strlen(name) + 6 > sizeof(dev)) {
+		return 0;
+	}
+	strcpy(dev, "/dev/");
+	strcpy(dev + 5, name);
+	memset(&args, 0, sizeof(args));
+	args.fspec = dev;
+	if (mount("hfs", "/private/var", 0, &args) != 0) {
+		printf("  HFS Plus from %s: %s; a memory filesystem instead\n", dev, strerror(errno));
+		return 0;
+	}
+	printf("  /private/var: HFS Plus from %s, kept on the flash as it is written\n", dev);
+	return 1;
+}
+
+/* What is under PATH, gone; PATH itself stays (a kept volume's tmp, run and vm are each boot's own) */
+static void
+empty_tree(const char *path, int depth)
+{
+	char buf[4096], child[1100];
+	off_t position = 0;
+	ssize_t n;
+	struct stat st;
+	int fd = open(path, O_RDONLY | O_DIRECTORY, 0), passes = 0;
+
+	if (fd < 0 || depth > 32) {
+		if (fd >= 0) {
+			close(fd);
+		}
+		return;
+	}
+	/* what is removed moves the rest, so the directory is read again from its start until it is empty (or stuck) */
+	while (passes++ < 64 && (n = getdirentries(fd, buf, sizeof(buf), &position)) > 0) {
+		for (ssize_t at = 0; at < n; at += ((struct dirent *)(buf + at))->d_reclen) {
+			const char *name = ((struct dirent *)(buf + at))->d_name;
+			size_t lp = strlen(path), ln = strlen(name);
+
+			if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0 || lp + ln + 2 > sizeof(child)) {
+				continue;
+			}
+			memcpy(child, path, lp);
+			child[lp] = '/';
+			memcpy(child + lp + 1, name, ln + 1);
+			if (lstat(child, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR) {
+				empty_tree(child, depth + 1);
+				rmdir(child);
+			} else {
+				unlink(child);
+			}
+		}
+		position = 0;
+		lseek(fd, 0, 0);
+	}
+	close(fd);
+}
+
+/* Every directory named NAME below PATH (DEPTH levels at most) emptied and removed; how many */
+static int
+remove_named_dirs(const char *path, const char *name, int depth)
+{
+	char buf[4096], child[1100];
+	off_t position = 0;
+	ssize_t n;
+	struct stat st;
+	int fd, removed = 0;
+
+	if (depth < 0 || (fd = open(path, O_RDONLY | O_DIRECTORY, 0)) < 0) {
+		return 0;
+	}
+	while ((n = getdirentries(fd, buf, sizeof(buf), &position)) > 0) {
+		for (ssize_t at = 0; at < n; at += ((struct dirent *)(buf + at))->d_reclen) {
+			const char *entry = ((struct dirent *)(buf + at))->d_name;
+			size_t lp = strlen(path), ln = strlen(entry);
+
+			if (strcmp(entry, ".") == 0 || strcmp(entry, "..") == 0 || lp + ln + 2 > sizeof(child)) {
+				continue;
+			}
+			memcpy(child, path, lp);
+			child[lp] = '/';
+			memcpy(child + lp + 1, entry, ln + 1);
+			if (lstat(child, &st) != 0 || (st.st_mode & S_IFMT) != S_IFDIR) {
+				continue;
+			}
+			if (strcmp(entry, name) == 0) {
+				empty_tree(child, 0);
+				removed += rmdir(child) == 0;
+			} else {
+				removed += remove_named_dirs(child, name, depth - 1);
+			}
+		}
+	}
+	close(fd);
+	return removed;
+}
+
+/* The files of FROM whose names end in SUFFIX renamed into TO (the same volume); how many */
+static int
+move_files_with_suffix(const char *from, const char *to, const char *suffix)
+{
+	char buf[4096], src[1100], dst[1100];
+	off_t position = 0;
+	ssize_t n;
+	int fd = open(from, O_RDONLY | O_DIRECTORY, 0), moved = 0;
+	size_t ls = strlen(suffix);
+
+	if (fd < 0) {
+		return 0;
+	}
+	while ((n = getdirentries(fd, buf, sizeof(buf), &position)) > 0) {
+		for (ssize_t at = 0; at < n; at += ((struct dirent *)(buf + at))->d_reclen) {
+			const char *name = ((struct dirent *)(buf + at))->d_name;
+			size_t ln = strlen(name);
+
+			if (ln <= ls || strcmp(name + ln - ls, suffix) != 0) {
+				continue;
+			}
+			size_t lf = strlen(from), lt = strlen(to);
+
+			if (lf + ln + 2 > sizeof(src) || lt + ln + 2 > sizeof(dst)) {
+				continue;
+			}
+			memcpy(src, from, lf);
+			src[lf] = '/';
+			memcpy(src + lf + 1, name, ln + 1);
+			memcpy(dst, to, lt);
+			dst[lt] = '/';
+			memcpy(dst + lt + 1, name, ln + 1);
+			moved += rename(src, dst) == 0;
+		}
+	}
+	close(fd);
+	return moved;
+}
+
+/*
+ * var_apfs=1: /private/var is the data volume on the flash, as on a phone -- an APFS volume in darwin from block
+ * 3145728 to its end (the kernel's /dev/ufs_darwin_var, board/ufs.c), written by the kernel itself
+ * (fs/apfs/apfs_rw.c) and committed as it goes, instead of a memory filesystem packed into the store and
+ * unpacked again (var_store). The first time, that stretch is no container yet: it gets the empty one this image
+ * carries (/etc/var-apfs.tmpl, tools/apfs/mkvarapfs.py: the 79 blocks mkapfs writes), and then the store's
+ * last archive is moved into it (restore_var). A volume that does not mount leaves the memory filesystem, as before.
+ */
+#define VAR_APFS_DEV    "/dev/ufs_darwin_var"
+#define VAR_APFS_RAW    "/dev/rufs_darwin_var"
+#define VAR_APFS_MOVED  "/private/var/.hakios-var-moved"
+#define MG_CACHE        "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/" \
+                        "com.apple.MobileGestalt.plist"
+/* which system image this is (mkimage26 writes a new UUID into each), and which one LaunchServices' database was made under */
+#define IMAGE_ID        "/System/Library/CoreServices/HakiosImageID"
+#define IMAGE_ID_KEPT   "/private/var/db/hakios-image-id"
+#define LS_DAEMONS      "/private/var/mobile/Containers/Data/InternalDaemon"
+static int var_is_apfs;
+
+static uint64_t
+fnv64(const unsigned char *p, size_t n, uint64_t h)
+{
+	for (size_t i = 0; i < n; i++) {
+		h = (h ^ p[i]) * 0x100000001b3ULL;
+	}
+	return h;
+}
+
+/*
+ * The template's runs into the device, once: 1 when a container is there (now or already), 0 when none could be.
+ * FORCE (var_apfs=format): written over whatever container is there -- a new, empty data volume. FORCE 2
+ * (var_apfs=over_hfs): over an HFS Plus volume as well, for a phone whose owner gives up what that one holds.
+ */
+static int
+var_apfs_format(int force)
+{
+	static unsigned char buf[65536];
+	struct {
+		char     magic[8];
+		uint32_t version, bs;
+		uint64_t blocks;
+		uint32_t runs, pad;
+		uint64_t hash;
+	} __attribute__((packed)) head;
+	uint64_t dev_blocks = 0, h = 0xcbf29ce484222325ULL, data_at;
+	uint32_t dev_bs = 0;
+	int fd = open(VAR_APFS_RAW, O_RDWR, 0), tfd = -1, ok = 0;
+
+	if (fd < 0) {
+		printf("  %s: %s (ufs_write=1?)\n", VAR_APFS_RAW, strerror(errno));
+		return 0;
+	}
+	if (pread(fd, buf, 4096, 0) != 4096) {
+		printf("  %s: block 0 does not read: %s\n", VAR_APFS_RAW, strerror(errno));
+		goto out;
+	}
+	/*
+	 * No container in block 0: read again before anything is written over it. A read that went wrong once
+	 * (miatoll, 2026-12-09: the mount after it failed with EIO, the next boot was fine) must not make a new,
+	 * empty data volume over the phone's data.
+	 */
+	for (int again = 0; again < 5 && !force && memcmp(buf + 32, "NXSB", 4) != 0; again++) {
+		usleep(300000);
+		if (pread(fd, buf, 4096, 0) != 4096) {
+			printf("  %s: block 0 does not read: %s\n", VAR_APFS_RAW, strerror(errno));
+			goto out;
+		}
+		printf("  %s: no container in block 0; read again (%d): %s\n", VAR_APFS_RAW, again + 1,
+		    memcmp(buf + 32, "NXSB", 4) == 0 ? "there" : "not there");
+	}
+	if (memcmp(buf + 32, "NXSB", 4) == 0 && !force) {
+		ok = 1;                 /* (made before) */
+		goto out;
+	}
+	/* an HFS Plus volume there (the Pixel 4a's var_hfs=, its window moved by ufs_var_first): never written over, not
+	 * even with var_apfs=format -- it holds the phone's data (the merge of 2026-12-01) */
+	if ((memcmp(buf + 1024, "H+", 2) == 0 || memcmp(buf + 1024, "HX", 2) == 0)) {
+		if (force < 2) {
+			printf("  %s holds an HFS Plus volume (var_hfs): no APFS volume made over it (var_apfs=over_hfs: made, "
+			    "and what it holds is gone)\n", VAR_APFS_RAW);
+			goto out;
+		}
+		printf("  %s holds an HFS Plus volume: an APFS volume made over it (var_apfs=over_hfs)\n", VAR_APFS_RAW);
+	}
+	tfd = open(in_image("/etc/var-apfs.tmpl"), O_RDONLY, 0);
+	if (tfd < 0 || read(tfd, &head, sizeof(head)) != (ssize_t)sizeof(head) || memcmp(head.magic, "HKVAPFS1", 8) != 0 ||
+	    head.version != 1 || head.bs != 4096 || head.runs == 0 || head.runs > 4096) {
+		printf("  the empty data volume (/etc/var-apfs.tmpl): not there or not one\n");
+		goto out;
+	}
+	if (mini_syscall(SYS_ioctl, fd, 0x40086419 /* DKIOCGETBLOCKCOUNT */, (long)&dev_blocks, 0, 0, 0) != 0 ||
+	    mini_syscall(SYS_ioctl, fd, 0x40046418 /* DKIOCGETBLOCKSIZE */, (long)&dev_bs, 0, 0, 0) != 0 ||
+	    dev_bs == 0 || dev_blocks * dev_bs < head.blocks * 4096) {
+		printf("  %s: %llu blocks of %u, the volume wants %llu of 4096: not made\n", VAR_APFS_RAW,
+		    (unsigned long long)dev_blocks, dev_bs, (unsigned long long)head.blocks);
+		goto out;
+	}
+	/* the whole of it checked before anything is written */
+	for (ssize_t n; (n = read(tfd, buf, sizeof(buf))) > 0;) {
+		h = fnv64(buf, (size_t)n, h);
+	}
+	if (h != head.hash) {
+		printf("  the empty data volume (/etc/var-apfs.tmpl) does not check out: not made\n");
+		goto out;
+	}
+	data_at = sizeof(head) + (uint64_t)head.runs * 16;
+	for (uint32_t r = 0; r < head.runs; r++) {
+		uint64_t run[2], left;
+
+		if (pread(tfd, run, 16, (off_t)(sizeof(head) + r * 16)) != 16 || run[0] + run[1] > head.blocks) {
+			printf("  the empty data volume: run %u is not one\n", r);
+			goto out;
+		}
+		for (left = run[1] * 4096; left > 0;) {
+			size_t n = left > sizeof(buf) ? sizeof(buf) : (size_t)left;
+			off_t to = (off_t)(run[0] * 4096 + (run[1] * 4096 - left));
+
+			if (pread(tfd, buf, n, (off_t)data_at) != (ssize_t)n || pwrite(fd, buf, n, to) != (ssize_t)n) {
+				printf("  the empty data volume: writing it: %s\n", strerror(errno));
+				goto out;
+			}
+			data_at += n;
+			left -= n;
+		}
+	}
+	ok = pread(fd, buf, 4096, 0) == 4096 && memcmp(buf + 32, "NXSB", 4) == 0;
+	printf("  the data volume made on the flash: %llu blocks (%llu MB), %u runs of the empty one written%s\n",
+	    (unsigned long long)head.blocks, (unsigned long long)(head.blocks * 4096 >> 20), head.runs,
+	    ok ? "" : " -- but its block 0 does not read back as a container");
+out:
+	if (tfd >= 0) {
+		close(tfd);
+	}
+	close(fd);
+	return ok;
+}
+
+static int
+mount_var_apfs(void)
+{
+	const char *wanted = boot_arg("var_apfs");
+
+	if (wanted == NULL || (strcmp(wanted, "1") != 0 && strcmp(wanted, "format") != 0 && strcmp(wanted, "over_hfs") != 0)) {
+		return 0;
+	}
+	if (!var_apfs_format(strcmp(wanted, "over_hfs") == 0 ? 2 : strcmp(wanted, "format") == 0)) {
+		return 0;
+	}
+	/* (a few tries: one failed once with EIO and the next boot mounted it -- miatoll, 2026-12-09) */
+	for (int tries = 1; mount("apfs", "/private/var", 0, (void *)(VAR_APFS_DEV ",rw")) != 0; tries++) {
+		if (tries == 5) {
+			printf("  mount %s on /private/var read-write: %s, %d tries -- a memory filesystem instead\n", VAR_APFS_DEV,
+			    strerror(errno), tries);
+			return 0;
+		}
+		printf("  mount %s on /private/var read-write: %s (try %d); again\n", VAR_APFS_DEV, strerror(errno), tries);
+		usleep(500000);
+	}
+	var_is_apfs = 1;
+	return 1;
+}
+
 static void
 mount_writable(void)
 {
@@ -1036,11 +1392,91 @@ mount_writable(void)
 	struct stat st;
 
 	printf("\n-- writable filesystem --\n");
-	ok = mount("ramfs", "/private/var", 0, NULL) == 0;
-	if (!ok) {
-		printf("  mount: %s\n", strerror(errno));
+	if (mount_var_apfs()) {
+		ok = 1;
+		check(ok, "mount the data volume (APFS on the flash, read-write) on /private/var");
 	}
-	check(ok, "mount a memory filesystem on /private/var");
+	/*
+	 * What follows is every boot's for a data volume that stays, APFS as well as HFS Plus: written for var_hfs= first,
+	 * it ran only there, and on APFS /private/var/tmp, run and vm went from boot to boot and icons_reset,
+	 * posters_reset and the kept Metal stages did nothing (2026-12-02).
+	 */
+	if (var_is_apfs || (var_kept = mount_data_volume())) {
+		static const char *const own[] = { "/private/var/tmp", "/private/var/run", "/private/var/vm" };
+
+		/*
+		 * ... but the window server's compiled Metal stages: backboardd's sandbox writes them to
+		 * /var/tmp/hakios-metal-cache, which is emptied at every boot (here, and again by iOS after init: a marker put
+		 * there was gone), and every boot compiled them all again. The last boot's are moved into
+		 * /private/var/hakios/metal-stages, which system_image_metal_stages() binds over the plug-in's read-only seed
+		 * (/hakios/share/hakios-metal-cache, HM_CACHE_SEED). A stage's name holds the compiler's build: a new plug-in
+		 * takes none of an old one's. metal_cache_reset=1 empties the kept ones.
+		 */
+		{
+			const char *metal_reset = boot_arg("metal_cache_reset");
+
+			mkdir("/private/var/hakios", 0755);
+			mkdir("/private/var/hakios/metal-stages", 0755);
+			if (metal_reset != NULL && strcmp(metal_reset, "0") != 0) {
+				empty_tree("/private/var/hakios/metal-stages", 0);
+				printf("  the kept Metal stages emptied (metal_cache_reset)\n");
+			} else {
+				printf("  Metal stages of the last boot kept: %d\n",
+				    move_files_with_suffix("/private/var/tmp/hakios-metal-cache", "/private/var/hakios/metal-stages", ".stage"));
+			}
+		}
+		for (unsigned i = 0; i < sizeof(own) / sizeof(own[0]); i++) {
+			empty_tree(own[i], 0);
+		}
+		/*
+		 * MobileGestalt's cache is made anew at every boot: what this machine has depends on the boot's arguments
+		 * (torch=N gives the camera its flash), which a cache of an earlier boot knows nothing of (var_store skips
+		 * it for the same reason). mg_keep=1 keeps it: a cache edited by hand (ArtworkDeviceSubType for the Dynamic
+		 * Island, ...) lives only as long as nothing removes it, and stays right only while the boot's arguments do.
+		 */
+		const char *keep = boot_arg("mg_keep");
+
+		if (keep != NULL && strcmp(keep, "0") != 0) {
+			printf("  MobileGestalt's cache kept (mg_keep)\n");
+		} else if (unlink("/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/"
+		    "com.apple.MobileGestalt.plist") == 0) {
+			printf("  MobileGestalt's cache of the last boot removed\n");
+		}
+		/*
+		 * icons_reset=1: the rendered icons thrown away, so that iconservicesagent draws them again -- with a kept identity
+		 * its cache lasts across boots, and what an earlier boot drew wrong (blank, without the GPU) would stay
+		 */
+		const char *icons = boot_arg("icons_reset");
+
+		if (icons != NULL && strcmp(icons, "0") != 0) {
+			empty_tree("/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/"
+			    "com.apple.IconsCache", 0);
+			printf("  the icon cache emptied (icons_reset)\n");
+		}
+		/*
+		 * posters_reset=1: the wallpapers' snapshots (PosterBoard's SnapshotCache.cachedb of every poster) thrown away to
+		 * be drawn again. A snapshot is an ASTC .atx file stamped with the Metal device's texture layout; one written by a
+		 * process without our device carries a zero stamp, which a reader with it refuses ("ASTC watermark ERROR"), and
+		 * Settings > Wallpaper's previews stayed grey.
+		 */
+		const char *posters = boot_arg("posters_reset");
+
+		if (posters != NULL && strcmp(posters, "0") != 0) {
+			printf("  wallpaper snapshots removed (posters_reset): %d caches\n",
+			    remove_named_dirs("/private/var/mobile/Library/Application Support/PRBPosterExtensionDataStore",
+			    "SnapshotCache.cachedb", 12));
+		}
+		ok = 1;
+		if (!var_is_apfs) {
+			check(ok, "mount the data volume on /private/var");
+		}
+	} else {
+		ok = mount("ramfs", "/private/var", 0, NULL) == 0;
+		if (!ok) {
+			printf("  mount: %s\n", strerror(errno));
+		}
+		check(ok, "mount a memory filesystem on /private/var");
+	}
 
 	/* the directories of the data volume, as listed in the template that ships with Darwin (darwin165/mkvarskel.py) */
 	read_whole(in_image("/etc/var.skel"), skeleton, sizeof(skeleton));
@@ -1066,8 +1502,17 @@ mount_writable(void)
 		} else if (count == 3 && f[0][0] == 'l') {
 			symlink(f[1], f[2]);
 		} else if (count == 6 && f[0][0] == 'f') {
-			/* a file of ours to start with (build.sh: the var/ directory): mode, owner, group, path, source in the image */
-			if (!copy_file(in_image(f[5]), f[4], (int)parse_number(f[1], 8), (int)parse_number(f[2], 10),
+			/* a file of ours to start with (build.sh: the var/ directory): mode, owner, group, path, source in the image;
+			 * on a kept volume (APFS or HFS Plus) only if it is not there yet -- what Darwin made of it since is what counts */
+			if (var_is_apfs && stat(f[4], &st) == 0) {
+				files++;
+			} else if (var_kept && lstat(f[4], &st) == 0 && strncmp(f[4], "/private/var/preferences/Logging/", sizeof("/private/var/preferences/Logging/") - 1) != 0) {
+				/* (kept; a logging profile of the image's LOGGING_DEBUG is laid over what is there: wifid writes its own
+				 * com.apple.WiFiPolicy.plist at Default, and the kept one won) */
+			} else if (strcmp(f[4], "/private/var/keybags/persona.kb") == 0 && boot_arg("var_seed_persona") != NULL &&
+			    strcmp(boot_arg("var_seed_persona"), "0") == 0) {
+				/* boot-arg var_seed_persona=0: no empty persona manifest made -- usermanagerd's own first boot instead */
+			} else if (!copy_file(in_image(f[5]), f[4], (int)parse_number(f[1], 8), (int)parse_number(f[2], 10),
 			    (int)parse_number(f[3], 10))) {
 				printf("  %s: %s\n", f[4], strerror(errno));
 			}
@@ -1104,10 +1549,24 @@ mount_writable(void)
 		tv.tv_sec = e != NULL ? decimal_at_most(e, EPOCH_2100) : 0;
 		host_rtc_offset_known = 0;
 		if (tv.tv_sec > 1600000000 && tv.tv_sec < EPOCH_2100) {
-			int set = settimeofday(&tv, NULL) == 0;
+			/*
+			 * (the kernel took epoch= as the time of its own start and has counted on since: a clock already at or
+			 * past it is the better one -- set back to epoch= here, the phone ran ~a minute slow until the network
+			 * corrected it, a jump of the wall clock that looked like a 64 s stall of configd after a Wi-Fi join)
+			 */
+			struct timeval now = { 0, 0 };
+			int set;
 			long rtc;
 
-			printf("  wall clock set to %ld: %s\n", (long)tv.tv_sec, set ? "ok" : strerror(errno));
+			gettimeofday(&now, NULL);
+			if (now.tv_sec >= tv.tv_sec) {
+				printf("  wall clock already at %ld, %ld s past epoch=: kept\n", (long)now.tv_sec, (long)(now.tv_sec - tv.tv_sec));
+				tv = now;
+				set = 1;
+			} else {
+				set = settimeofday(&tv, NULL) == 0;
+				printf("  wall clock set to %ld: %s\n", (long)tv.tv_sec, set ? "ok" : strerror(errno));
+			}
 			/* (the count read at once: the host's time and it are of the same moment) */
 			host_rtc_offset_known = set && rtc_count(&rtc);
 			host_rtc_offset = host_rtc_offset_known ? tv.tv_sec - rtc : 0;
@@ -1133,9 +1592,24 @@ mount_writable(void)
 		 * application from there, and from /private/var not at all -- everything a package put in
 		 * /var/jb/Applications was "Unable to register", with nothing on the files even looked at.
 		 */
+		/* the prefix is grafted anew at every boot: on the kept volume (HFS Plus or APFS), last boot's goes first */
+		if ((var_kept || var_is_apfs) && lstat(to, &st) == 0) {
+			if ((st.st_mode & S_IFMT) == S_IFDIR) {
+				empty_tree(to, 0);
+				rmdir(to);
+			} else {
+				unlink(to);
+			}
+		}
 		if (strcmp(jb, "/private/preboot/jb") == 0 && stat("/private/preboot/jb-rw", &st) == 0) {
+			char was[64];
+			ssize_t wl;
+
 			if (mount("ramfs", "/private/preboot/jb-rw", 0, NULL) == 0 &&
-			    symlink("/private/preboot/jb-rw/procursus", "/private/var/jb") == 0) {
+			    (symlink("/private/preboot/jb-rw/procursus", "/private/var/jb") == 0 ||
+			    /* (the link a boot before made, on the volume kept on the flash) */
+			    (errno == EEXIST && (wl = readlink("/private/var/jb", was, sizeof(was) - 1)) > 0 &&
+			    (was[wl] = 0, strcmp(was, "/private/preboot/jb-rw/procursus") == 0)))) {
 				to = "/private/preboot/jb-rw/procursus";
 			} else {
 				printf("  the prefix on /private/preboot/jb-rw: %s\n", strerror(errno));
@@ -1206,6 +1680,195 @@ mount_writable(void)
  * out leaves what the skeleton made, and the boot goes on either way -- so a bad store cannot
  * keep the phone from starting.
  */
+/* the first line of a small file, without its end; 0 if there is none */
+static int
+first_line(const char *file, char *buf, size_t size)
+{
+	int fd = open(file, O_RDONLY, 0);
+	ssize_t n;
+
+	if (fd < 0) {
+		return 0;
+	}
+	n = read(fd, buf, size - 1);
+	close(fd);
+	if (n <= 0) {
+		return 0;
+	}
+	buf[n] = 0;
+	for (ssize_t i = 0; i < n; i++) {
+		if (buf[i] == '\n' || buf[i] == '\r') {
+			buf[i] = 0;
+			break;
+		}
+	}
+	return buf[0] != 0;
+}
+
+/* A + "/" + B into OUT (SIZE bytes): 0 if it does not fit */
+static int
+path_join(char *out, size_t size, const char *a, const char *b)
+{
+	size_t la = strlen(a), lb = strlen(b);
+
+	if (la + 1 + lb + 1 > size) {
+		return 0;
+	}
+	memcpy(out, a, la);
+	out[la] = '/';
+	memcpy(out + la + 1, b, lb + 1);
+	return 1;
+}
+
+static int
+is_launchservices_file(const char *name)
+{
+	static const char ls[] = "com.apple.LaunchServices";
+
+	for (const char *at = name; *at != 0; at++) {
+		if (strncmp(at, ls, sizeof(ls) - 1) == 0) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+/*
+ * LaunchServices' database (com.apple.LaunchServices-*.csstore and the files beside it, in lsd's container's
+ * Library/Caches) made again when the system image is another one than it was made under, as iOS makes it again after
+ * an update -- what var_store's load did (launchservices_settle) while /private/var came out of the store at every
+ * boot. On the data volume of the flash nothing ran it: a new system image kept the last one's database, and what the
+ * new one brought was never registered -- the system placeholders of AppPlaceholders (29.11), which PosterBoard needs
+ * to take the wallpapers' applications for installed.
+ */
+/* ls_reset=1: every com.apple.LaunchServices* file under DIR (DEPTH levels down), named in the log and removed */
+static unsigned
+launchservices_sweep(const char *dir, int depth)
+{
+	static char buf[8][4096];
+	char path[600];
+	off_t position = 0;
+	ssize_t n;
+	unsigned gone = 0;
+	int fd;
+
+	if (depth < 0 || depth >= 8 || (fd = open(dir, O_RDONLY | O_DIRECTORY, 0)) < 0) {
+		return 0;
+	}
+	while ((n = getdirentries(fd, buf[depth], sizeof(buf[depth]), &position)) > 0) {
+		for (ssize_t at = 0; at < n; at += ((struct dirent *)(buf[depth] + at))->d_reclen) {
+			struct dirent *e = (struct dirent *)(buf[depth] + at);
+			struct stat st;
+
+			if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0 || !path_join(path, sizeof(path), dir, e->d_name) ||
+			    lstat(path, &st) != 0) {
+				continue;
+			}
+			if ((st.st_mode & 0170000) == 0040000) {
+				gone += launchservices_sweep(path, depth - 1 < 0 ? -1 : depth - 1);
+			} else if (is_launchservices_file(e->d_name)) {
+				printf("  ls_reset: %s (%lld bytes): %s\n", path, (long long)st.st_size, unlink(path) == 0 ? "removed" : strerror(errno));
+				gone++;
+			}
+		}
+	}
+	close(fd);
+	return gone;
+}
+
+static void
+launchservices_for_this_image(void)
+{
+	static char buf[4096], inner[4096];
+	static char doomed[16][512];
+	char now[128], kept[128], dir[512];
+	unsigned count = 0;
+	off_t position = 0;
+	ssize_t n;
+	int fd;
+	int have_now = first_line(IMAGE_ID, now, sizeof(now));
+
+	/*
+	 * An image made before mkimage26 wrote HakiosImageID: named by what it is instead -- SystemVersion.plist's and
+	 * /Applications' inode, size and time, which another image of the flash does not share (and every image since has
+	 * an identity, which never looks like this). Without it the database was thrown away at every boot, and SpringBoard
+	 * showed blank icons until lsd had registered every application again (2026-12-02).
+	 */
+	if (!have_now) {
+		struct stat version, apps;
+
+		if (stat("/System/Library/CoreServices/SystemVersion.plist", &version) == 0 && stat("/Applications", &apps) == 0) {
+			const unsigned long long parts[6] = { (unsigned long long)version.st_ino, (unsigned long long)version.st_size,
+				(unsigned long long)version.st_mtimespec.tv_sec, (unsigned long long)apps.st_ino, (unsigned long long)apps.st_size,
+				(unsigned long long)apps.st_mtimespec.tv_sec };
+			size_t at = 0;
+
+			strcpy(now, "unnamed");
+			at = strlen(now);
+			for (unsigned i = 0; i < 6; i++) {
+				now[at++] = ' ';
+				for (int shift = 60; shift >= 0; shift -= 4) {
+					now[at++] = "0123456789abcdef"[(parts[i] >> shift) & 0xf];
+				}
+			}
+			now[at] = 0;    /* (7 + 6 * 17 = 109 characters, in now[128]) */
+			have_now = 1;
+		}
+	}
+	/* boot-arg ls_reset=1: made again all the same (a database a reset left torn: lsd aborting at every start) */
+	const char *reset = boot_arg("ls_reset");
+	const int forced = reset != NULL && strcmp(reset, "1") == 0;
+
+	if (forced) {
+		printf("  ls_reset: %u LaunchServices files under /private/var removed\n", launchservices_sweep("/private/var", 7));
+	}
+	if (!forced && have_now && first_line(IMAGE_ID_KEPT, kept, sizeof(kept)) && strcmp(now, kept) == 0) {
+		printf("  LaunchServices' database kept: made under this system image\n");
+		return;
+	}
+	if ((fd = open(LS_DAEMONS, O_RDONLY | O_DIRECTORY, 0)) >= 0) {
+		while ((n = getdirentries(fd, buf, sizeof(buf), &position)) > 0) {
+			for (ssize_t at = 0; at < n; at += ((struct dirent *)(buf + at))->d_reclen) {
+				const char *name = ((struct dirent *)(buf + at))->d_name;
+				off_t inner_position = 0;
+				ssize_t m;
+				int dfd;
+
+				if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0 || !path_join(dir, sizeof(dir), LS_DAEMONS, name) ||
+				    strlen(dir) + sizeof("/Library/Caches") > sizeof(dir)) {
+					continue;
+				}
+				strcpy(dir + strlen(dir), "/Library/Caches");
+				if ((dfd = open(dir, O_RDONLY | O_DIRECTORY, 0)) < 0) {
+					continue;
+				}
+				while ((m = getdirentries(dfd, inner, sizeof(inner), &inner_position)) > 0) {
+					for (ssize_t i = 0; i < m; i += ((struct dirent *)(inner + i))->d_reclen) {
+						const char *file = ((struct dirent *)(inner + i))->d_name;
+
+						if (is_launchservices_file(file) && count < 16 &&
+						    path_join(doomed[count], sizeof(doomed[count]), dir, file)) {
+							count++;
+						}
+					}
+				}
+				close(dfd);
+			}
+		}
+		close(fd);
+	}
+	for (unsigned i = 0; i < count; i++) {
+		(void)unlink(doomed[i]);
+	}
+	printf("  LaunchServices' database (%u files) left for lsd to make again: %s\n", count,
+	    forced ? "ls_reset=1" : !have_now ? "this system image has no identity" : "made under another system image");
+	if (have_now && (fd = open(IMAGE_ID_KEPT, O_WRONLY | O_CREAT | O_TRUNC, 0644)) >= 0) {
+		(void)write(fd, now, strlen(now));
+		(void)write(fd, "\n", 1);
+		close(fd);
+	}
+}
+
 static void
 restore_var(void)
 {
@@ -1213,15 +1876,54 @@ restore_var(void)
 	char *argv[3];
 	int status = 0;
 	pid_t pid;
+	struct stat st;
 
+	if (var_kept) {
+		return;                 /* /private/var is the HFS Plus volume on the flash (var_hfs=): nothing to put back */
+	}
+	if (var_is_apfs && stat(VAR_APFS_MOVED, &st) == 0) {
+		printf("\n-- the data volume: on the flash (APFS), as the last boot left it --\n");
+		/*
+		 * ...but for MobileGestalt's cache of its answers, which it makes again when it is missing: the store never
+		 * kept it (var_store.c's SKIP), since here the hardware is what the boot-args say it is -- a boot with cam=5
+		 * after boots without it had "still-camera" false, SpringBoard no camera on the lock screen (29.11). A phone's
+		 * cache is made again when its system changes; this one's hardware changes from boot to boot.
+		 */
+		if (unlink(MG_CACHE) == 0) {
+			printf("  MobileGestalt's cache of answers dropped, to be made anew from this boot's device tree\n");
+		}
+		/*
+		 * boot-arg var_set_aside=PATH: a directory of the volume that reads back an I/O error (a reset in the middle of a
+		 * write tore it: /private/var/mobile/Containers/Data/InternalDaemon, 10 December) renamed out of the way, PATH.damaged,
+		 * so that what owns it makes it anew; only its parent's entry is written, nothing of it is read
+		 */
+		{
+			const char *aside = boot_arg("var_set_aside");
+			static char to[600];
+
+			int dots = 0;
+
+			for (const char *c = aside; aside != NULL && *c != 0; c++) {
+				dots |= c[0] == '.' && c[1] == '.';
+			}
+			if (aside != NULL && strncmp(aside, "/private/var/", 13) == 0 && !dots &&
+			    strlen(aside) + sizeof(".damaged") < sizeof(to)) {
+				strcpy(to, aside);
+				strcpy(to + strlen(to), ".damaged");
+				printf("  var_set_aside: %s -> %s: %s\n", aside, to, rename(aside, to) == 0 ? "done" : strerror(errno));
+			}
+		}
+		launchservices_for_this_image();
+		return;
+	}
 	if (wanted != NULL && strcmp(wanted, "new") == 0) {
 		/* var_store=new: begun anew, the store not read -- what another system left in it (iOS 16.5's data
 		 * volume under iOS 27 has its data migrator run instead of SpringBoard) -- and saved at the end as with 1 */
 		printf("\n-- the data volume: a new one (var_store=new), the store not read --\n");
-		return;
+		goto moved;
 	}
 	if (wanted == NULL || strcmp(wanted, "1") != 0) {
-		return;
+		goto moved;
 	}
 	printf("\n-- the data volume of the last boot --\n");
 	argv[0] = (char *)in_image("/bin/var_store");
@@ -1235,6 +1937,17 @@ restore_var(void)
 	}
 	if (pid < 0 || wait4(pid, &status, 0, NULL) != pid || !WIFEXITED(status)) {
 		printf("  var_store did not run\n");
+	}
+moved:
+	/* the volume on the flash: what the store had is in it now, for good (it is not unpacked again) */
+	if (var_is_apfs) {
+		int fd = open(VAR_APFS_MOVED, O_WRONLY | O_CREAT, 0644);
+
+		if (fd >= 0) {
+			close(fd);
+		}
+		(void)mini_syscall(36 /* SYS_sync */, 0, 0, 0, 0, 0, 0);
+		printf("  the data volume on the flash (APFS) from now on: %s\n", fd >= 0 ? "moved in" : strerror(errno));
 	}
 }
 
@@ -2124,6 +2837,162 @@ configure_vnodes(void)
 	}
 }
 
+/*
+ * The audio server's plug-ins when the root is a system image of ours (/sbin/launchd.darwin; stage0dsu switched to it
+ * and this image is on /hakios): its HAL directory has ours alone -- the image's pruning left Apple's Bluetooth one out,
+ * and with it no audio goes to Bluetooth headphones or speakers ("no available xpc client connections" in bluetoothd).
+ * root26-darwin.sh puts both in this image's /hal; bound over the system's here, before launchd starts the audio server.
+ */
+static void
+system_image_hal(void)
+{
+	struct stat st;
+
+	if (stat("/sbin/launchd.darwin", &st) != 0 || stat("/hakios/hal/BTAudioHALPlugin.driver", &st) != 0) {
+		return;
+	}
+	check(bind_dir("/hakios/hal", "/System/Library/Audio/Plug-Ins/HAL"),
+	    "our audio device and Apple's Bluetooth one on the HAL directory");
+}
+
+/*
+ * VideoToolbox's decoders when the root is a system image of ours: Apple's are in the shared cache and the directory
+ * has two metallibs; root26-darwin.sh puts those and ours (ExampleIPB.videodecoder, a name on VideoToolbox's list that
+ * no iOS build ships: components/video/video_decoder.c) in this image's /videodecoders, bound over the system's here.
+ */
+static void
+system_image_video(void)
+{
+	struct stat st;
+
+	if (stat("/sbin/launchd.darwin", &st) != 0 || stat("/hakios/videodecoders/ExampleIPB.videodecoder", &st) != 0) {
+		return;
+	}
+	check(bind_dir("/hakios/videodecoders", "/System/Library/VideoDecoders"), "our video decoder on VideoDecoders");
+}
+
+/*
+ * Applications added to a system image of ours without writing it: /private/var/jb/Applications (the data volume,
+ * written over SSH) over the system's /Applications as a union mount, through which the system's own are found
+ * below. iOS 27's LaunchServices registers an application only from an installer's record or from the system's
+ * /Applications ("You cannot use -[LSApplicationWorkspace registerApplicationDictionary:] to register applications
+ * anymore": uicache no longer works), so an application put there is a system application from the next boot on.
+ */
+/* every FROM/NAME ending in SUFFIX that TO/NAME is not yet: copied (root's, 0644); how many */
+static int
+copy_missing_with_suffix(const char *from, const char *to, const char *suffix)
+{
+	char buf[4096], src[1100], dst[1100];
+	off_t position = 0;
+	ssize_t n;
+	struct stat st;
+	int fd = open(from, O_RDONLY | O_DIRECTORY, 0), copied = 0;
+	size_t ls = strlen(suffix), lf = strlen(from), lt = strlen(to);
+
+	if (fd < 0) {
+		return 0;
+	}
+	while ((n = getdirentries(fd, buf, sizeof(buf), &position)) > 0) {
+		for (ssize_t at = 0; at < n; at += ((struct dirent *)(buf + at))->d_reclen) {
+			const char *name = ((struct dirent *)(buf + at))->d_name;
+			size_t ln = strlen(name);
+
+			if (ln <= ls || strcmp(name + ln - ls, suffix) != 0 || lf + ln + 2 > sizeof(src) || lt + ln + 2 > sizeof(dst)) {
+				continue;
+			}
+			memcpy(src, from, lf);
+			src[lf] = '/';
+			memcpy(src + lf + 1, name, ln + 1);
+			memcpy(dst, to, lt);
+			dst[lt] = '/';
+			memcpy(dst + lt + 1, name, ln + 1);
+			if (stat(dst, &st) != 0) {
+				copied += copy_file(src, dst, 0644, 0, 0);
+			}
+		}
+	}
+	close(fd);
+	return copied;
+}
+
+/* the window server's Metal stages kept by mount_writable() (/private/var/hakios/metal-stages) on the plug-in's seed */
+static void
+system_image_metal_stages(void)
+{
+	struct stat st;
+
+	if (stat("/sbin/launchd.darwin", &st) != 0 || stat("/hakios/share/hakios-metal-cache", &st) != 0 ||
+	    stat("/private/var/hakios/metal-stages", &st) != 0) {
+		return;
+	}
+	/*
+	 * (the image's own seed first copied in where the kept ones lack it: bound over, it was hidden -- a RAM boot keeps
+	 * nothing, so every stage of the seed was compiled again at every boot. metal_seed_merge=0: as before)
+	 */
+	{
+		const char *merge = boot_arg("metal_seed_merge");
+
+		if (merge == NULL || strcmp(merge, "0") != 0) {
+			printf("  Metal stages of the image's seed added to the kept ones: %d\n",
+			    copy_missing_with_suffix("/hakios/share/hakios-metal-cache", "/private/var/hakios/metal-stages", ".stage"));
+		}
+	}
+	check(bind_dir("/private/var/hakios/metal-stages", "/hakios/share/hakios-metal-cache"),
+	    "the kept Metal stages (/private/var/hakios/metal-stages) on the plug-in's seed");
+}
+
+static void
+system_image_applications(void)
+{
+	struct stat st;
+	int ok;
+
+	if (stat("/sbin/launchd.darwin", &st) != 0 || stat("/private/var/jb/Applications", &st) != 0) {
+		return;
+	}
+	ok = mount("bindfs", "/Applications", MNT_RDONLY | MNT_UNION, (void *)"/private/var/jb/Applications") == 0;
+	if (!ok) {
+		printf("  bindfs /private/var/jb/Applications on /Applications, union: %s\n", strerror(errno));
+	}
+	check(ok, "the applications in /private/var/jb/Applications among the system's own");
+	/*
+	 * The ringtones: the pruned system image leaves /Library/Ringtones out (darwin/tools/select-system.py skipped
+	 * it), and Settings' Ringtone page then plays nothing and falls back to Reflection. A copy kept on the data volume
+	 * (/private/var/hakios/Library/Ringtones, put there over SSH) is bound over it, until a system image carries them.
+	 */
+	{
+		struct stat rt;
+
+		/* (the pruned image has no /Library/Ringtones to mount on: /private/var/hakios/Library is laid over /Library as a
+		 * union, as /Applications is above, and the system's own entries of /Library are found below it) */
+		if (stat("/private/var/hakios/Library/Ringtones/Reflection.m4r", &rt) == 0) {
+			int union_ok = mount("bindfs", "/Library", MNT_RDONLY | MNT_UNION, (void *)"/private/var/hakios/Library") == 0;
+
+			if (!union_ok) {
+				printf("  bindfs /private/var/hakios/Library on /Library, union: %s\n", strerror(errno));
+			}
+			check(union_ok, "the ringtones (/private/var/hakios/Library) among /Library's own");
+		}
+	}
+}
+
+/*
+ * Launchd jobs added to a system image of ours without installing it again (4.3 GB through Android): launchd takes
+ * its jobs from the cache in System/Library/xpc (launchd.plist), not from the LaunchDaemons directory, so this image's
+ * /jobcache -- the installed image's xpc directory with the extra jobs in its cache (root26-darwin.sh, EXTRA_JOBS) --
+ * is bound over it, before the rc file starts launchd.
+ */
+static void
+system_image_jobcache(void)
+{
+	struct stat st;
+
+	if (stat("/sbin/launchd.darwin", &st) != 0 || stat("/hakios/jobcache/launchd.plist", &st) != 0) {
+		return;
+	}
+	check(bind_dir("/hakios/jobcache", "/System/Library/xpc"), "this image's launchd job cache (extra jobs) on the system's");
+}
+
 int
 main(int argc, char **argv, char **envp)
 {
@@ -2175,6 +3044,11 @@ main(int argc, char **argv, char **envp)
 	printf("\n=== %d checks, %d failed ===\n", checks, failures);
 	/* daemons that do not run as root get the console as their standard error too */
 	chmod("/dev/console", 0666);
+	system_image_hal();
+	system_image_video();
+	system_image_applications();
+	system_image_metal_stages();
+	system_image_jobcache();
 	configure_inject();
 	configure_vnodes();
 	run_rc(in_image("/etc/rc"));

@@ -221,7 +221,7 @@ extent_is_ours(struct apfs_btree *er, uint64_t stream_id, uint64_t phys, uint64_
 	}
 	if (rec.val == NULL || rec.val_len < 20) {
 		*why = "an extent-reference record too short to be one";
-		return EIO;
+		return apfs_eio_at(__FILE__, __LINE__);
 	}
 	len = w_le64(rec.val) & APFS_PEXT_LEN_MASK;
 	owner = w_le64(rec.val + 8);
@@ -268,7 +268,7 @@ block_out(struct apfs_nx *nx, uint64_t block, const uint8_t *data, uint8_t *scra
 	if (memcmp(scratch, data, nx->block_size) != 0) {
 		apfs_log("block %llu read back as something else than it was written\n",
 		    (unsigned long long)block);
-		return EIO;
+		return apfs_eio_at(__FILE__, __LINE__);
 	}
 	return 0;
 }
