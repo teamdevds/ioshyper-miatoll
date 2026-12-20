@@ -104,7 +104,7 @@ float isp_sharpness(const struct hakios_camera_frame *f, const uint8_t *raw, flo
 /* the part of the frame a picture of this size is made of, in 2x2 cells */
 void isp_crop(const struct isp *isp, const struct hakios_camera_frame *f, uint32_t width, uint32_t height, uint32_t *x0, uint32_t *y0,
     uint32_t *cw, uint32_t *ch);
-/* the levels, from every 4th cell of every 4th pair of lines (with the processor's lens shading and white balance, if isp) */
+/* the levels, from every 8th cell of every 8th pair of lines (with the processor's lens shading and white balance, if isp) */
 void isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, struct isp_stats *s);
 /* the exposure for the frames to come: true, and the command filled in, when it should change */
 bool isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *s, struct hakios_camera_command *c);

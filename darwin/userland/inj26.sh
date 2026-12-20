@@ -44,7 +44,7 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios.dylib -framework CoreFounda
 # the status bar's clock past the hole punch: components/statusbar/inject_statusbar.c (16.5's statusbar.c checks 16.5's addresses)
 # (what it knows of each board, user_boards.h, is made from the device packages that are there now)
 "$RN/../tools/boards.py" gen --out "$O/boards" > /dev/null
-$DYN "${SB_DEFS[@]}" -DHAKIOS_POSTER_SWITCHER=1 -dynamiclib -install_name /hakios/lib/libhakios-sb.dylib -framework CoreFoundation -framework IOKit -lobjc -o "$O/libhakios-sb.dylib" "$O/src/inject_sb.c" -I"$O/boards" "$RN/../components/statusbar/inject_statusbar.c" "$RN/../components/flashlight/sb_flashlight.c" "$RN/../components/statusbar/sb_cellular.c" "$RN/../components/rear/sb_rear.c"
+$DYN "${SB_DEFS[@]}" -DHAKIOS_POSTER_SWITCHER=1 -dynamiclib -install_name /hakios/lib/libhakios-sb.dylib -framework CoreFoundation -framework IOKit -lobjc -F"$SDK/System/Library/PrivateFrameworks" -weak_framework CMPhoto -o "$O/libhakios-sb.dylib" "$O/src/inject_sb.c" -I"$O/boards" "$RN/../components/statusbar/inject_statusbar.c" "$RN/../components/flashlight/sb_flashlight.c" "$RN/../components/statusbar/sb_cellular.c" "$RN/../components/rear/sb_rear.c" "$RN/userland/heic_vt.c"
 # (components/flashlight/sb_flashlight.c: Control Center's and the lock screen's flashlight, built in 11-24 -- was the tweak
 # Enable Flashlight 1.3; components/statusbar/sb_cellular.c: the status bar's signal and carrier from the kernel's modem,
 # built in 11-24 -- was the tweak Enable Status Bar 2.2, its offsets dropped)
@@ -93,7 +93,9 @@ $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-homescreen.dylib
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-island.dylib -framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics -lobjc -o "$O/libhakios-island.dylib" "$RN/../components/island/sb_island.m"
 # Camera.app's preview given a size where AVFoundation leaves it none (components/camera/src/inject_camera_app.c)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-camapp.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-camapp.dylib" "$RN/../components/camera/src/inject_camera_app.c"
-# (libhakios-statusbar.dylib, in every application, also names an uncaught exception on the console: darwin/userland/uncaught.c)
+# (libhakios-statusbar.dylib, in every application, also names an uncaught exception on the console: darwin/userland/uncaught.c,
+# and has HEIC pictures decoded by VideoToolbox rather than its tile decoder, which fails here: darwin/userland/heic_vt.c --
+# in SpringBoard too, through libhakios-sb.dylib)
 # the App Store's SAP (Mescal) signature, made by the host's sapd, and the storefront it answers with
 # (components/apple-id/src/inject_mescal.m and inject_store.c; root26-darwin.sh STOREFRONT=1 injects them into the store daemons)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-mescal.dylib -framework Foundation -lobjc -fobjc-arc -o "$O/libhakios-mescal.dylib" "$RN/../components/apple-id/src/inject_mescal.m"
@@ -117,13 +119,23 @@ $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-followup.dylib -
 # short-circuits activation state to "Activated" (ported from 16.5; unblocked the App Store there). The
 # never-set-up device is otherwise Unactivated, which a real browsing iPhone never is. (root26 INJECT_MORE)
 $DYN -fblocks -dynamiclib -install_name /hakios/lib/libhakios-mad.dylib -framework CoreFoundation -lobjc -Wl,-undefined,dynamic_lookup -o "$O/libhakios-mad.dylib" "$RN/../components/apple-id/src/inject_mad.c"
+# fairplayd.H2 declines to serve FairPlay on this SEP-less device and exits at once, so an AMS thread
+# blocks for ever on a FairPlay MIG RPC and the App Store bootstrap stalls behind it. Injected into
+# fairplayd.H2 (root26 STOREFRONT), this takes com.apple.fairplayd over and answers every routine with
+# a MIG error, so every AMS FairPlay call fails fast and the catalog proceeds
+# (components/apple-id/first-generation/inject_fairplay.c).
+$DYN -fblocks -dynamiclib -install_name /hakios/lib/libhakios-fairplay.dylib -framework CoreFoundation -framework IOKit -lobjc -Wl,-undefined,dynamic_lookup -o "$O/libhakios-fairplay.dylib" "$RN/../components/apple-id/first-generation/inject_fairplay.c"
 # the layer tree of any application on the notification com.hakios.layers (rwtouch notify): inject_sb.c alone, which in a
 # program that is not SpringBoard does only that (root26-darwin.sh LAYERS="NAME ...")
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-layers.dylib -framework CoreFoundation -framework IOKit -lobjc -o "$O/libhakios-layers.dylib" "$O/src/inject_sb.c"
-$DYN -dynamiclib -install_name /hakios/lib/libhakios-statusbar.dylib -framework CoreFoundation -framework IOKit -lobjc -o "$O/libhakios-statusbar.dylib" -I"$O/boards" "$RN/../components/statusbar/inject_statusbar.c" "$RN/userland/uncaught.c"
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-statusbar.dylib -framework CoreFoundation -framework IOKit -lobjc -F"$SDK/System/Library/PrivateFrameworks" -weak_framework CMPhoto -o "$O/libhakios-statusbar.dylib" -I"$O/boards" "$RN/../components/statusbar/inject_statusbar.c" "$RN/userland/uncaught.c" "$RN/userland/heic_vt.c"
 # the audio server's output device (AudioServerPlugIn, arm64e: the audio server is): the speaker route and its
 # volume, Control Center's slider included; the samples go to /dev/hakios-audio when the kernel has it
 $DYN -DHAKIOS_IOS27 -bundle -framework CoreFoundation -o "$O/HakiosAudio" "$RN/../components/audio/audio_plugin.c"
+# VideoToolbox's decoder for the phone's video hardware (components/video/video_decoder.c; arm64e: every process that
+# decodes video loads it, as /System/Library/VideoDecoders/ExampleIPB.videodecoder: init's system_image_video())
+$DYN -bundle -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework IOKit -framework IOSurface -framework VideoToolbox -o "$O/HakiosVideo" "$RN/../components/video/video_decoder.c" ||
+	echo "inj26: HakiosVideo (our hardware decoder) NOT built: its __ptrauth fields need clang 21; FFmpeg video meanwhile" >&2
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-app.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-app.dylib" "$O/src/inject_app.c"
 # the tweak loader of the package manager's prefix (components/tweaks/inject_tweaks.c, as on 16.5): SpringBoard's library
 # opens it when there is a /var/jb (inject_sb.c, load_tweaks), and etc/inject.conf names it for Settings
@@ -131,7 +143,7 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-tweaks.dylib -framework Cor
 # ... and a tweak to check that path with (components/tweaks/tweak_test.c: Settings, hooked through ElleKit)
 $DYN -dynamiclib -install_name /var/jb/usr/lib/TweakInject/hakios-tweaktest.dylib -lobjc -o "$O/hakios-tweaktest.dylib" "$RN/../components/tweaks/tweak_test.c"
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-console.dylib -o "$O/libhakios-console.dylib" "$RN/userland/console_log.c"
-$DYN -dynamiclib -install_name /hakios/lib/libhakios-poster.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-poster.dylib" "$RN/../components/wallpaper/inject_poster.c"
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-poster.dylib -framework CoreFoundation -framework ImageIO -lobjc -o "$O/libhakios-poster.dylib" "$RN/../components/wallpaper/inject_poster.c"
 # (2026-11-27) the wallpaper editor's host side, said: Settings' PRUISModalController, SpringBoard's poster editing overlay,
 # the hosted scene's layers and context ids (components/wallpaper/inject_posterhost.c; log only)
 # (2026-11-28) the gallery's tile requests in PosterBoard, counted; captures do not wait for widgets (inject_gallerytrace.c)
@@ -140,6 +152,9 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-gallerytrace.dylib -framewo
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-snapformat.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-snapformat.dylib" "$RN/../components/wallpaper/inject_snapformat.c"
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-posterhost.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-posterhost.dylib" "$RN/../components/wallpaper/inject_posterhost.c"
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-wallpaper.dylib -framework Foundation -framework QuartzCore -framework CoreGraphics -lobjc -o "$O/libhakios-wallpaper.dylib" "$RN/../components/wallpaper/inject_wallpaper.m"
+# BlueTool: bluetoothd's "boot" and "init" answered by what the kernel did with the WCN6750's Bluetooth
+# (darwin/userland/inject_bluetool.c)
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-bluetool.dylib -o "$O/libhakios-bluetool.dylib" "$RN/userland/inject_bluetool.c"
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-backlight.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-backlight.dylib" "$RN/../components/brightness/inject_backlight.c"
 # the flashlight and the camera in cameracaptured, iOS 27's camera daemon: the kernel's /dev/hakios-torch and
 # /dev/hakios-camera (components/camera/src/inject_capture.c; the capture device and its picture processor are 16.5's,
@@ -167,8 +182,33 @@ fi
 $DYN -dynamiclib -install_name /hakios/lib/liblocationd-silo.dylib -lobjc -o "$O/liblocationd-silo.dylib" "$RN/../components/location/inject_locationd.c"
 # (12-08) wifid: Wallet's Wi-Fi passes answered as none without passd, which never answers here and held auto-join (components/wifi/inject_wifid.c)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-wifid.dylib -lobjc -o "$O/libhakios-wifid.dylib" "$RN/../components/wifi/inject_wifid.c"
+# CoreBluetooth's synchronous requests answered at once while there is no Bluetooth (components/bluetooth/inject_nobt.c: chronod)
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-nobt.dylib -framework CoreFoundation -framework IOKit -lobjc -o "$O/libhakios-nobt.dylib" "$RN/../components/bluetooth/inject_nobt.c"
+# BlueTool's boot contract answered for the controller the kernel has started, in Apple's BlueTool's place
+# (components/bluetooth/bluetool.c: a system image whose job still runs /usr/sbin/BlueTool)
+$DYN -DHAKIOS_BLUETOOL_LIBRARY -fblocks -dynamiclib -install_name /hakios/lib/libhakios-bluetool.dylib -framework CoreFoundation \
+	-framework IOKit -o "$O/libhakios-bluetool.dylib" "$RN/../components/bluetooth/bluetool.c"
 # the brightness slider and Auto-Brightness to the kernel's hw.backlight (any device: components/brightness/inject_brightness.c)
 $DYN -fblocks -dynamiclib -install_name /hakios/lib/libhakios-brightness.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-brightness.dylib" "$RN/../components/brightness/inject_brightness.c"
+# the audio and haptics libraries' 24 MHz clock made the real one (components/audio/inject_timebase.c: haptics came ~45 s late)
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-timebase.dylib -o "$O/libhakios-timebase.dylib" "$RN/../components/audio/inject_timebase.c"
+# wifid: scan results given the timestamp the ioctl path leaves out (components/wifi/inject_scan_timestamp.m: auto-join
+# dropped every result as too old)
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-scanage.dylib -lobjc -o "$O/libhakios-scanage.dylib" "$RN/../components/wifi/inject_scan_timestamp.m"
+# Weather's saved state written in the order it is read (WeatherCore's AppConfiguration and five pieces of
+# Weather's forecasts), so it reads back at launch with the city's sky (24B119 only: darwin/userland/inject_weather.c
+# checks every word first and leaves another build alone)
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-weather.dylib -o "$O/libhakios-weather.dylib" "$RN/userland/inject_weather.c"
+# gpsd's GNSS device, in place of the iPhone 11's libolaf on the baseband's PCIe (components/location/gnss_device.cpp: C++,
+# gnss::Device's 62-slot vtable; linked two-level to the two system libraries whose calls it interposes in gpsd)
+${DYN/xnu-clang/xnu-clang++} -std=c++17 -fvisibility=hidden -dynamiclib -install_name /hakios/lib/libhakios-gnss.dylib \
+	-o "$O/libhakios-gnss.dylib" "$RN/../components/location/gnss_device.cpp" "$RN/../components/location/tbd/libPCITransport.tbd" \
+	"$RN/../components/location/tbd/libTelephonyUtilDynamic.tbd"
+# locationd: a dead client's registration, CoreGPS's transport choice, a nil bundle path, fairplayd's lookup, the
+# compass and the device's motion on the application processor, the phone's step counter
+# (components/location/inject_locationd_gnss.c; linked two-level to CoreGPS for the one Swift function it replaces)
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-locationd.dylib -framework CoreFoundation -o "$O/libhakios-locationd.dylib" \
+	"$RN/../components/location/inject_locationd_gnss.c" "$RN/../components/location/tbd/CoreGPS.tbd"
 # (11-26, r7-files) Files: no crash on a missing boot volume node, and why it is missing (components/files/inject_files.mm)
 # (ios-hyper) the document icons: drawn by gen-doc-pages.py, or DOC_PAGES_H=FILE (a picture of your own, never published)
 mkdir -p "$OBJ/files-gen"
@@ -190,6 +230,8 @@ $DYN -O2 -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-spotlight.dy
 $DYN -dynamiclib -fobjc-arc -framework Foundation -framework CoreMotion -framework CoreLocation -lobjc -install_name /hakios/lib/libhakios-motion.dylib -o "$O/libhakios-motion.dylib" "$RN/../components/sensors/motion.m"
 $DYN -dynamiclib -fobjc-arc -framework Foundation -lobjc -install_name /hakios/lib/libhakios-crashlog.dylib -o "$O/libhakios-crashlog.dylib" "$RN/../components/debug/crashlog.m"
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-oslog.dylib -o "$O/libhakios-oslog.dylib" "$RN/../components/debug/oslog_relaunch.c"
+# (Note 9S, 12-19) the same with its os_log thrown away rather than on the console: for wifid in normal images
+$DYN -dynamiclib -DHAKIOS_OSLOG_SINK='"/dev/null"' -install_name /hakios/lib/libhakios-oslogq.dylib -o "$O/libhakios-oslogq.dylib" "$RN/../components/debug/oslog_relaunch.c"
 # (12-07) libstdc++.6 for PUBG Mobile: libc++ and libc++abi re-exported + the 28 old GNU C++ functions it binds
 $DYN -x c++ -std=c++17 -dynamiclib -install_name /usr/lib/libstdc++.6.dylib -compatibility_version 7.0.0 \
 	-current_version 104.1.0 -Wl,-reexport-lc++ -Wl,-reexport-lc++abi -o "$O/libstdc++.6.dylib" "$RN/../components/compat/stdcxx/gnu_compat.cpp"
@@ -199,10 +241,11 @@ xnu-clang -target arm64-apple-ios16.0 -isysroot "$SDK" --ld-path="$DARWIN_LD" -O
 	-o "$FULLFSYNC_TMP/libhakios-fullfsync.dylib" "$RN/../components/store/fullfsync.c"
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-storeget.dylib -framework Foundation -framework UIKit -framework QuartzCore \
 	-framework CoreGraphics -lobjc -o "$O/libhakios-storeget.dylib" "$RN/../components/store/hakios_get.m" "$RN/../components/store/hakios_account.m"
-for f in "$O"/*.dylib "$O/HakiosAudio"; do
+for f in "$O"/*.dylib "$O/HakiosAudio" "$O/HakiosVideo"; do
 	# (ios-hyper) not ours to strip here: the plain arm64 fullfsync of an earlier run (made again below) and Turnip, which
 	# external/turnip/build.sh puts in $OBJ finished -- a second run of this script found them here
 	case $(basename "$f") in libhakios-fullfsync.dylib|libvulkan_freedreno.dylib) continue;; esac
+	[ -e "$f" ] || continue         # (miatoll port: HakiosVideo may be missing, see above)
 	# (the video decoder runs on the phone as linked, not stripped: kept that way, the build the phone was tested with)
 	[ "$(basename "$f")" = libhakios-videodec.dylib ] || pac_strip "$f"
 	"$LDID" -S "$f"

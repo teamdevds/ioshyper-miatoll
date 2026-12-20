@@ -512,7 +512,10 @@ static int register_app_once(NSString *app, NSString *bid)
    though the kernel takes any signature. */
 static const char *ldid_path(void)
 {
-	static const char *const paths[] = { "/hakios/bin/ldid", "/var/jb/usr/bin/ldid" };
+	/* (Note 9S, 2026-12-18) the prefix's first: the small image's /hakios/bin/ldid dies with "Illegal instruction" on this
+	   phone's SM7125 (Kryo 465: ARMv8.2), so every install ended "Could not sign"; Procursus' own ldid 2.1.5 in /var/jb signs
+	   the same app. The image's one stays the fallback for a phone without the prefix. */
+	static const char *const paths[] = { "/var/jb/usr/bin/ldid", "/hakios/bin/ldid" };
 	for (unsigned i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
 		if (access(paths[i], X_OK) == 0)
 			return paths[i];

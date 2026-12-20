@@ -105,8 +105,8 @@ reads the battery through them.
 ## Where it runs
 
 Under a UEFI started with `fastboot boot`: [Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium)
-on the phones (`uefi/` at the repository's top has this phone's port and the changes the UEFI needs), stock firmware
-under QEMU.
+on the phones (the `hakios-uefi` repository has the two changes the UEFI needs, and a phone's device repository its own
+port), stock firmware under QEMU.
 
 ## What it writes to the phone's storage
 

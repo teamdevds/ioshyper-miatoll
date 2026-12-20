@@ -15,7 +15,8 @@ usage: [IOS=DIR] [WALLPAPER=COLOUR] [METAL=1] mkimage26.py [--min | --prune] [--
   --metal with the system's Metal libraries (.metallib), which select-system.py leaves out, for a boot
           with metal=1: CoreAnimation, Core Image and Metal Performance Shaders read their shaders from
           them (the machine-learning ones excepted: METAL_LEFT_OUT). About 0.3 GB more: an image for the
-          flash (darwin/tools/darwin-write.py), past what one fastboot download takes into RAM
+          flash (darwin/tools/darwin-write.py), past what one fastboot download takes into RAM; and so with
+          the frameworks' resources whole as well (flash_resource: models, tables; 2.6 GB more)
 
 /System/Library/Extensions/HakiosMetal.bundle leads to /hakios/lib/HakiosMetal.bundle, the plug-in Metal opens
 when the kernel names it (boot-arg metal=1; components/metal/plugin/plugin, built by darwin/userland/metal.sh into the small image).
@@ -36,6 +37,7 @@ import re
 import shutil
 import struct
 import subprocess
+import uuid
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
@@ -70,9 +72,15 @@ MIN_FILES = ['usr/lib/dyld', 'sbin/launchd', 'bin/ps', 'bin/df', 'usr/bin/uname'
              'System/Library/CoreServices/SystemVersion.plist']
 
 
-# (popsicle, 2026-11-23) the apps of Apple's default layout are kept (Maps, Music, Podcasts, Books, News, TV, Fitness,
-# Journal, Games, Watch, Translate, Freeform): the loader takes an image in pieces, so 4 GiB no longer bounds it
-PRUNED_APPS = ('Setup', 'SOSBuddy', 'Diagnostics', 'DiagnosticsService', 'ContinuityCaptureShieldUI')
+# (merge) ios-hyper kept Bridge (Watch) and SequoiaTranslator (Translate) as well (popsicle, 2026-11-23: "the loader takes
+# an image in pieces, so 4 GiB no longer bounds it"); miatoll's list below still prunes them (--prune only)
+# Only the apps that cannot work here or must not run are left out; the --metal image goes to the flash, which
+# has no 4 GiB download limit, so the user apps that merely take space (Maps, Music, Books, Podcasts, News,
+# AppleTV, Freeform, Journal, Fitness, Games) are KEPT and registered (uicache -a at boot, root26-ios.sh).
+# Still pruned: Setup (the Setup Assistant must not come up), Bridge (Apple Watch companion), SOSBuddy and
+# Diagnostics (no cellular/field diagnostics), SequoiaTranslator (Translate), ContinuityCaptureShieldUI.
+PRUNED_APPS = ('Setup', 'Bridge', 'SOSBuddy', 'Diagnostics', 'DiagnosticsService', 'SequoiaTranslator',
+               'ContinuityCaptureShieldUI')
 # What cannot work on this phone and is big (Darwin 27's image is 4.59 GB with the rules above, over the
 # 4 GiB - 1 that fastboot can send in one download): the RAW camera's neural networks, Metal portrait
 # filters, the A13 camera ISP's firmware, DriverKit
@@ -100,6 +108,10 @@ KEPT_FILES = ('System/Library/PrivateFrameworks/AppIntentSchemas.framework/AppIn
               'System/Library/PrivateFrameworks/MCCKitCategorization.framework/BlackPearlAssets/assets_BLACKPEARL_SPARROW/BlackPearlModelPackage/BlackPearl.mlpackage/Data/com.apple.CoreML/weights/weight.bin',
               'System/Library/PrivateFrameworks/MCCKitCategorization.framework/BlackPearlAssets/assets_BLACKPEARL_SPARROW/BlackPearlTSModelPackage/BlackPearlTS.mlpackage/Data/com.apple.CoreML/weights/weight.bin',
               'System/Library/PrivateFrameworks/MCCKitCategorization.framework/BlackPearlAssets/assets_BLACKPEARL_SPARROW/BlackPearlSenderModelPackage/BlackPearlSender.mlpackage/Data/com.apple.CoreML/weights/weight.bin')
+# Spotlight's ranking and query models: select-system.py leaves every .mlmodelc out, and without them the home
+# screen's search aborts as soon as results come back (-[L3ModelManager loadModel]: +[NSURL fileURLWithPath:nil],
+# "SpotlightResources could not find file paths parameter QueryUnderstanding"). 75 MB, all languages' bundles.
+KEPT_DIRS = ('System/Library/PrivateFrameworks/SpotlightResources.framework/',)
 # METAL=1: what the Metal driver (components/metal/src/metal_driver.m) needs that the rules above leave out. SpringBoard
 # makes an MPSImageGaussianBlur (Siri's orb) as soon as Metal has a device, and MetalPerformanceShaders asserts
 # without its kernels' libraries ("metallib not found: default.metallib for identifier
@@ -117,6 +129,40 @@ METAL_LEFT_OUT = ('System/Library/PrivateFrameworks/GESS.framework/', 'System/Li
                   'System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/MPSNeuralNetwork.framework/',
                   'System/Library/PrivateFrameworks/GPUToolsReplay.framework/')
 METAL = False
+# --metal is the image for the flash, with 8.4 GB of room (SYSTEM_END) rather than a RAM disk's: there the frameworks'
+# resources go in whole -- the machine-learning models, the .bin and .dat tables and whatever is bigger than SMALL,
+# which select-system.py leaves out for the RAM disk -- but for sound and video and other languages' strings (about
+# 2.6 GB more, 7.4 GB in all). Programs open them and stop when they are not there: MessagesBlastDoor, the sandbox
+# every incoming message is parsed in, aborted at each start without its categorization model (MCCKitCategorization's
+# BlackPearl.mlpackage weight.bin, 3.2 MB, left out as a model), and fileindexerd read no FileProvider defaults
+# (default_factors_COREOS_FPFS_*_fbs.bin, 2 and 16 KB, left out as .bin). The applications' models likewise (5 MB).
+FLASH_LEFT_OUT_EXT = ('.mov', '.mp4', '.m4a', '.caf', '.wav', '.aiff', '.pcm', '.heic')
+# ... and of the parts of /System/Library select-system.py leaves out for the RAM disk (SKIP_SYSTEM_LIBRARY), those that
+# are small, 0.4 GB together. The notification bundles among them: safetyalertsd makes its settings from the strings of
+# UserNotifications/Bundles/com.apple.safetyalerts.gen.bundle, and without the bundle a nil went into a dictionary and it
+# aborted at every start. The system placeholders too (AppPlaceholders, 80 MB): installd registers one with LaunchServices
+# for every application of the system that can be deleted and downloaded again, installed or not, and iOS 27's
+# wallpapers are such applications (Astronomy is AegirProxyApp, Emoji EmojiPoster, Color GradientPoster). PosterBoard
+# takes an application with no placeholder for an old one that is installed only while one of its wallpapers is in use:
+# the gallery had every one of them "not installed", a Get button, out of Featured, the previews never shown (29.11).
+# Still out: the language data and preinstalled assets (0.8 GB each), the watch faces (0.4 GB), the sounds (AUDIO
+# excepted).
+FLASH_SYSTEM_LIBRARY = tuple(f'System/Library/{name}/' for name in (
+    'UserNotifications', 'Assistant', 'AccessibilityBundles', 'VideoProcessors', 'ScreenReader', 'Photos',
+    'Carrier Bundles', 'NanoPreferenceBundles', 'ImagingNetworks', 'ProductDocuments', 'AppPlaceholders'))
+
+
+def flash_resource(rules, rel):
+    """--metal: a framework's resource (or an application's model) the flash has room for, beyond select-system.py"""
+    lproj = re.search(r'/([^/]+)\.lproj/', rel)
+    if lproj and not rules.language_kept(lproj.group(1)):
+        return False
+    if rel.startswith('Applications/'):
+        return '.mlmodelc/' in rel
+    if rel.startswith(FLASH_SYSTEM_LIBRARY):
+        return True
+    return rel.startswith(rules.FRAMEWORKS) and not rel.endswith('.metallib') and \
+        not rel.lower().endswith(FLASH_LEFT_OUT_EXT)
 
 
 def pruned(rel):
@@ -173,6 +219,8 @@ def trim_loctable(src, dst):
     # (CloudDocs' file provider) has its English CFBundleDisplayName ONLY in "en-iphoneos" -- dropped, Files showed the
     # Info.plist's raw "iCloudDrive" (3 of iOS 27.0's 7003 tables, 147 strings). The phone's platform kept, the others left out.
     # (2026-12-14) which languages: select-system.py language_kept (LANGUAGES)
+    # (miatoll) the '~' suffix also held InfoPlist.loctable's English ('en~iphone': MobilePhone, Preferences -- the Phone's
+    # long-press shortcut titles showed their keys, OPEN_RECENTS); language_kept takes the part before the '~'
     kept = {k: v for k, v in table.items() if k.startswith('Loc') or sel().language_kept(k)}
     with open(dst, 'wb') as f:
         plistlib.dump(kept, f, fmt=plistlib.FMT_BINARY)
@@ -243,8 +291,9 @@ def selection(minimal):
                 rel = 'Applications/' + rel[len(rules.STAGED_APPS):]
             elif rel.startswith('private/var/'):
                 continue
-            if rules.wanted_file(rel, os.path.getsize(full)) or rel in kept_files or \
-                    (METAL and rel.endswith('.metallib') and not rel.startswith(METAL_LEFT_OUT)):
+            if rules.wanted_file(rel, os.path.getsize(full)) or rel in kept_files or rel.startswith(KEPT_DIRS) or \
+                    (METAL and rel.endswith('.metallib') and not rel.startswith(METAL_LEFT_OUT)) or \
+                    (METAL and flash_resource(rules, rel)):
                 chosen.append((rel, full))
     for sub, prefix, skip in (('os', 'System/Cryptexes/OS/', ('System/Library/Caches/com.apple.dyld/', 'System/DriverKit/')),
                               ('app', 'System/Cryptexes/App/', ())):
@@ -291,6 +340,17 @@ def kept_lprojs():
     return made
 
 
+def device_target(target):
+    """a link's target as the phone resolves it: the extraction wrote 190 of the IPSW's absolute links with this
+    machine's path to the rootfs in front (/home/.../ios27/rootfs/System/...), which on the phone is nothing --
+    /System/Library/LocationBundles/MercuryPosterExtension.appex among them, and locationd, asked for authorization in
+    that bundle's name, failed CLAppMonitor's assert `bundle != nullptr` and died (the wallpaper gallery's crashes)"""
+    for host in sorted({ROOT.rstrip('/'), os.path.realpath(ROOT)}):
+        if target == host or target.startswith(host + '/'):
+            return target[len(host):] or '/'
+    return target
+
+
 def links(minimal):
     """the symbolic links of the root filesystem (all of them: they cost nothing)"""
     out = []
@@ -300,7 +360,7 @@ def links(minimal):
     # WirelessDiagnostics.bundle, ...): a daemon that names one as its bundle made locationd crash (strlen of a nil
     # bundlePath: a link that leads nowhere is "reachable" to NSURL, no bundle to NSBundle). The path inside the
     # image is iOS's own target.
-    hosts = tuple(sorted({ROOT.rstrip('/') + '/', os.path.realpath(ROOT) + '/'}))
+    # (device_target: ROOT as given and its real path, both)
     for dp, dn, fns in os.walk(ROOT):
         for name in dn + fns:
             full = os.path.join(dp, name)
@@ -308,12 +368,7 @@ def links(minimal):
                 rel = full[len(ROOT) + 1:]
                 if minimal and '/' in rel and not rel.startswith(('usr/lib/', 'System/Library/Frameworks/')):
                     continue
-                target = os.readlink(full)
-                for host in hosts:
-                    if target.startswith(host):
-                        target = target[len(host) - 1:]
-                        break
-                out.append((rel, target))
+                out.append((rel, device_target(os.readlink(full))))
     return out
 
 
@@ -557,11 +612,19 @@ def main():
     with ThreadPoolExecutor(os.cpu_count()) as pool:
         stripped = sum(pool.map(place, chosen))
     lprojs = kept_lprojs()
+    # an identity of this image, new at every build: var_store keeps LaunchServices' database across boots only while the
+    # image on the flash is the one it was made under, as Darwin makes it again after an update and not otherwise
+    # (init/var_store.c, launchservices_settle; init/init.c for a data volume on the flash)
+    with open(os.path.join(WORK, 'System/Library/CoreServices/HakiosImageID'), 'w') as f:
+        f.write(str(uuid.uuid4()).upper() + '\n')
     # launchd: ours first (stage0), Apple's as launchd.darwin
     os.replace(os.path.join(WORK, 'sbin/launchd'), os.path.join(WORK, 'sbin/launchd.darwin'))
     shutil.copy2(STAGE0, os.path.join(WORK, 'sbin/launchd'))
     for rel, target in links(minimal):
         dst = os.path.join(WORK, rel)
+        # (a link an earlier build left with the host's path in it is made again)
+        if os.path.islink(dst) and os.readlink(dst) != target and device_target(os.readlink(dst)) == target:
+            os.remove(dst)
         if os.path.lexists(dst) or rel.startswith('System/Library/LaunchDaemons'):
             continue
         os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -685,6 +748,25 @@ def main():
         if name.endswith(('.symbols', '.atlas')):
             continue
         os.link(os.path.join(CACHE, name), os.path.join(WORK, CACHE_DIR, name))
+    # SAPD_DIR (tools/sapd/build-ios.sh output): the on-phone SAP/Mescal signer (ios/userland/inject_mescal.m POSTs to it at
+    # 127.0.0.1:8099). sapd and its 37 MB SAP asset cache are too big for the RAM ramdisk (the loader's
+    # kernel+ramdisk download buffer is 62 MB), so they ride here on the darwin flash instead. The system part
+    # is mounted read only, which is all sapd needs: readCache only reads when the files are present. rc.jobs
+    # (ios/userland/root26-ios.sh, STOREFRONT=1) starts it with HOME=/usr/local/sapd-home.
+    sapd_dir = os.environ.get('SAPD_DIR')
+    if sapd_dir:
+        binary, cache = os.path.join(sapd_dir, 'sapd-ios'), os.path.join(sapd_dir, 'sap-cache')
+        if os.path.isfile(binary) and os.path.isdir(cache):
+            dst = os.path.join(WORK, 'usr/local/sapd')
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copy2(binary, dst)
+            os.chmod(dst, 0o755)
+            home = os.path.join(WORK, 'usr/local/sapd-home/Library/Caches/ipatool/sap')
+            os.makedirs(os.path.dirname(home), exist_ok=True)
+            shutil.copytree(cache, home)
+            print(f'mkimage26: sapd + SAP cache placed at /usr/local/sapd (from {sapd_dir})')
+        else:
+            print(f'mkimage26: SAPD_DIR={sapd_dir} has no sapd-ios/sap-cache; sapd left out', file=sys.stderr)
     system_extra()
     print(f'mkimage26: {len(chosen)} files ({stripped} arm64e Mach-Os rewritten by pacstrip), {lprojs} empty .lproj directories '
           f'(languages: {" ".join(sorted(sel().kept_languages() or ["all"]))}), cache from {CACHE}')

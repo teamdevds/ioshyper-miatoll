@@ -27,7 +27,9 @@ command -v rustup > /dev/null || ext_die "no rustup (https://rustup.rs)"
 RUSTUP_TOOLCHAIN=
 for tc in $(rustup toolchain list | awk '{print $1}'); do
 	[ "$(rustup run "$tc" rustc --version 2>/dev/null | awk '{print $2}')" = $RUST ] || continue
-	rustup target list --toolchain "$tc" --installed 2>/dev/null | grep -qx aarch64-apple-ios || continue
+	# (miatoll port: a linked toolchain -- Rust's standalone installer, rustup toolchain link -- has no target list; its
+	# sysroot holding the iOS standard library says the same)
+	[ -d "$(rustup run "$tc" rustc --print sysroot 2>/dev/null)/lib/rustlib/aarch64-apple-ios" ] || continue
 	RUSTUP_TOOLCHAIN=$tc; break
 done
 [ -n "$RUSTUP_TOOLCHAIN" ] || ext_die "no Rust $RUST with the iOS target: rustup toolchain install $RUST --target aarch64-apple-ios"

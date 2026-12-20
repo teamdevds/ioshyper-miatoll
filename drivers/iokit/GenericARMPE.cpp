@@ -15,6 +15,8 @@ extern "C" {
 }
 #include <machine/machine_routines.h>
 #include <IOKit/IOPlatformExpert.h>
+
+extern "C" void HakiosLightSensorPublish(IOService * platform);      /* BoardLightSensor.cpp */
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOCPU.h>
@@ -215,9 +217,16 @@ GenericARMPE::probe(IOService * provider, SInt32 * score)
 	return this;
 }
 
+static void findBootEpoch(void);
+
 bool
 GenericARMPE::start(IOService * provider)
 {
+	/*
+	 * The time of day from epoch= now, near the kernel's start, which is when the host took it: the first to ask the
+	 * time used to fix it, ~85 s later, and the phone's clock ran that much slow until the network set it right
+	 */
+	findBootEpoch();
 	if (!super::start(provider)) {
 		return false;
 	}
@@ -321,6 +330,8 @@ GenericARMPE::start(IOService * provider)
 
 	/* BSD looks the platform expert up by class (IOSecureBSDRoot). */
 	registerService();
+	/* the light sensor's service for MobileGestalt, with the DSP's sensors (BoardLightSensor.cpp) */
+	HakiosLightSensorPublish(this);
 	/*
 	 * The clock is this platform expert (getGMTTimeOfDay below). IOKitInitializeTime waits up to 30 s for a
 	 * resource "IORTC", which a real-time clock's driver publishes, before it sets the calendar: without it
@@ -374,6 +385,8 @@ GenericARMPE::start(IOService * provider)
 	MiniIOMobileFramebufferStart(this);
 	MiniAppleKeyStoreStart();
 	MiniIONetworkStackStart();
+	MiniFairPlayStart();
+	MiniIOHIDResourceStart();
 	return true;
 }
 

@@ -98,6 +98,8 @@
 #include <vm/vm_kern_xnu.h>  /* xnu-12377: the KMA flags and kmem_alloc moved to the internal header */
 #include <sys/board/audio.h>
 #include <sys/board/input.h>
+#include <sys/board/qrtr.h>
+#include <sys/board/motion.h>
 #include "kernel.h"
 #include "scm.h"
 #include "cache.h"
@@ -450,6 +452,41 @@ static struct block aoss = { "mailbox", 0, 0x400 };              /* where: the S
 
 static struct block ipcc = { "ipcc", 0, 0x1000 };                /* where: the SoC file's ipc { }, at the start */
 
+/*
+ * miatoll (SM7125, board "miatoll") has no IPCC. A doorbell there is a bit of one register of the APCS global block
+ * (dt: mailbox@17C00000, qcom,atoll-apcs-hmss-global, IPC at 0xc), which the SoC file's ipc { } ipcc names on that
+ * board: bit 0 the always-on processor (qcom,qmp-aop's irq-reg-base and irq-mask), bits 8 and 10 the audio DSP's
+ * GLINK and SMP2P (dt: the mboxes of qcom,glink/adsp and qcom,smp2p-adsp). The modem's driver (board/sm7150_mpss.c)
+ * rings bits 12 and 14 of the same register: a write of one bit rings only that one, nothing is read back or kept.
+ * The audio DSP's own rings come as interrupts nobody here takes: nothing is heard of them (heard() is "nobody"),
+ * and the steps look at the shared memory for what the audio DSP has done, as they do anyway. As the Darwin 16.5
+ * port of this phone did it (bsd/dev/hakios.adsp.c), where it ran.
+ */
+#define APCS_IPC                0x0c
+#define APCS_BIT_AOP            0
+#define APCS_BIT_GLINK          8
+#define APCS_BIT_SMP2P          10
+static bool bells_apcs;                 /* miatoll: set in hakios_adsp_init(), by the board's name */
+
+static void
+ring(uint32_t whom)
+{
+	if (bells_apcs) {
+		unsigned bit = whom >> 16 == IPCC_AOP ? APCS_BIT_AOP : (whom & 0xffff) == IPCC_GLINK ? APCS_BIT_GLINK : APCS_BIT_SMP2P;
+
+		wr(ipcc.base + APCS_IPC, 1u << bit);
+	} else {
+		wr(ipcc.base + IPCC_SEND, whom);
+	}
+}
+
+/* Who has rung us: IPCC's register; with the APCS doorbells, nobody (see above). */
+static uint32_t
+heard(void)
+{
+	return bells_apcs ? IPCC_NOBODY : rd(ipcc.base + IPCC_RECEIVED);
+}
+
 static struct {
 	uint32_t glink, smp2p, said;
 	uint64_t since;
@@ -464,7 +501,7 @@ static void
 doorbells(void)
 {
 	for (unsigned i = 0; i < 8; i++) {
-		uint32_t who = rd(ipcc.base + IPCC_RECEIVED);
+		uint32_t who = heard();
 
 		if (who == IPCC_NOBODY || who >> 16 != IPCC_LPASS) {
 			return;
@@ -499,7 +536,7 @@ mailbox_wait(uint32_t offset, uint32_t value, uint32_t ms)
 static void
 ring_aop(void)
 {
-	wr(ipcc.base + IPCC_SEND, IPCC_AOP << 16 | 0);
+	ring(IPCC_AOP << 16 | 0);
 }
 
 /* Linux's qmp_open(), as board/wifi.c does it; what is done already is found done. Under the mailbox's lock. */
@@ -649,7 +686,24 @@ rail_position(const char *name, uint32_t level, uint32_t *address)
 	int at;
 
 	if (cmd_db == NULL) {
-		cmd_db = (const struct cmd_db_header *)ml_io_map_unmappable(CMD_DB_PHYS, CMD_DB_SIZE, VM_WIMG_WCOMB);
+		vm_offset_t where = CMD_DB_PHYS;
+
+		if (bells_apcs) {
+			/*
+			 * miatoll: the boot loader leaves the database's address in the AOP's message RAM (dt: qcom,cmd-db@c3f000c:
+			 * two words, the address and the size, as Android's cmd-db.c reads them); the SoC file's is what it said
+			 * on this phone (0x80820000), used if the AOP says nothing
+			 */
+			vm_offset_t at = ml_io_map(0x0c3f0000, 0x1000);
+			uint32_t said = rd(at + 0xc), size = rd(at + 0x10);
+
+			ml_io_unmap(at, 0x1000);
+			printf("adsp: %u: the command database is at %#x, %#x bytes (the AOP says)\n", step, said, size);
+			if (said != 0) {
+				where = said;
+			}
+		}
+		cmd_db = (const struct cmd_db_header *)ml_io_map_unmappable(where, CMD_DB_SIZE, VM_WIMG_WCOMB);
 	}
 	if (!hakios_cmd_db_valid(cmd_db)) {
 		printf("adsp: %u: the boot loader's command database is not there\n", step);
@@ -766,7 +820,7 @@ step_survey(void)
 	    smem_item(479, &size) ? "there" : "NOT THERE", smem_item(480, &size) ? "there" : "not there (the DSP makes it)");
 	show_crash_reason();
 	need(&ipcc);
-	printf("adsp: %u: the doorbells say %#x\n", step, rd(ipcc.base + IPCC_RECEIVED));
+	printf("adsp: %u: the doorbells say %#x\n", step, heard());
 	return smem_partition(SMEM_US, SMEM_ADSP, &size, &size) != 0;
 }
 
@@ -933,7 +987,7 @@ step_firmware(void)
 	struct elf_segment segment;
 	const uint8_t *header;
 	uint64_t size = 0, files = 0;
-	uint32_t count, hashes = 0, lowest = ~0u, highest = 0;
+	uint32_t count, hashes = 0, lowest = ~0u, highest = 0, linked = ~0u;
 
 	announce("find the audio DSP's image in the small image or on the root, and check it against its own header");
 	image_forget();
@@ -949,12 +1003,34 @@ step_firmware(void)
 		printf("adsp: %u: adsp.mdt is not such a header (%llu bytes)\n", step, size);
 		goto fail;
 	}
+	if (bells_apcs) {
+		/*
+		 * miatoll: where the image was linked is its lowest segment. Its image is relocatable (linked at 0x90b00000, its
+		 * Android reserves 0x91100000): loaded as Linux's qcom_mdt_load() loads one, each segment at its distance from
+		 * that lowest one into the DSP's memory; TrustZone is told the memory, and relocates it (Darwin 16.5).
+		 */
+		for (uint32_t i = 0; i < count; i++) {
+			mdt_segment(header, i, &segment);
+			if (mdt_loaded(&segment) && segment.paddr < linked) {
+				linked = segment.paddr;
+			}
+		}
+		if (linked == ~0u) {
+			linked = ADSP_MEMORY;
+		}
+		if (linked != ADSP_MEMORY) {
+			printf("adsp: %u: the image is linked at %#x and goes to %#x\n", step, linked, ADSP_MEMORY);
+		}
+	}
 	for (uint32_t i = 0; i < count; i++) {
 		char name[16];
 
 		mdt_segment(header, i, &segment);
 		if (!mdt_loaded(&segment)) {
 			continue;
+		}
+		if (bells_apcs) {
+			segment.paddr = segment.paddr - linked + ADSP_MEMORY;
 		}
 		if (!mdt_within(&segment, ADSP_MEMORY, ADSP_MEMORY_SIZE)) {
 			printf("adsp: %u: segment %u (%#x, %#x bytes) is not within the DSP's memory\n", step, i, segment.paddr,
@@ -1089,7 +1165,7 @@ dsp_listen(const struct smp2p *theirs)
 		    step, theirs->flags, smp2p_restart_acked);
 		smem_poke(our_item + SMP2P_AT_FLAGS, (ours.flags & ~SMP2P_RESTART_ACK) | (smp2p_restart_acked ? SMP2P_RESTART_ACK : 0));
 		hakios_barrier();
-		wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_SMP2P);
+		ring(IPCC_LPASS << 16 | IPCC_SMP2P);
 	}
 }
 
@@ -1127,7 +1203,7 @@ dsp_ask_to_stop(uint32_t bound_ms)
 	snprintf(last_write, sizeof(last_write), "step %u asked the audio DSP to stop", step);
 	smem_poke(value_at, ours.entry[entry].value | DSP_STOP);
 	hakios_barrier();
-	wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_SMP2P);
+	ring(IPCC_LPASS << 16 | IPCC_SMP2P);
 	asked = now = now_us();
 	while (now - asked < bound_ms * 1000ull) {
 		if (dsp_words(&theirs) && (dsp_state(&theirs) & (DSP_STOP_ACK | DSP_FATAL))) {
@@ -1142,7 +1218,7 @@ dsp_ask_to_stop(uint32_t bound_ms)
 	    (now - asked) % 1000, state);
 	smem_poke(value_at, ours.entry[entry].value & ~DSP_STOP);
 	hakios_barrier();
-	wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_SMP2P);
+	ring(IPCC_LPASS << 16 | IPCC_SMP2P);
 	return (state & DSP_STOP_ACK) != 0;
 }
 
@@ -1168,8 +1244,10 @@ dsp_shutdown(const char *why)
 	}
 	printf("adsp: %u: THE AUDIO DSP IS SHUT DOWN\n", step);
 	need(&ipcc);
-	wr(ipcc.base + IPCC_DISABLE, IPCC_LPASS << 16 | IPCC_SMP2P);
-	wr(ipcc.base + IPCC_DISABLE, IPCC_LPASS << 16 | IPCC_GLINK);   /* (both of the two step 7 listened for) */
+	if (!bells_apcs) {                      /* (the APCS doorbells have nothing to disable) */
+		wr(ipcc.base + IPCC_DISABLE, IPCC_LPASS << 16 | IPCC_SMP2P);
+		wr(ipcc.base + IPCC_DISABLE, IPCC_LPASS << 16 | IPCC_GLINK);   /* (both of the two step 7 listened for) */
+	}
 	doorbells();
 	dsp_started = false;
 	mailbox_send("{class: image, res: load_state, name: adsp, val: off}");
@@ -1265,14 +1343,25 @@ step_image(void)
 	snprintf(last_write, sizeof(last_write), "step %u wrote the image at %#x", step, ADSP_MEMORY);
 	for (unsigned s = 0; s < image.segments; s++) {
 		volatile uint64_t *to = dsp_memory + image.segment[s].at / 8;
+		volatile uint8_t *bytes = (volatile uint8_t *)dsp_memory + image.segment[s].at;
+		uint32_t i = 0;
 
-		if ((image.segment[s].at | image.segment[s].memory_size) & 7) {
+		if (((image.segment[s].at | image.segment[s].memory_size) & 7) && !bells_apcs) {
 			printf("adsp: %u: a segment that does not begin and end at a multiple of eight bytes: not written\n", step);
 			ml_io_unmap((vm_offset_t)dsp_memory, ADSP_MEMORY_SIZE);
 			return false;
 		}
-		for (uint32_t i = 0; i < image.segment[s].memory_size; i += 8) {
-			to[i / 8] = segment_word(s, i);
+		/*
+		 * (miatoll: words of eight where a segment begins on one, bytes where it does not and at its end -- its image has
+		 * segments of 0x94 and 0x15f6c bytes, some beginning off a multiple of eight; Darwin 16.5)
+		 */
+		if ((image.segment[s].at & 7) == 0) {
+			for (; i + 8 <= image.segment[s].memory_size; i += 8) {
+				to[i / 8] = segment_word(s, i);
+			}
+		}
+		for (; i < image.segment[s].memory_size; i++) {
+			bytes[i] = i < image.segment[s].file_size ? image.segment[s].file[i] : 0;
 		}
 		written += image.segment[s].file_size;
 		cleared += image.segment[s].memory_size - image.segment[s].file_size;
@@ -1280,9 +1369,16 @@ step_image(void)
 	hakios_barrier();
 	for (unsigned s = 0; s < image.segments; s++) {
 		volatile uint64_t *from = dsp_memory + image.segment[s].at / 8;
+		volatile uint8_t *bytes = (volatile uint8_t *)dsp_memory + image.segment[s].at;
+		uint32_t i = 0;
 
-		for (uint32_t i = 0; i < image.segment[s].memory_size; i += 8) {
-			wrong += from[i / 8] != segment_word(s, i);
+		if ((image.segment[s].at & 7) == 0) {
+			for (; i + 8 <= image.segment[s].memory_size; i += 8) {
+				wrong += from[i / 8] != segment_word(s, i);
+			}
+		}
+		for (; i < image.segment[s].memory_size; i++) {
+			wrong += bytes[i] != (i < image.segment[s].file_size ? image.segment[s].file[i] : 0);
 		}
 	}
 	printf("adsp: %u: %u segments, %llu bytes written and %llu cleared; read back, %llu words of eight bytes differ\n", step,
@@ -1302,18 +1398,18 @@ static struct block smem_lock = { "shared memory's lock", 0, 0x1000 }; /* where:
 
 /* Our item made in the partition, as Linux's qcom_smem_alloc_private() makes one (board/wifi.c: our_item_make()). */
 static bool
-our_item_make(uint32_t partition)
+our_item_make(uint32_t partition, uint32_t item, uint32_t bytes)
 {
 	struct smem_partition header;
 	struct smem_entry entry;
-	const uint32_t item_size = (sizeof(struct smp2p) + 7) & ~7u, need_bytes = sizeof(entry) + item_size;
+	const uint32_t item_size = (bytes + 7) & ~7u, need_bytes = sizeof(entry) + item_size;
 	uint32_t owner = ~0u, at;
 	bool made = false;
 
 	lck_mtx_lock(&hakios_smem_alloc_lock);         /* (the Wi-Fi's start allocates under the same hardware lock) */
 	need(&smem_lock);
 	printf("adsp: %u: about to take the lock (%#x), write an entry for item %u with %u bytes behind it at the partition's mark, "
-	    "move the mark by %u, and release the lock\n", step, smem_lock.phys + LOCK_OWNER, ITEM_SMP2P_OURS, item_size, need_bytes);
+	    "move the mark by %u, and release the lock\n", step, smem_lock.phys + LOCK_OWNER, item, item_size, need_bytes);
 	snprintf(last_write, sizeof(last_write), "step %u took the shared memory's lock", step);
 	for (uint32_t ms = 0; ms <= 1000; ms++) {
 		wr(smem_lock.base + LOCK_OWNER, LOCK_US);
@@ -1334,7 +1430,7 @@ our_item_make(uint32_t partition)
 		goto out;
 	}
 	for (at = sizeof(header); at < header.free_uncached;) {
-		if (!smem_peek(partition + at, &entry, sizeof(entry)) || entry.canary != SMEM_CANARY || entry.item == ITEM_SMP2P_OURS ||
+		if (!smem_peek(partition + at, &entry, sizeof(entry)) || entry.canary != SMEM_CANARY || entry.item == item ||
 		    entry.size > header.size) {
 			break;
 		}
@@ -1349,9 +1445,9 @@ our_item_make(uint32_t partition)
 		printf("adsp: %u: no room: %u bytes wanted, %u free: nothing is written\n", step, need_bytes, header.free_cached - at);
 		goto out;
 	}
-	smem_poke(partition + at, SMEM_CANARY | ITEM_SMP2P_OURS << 16);
+	smem_poke(partition + at, SMEM_CANARY | item << 16);
 	smem_poke(partition + at + 4, item_size);
-	smem_poke(partition + at + 8, item_size - (uint32_t)sizeof(struct smp2p));
+	smem_poke(partition + at + 8, item_size - bytes);
 	smem_poke(partition + at + 12, 0);
 	hakios_barrier();
 	smem_poke(partition + __offsetof(struct smem_partition, free_uncached), at + need_bytes);
@@ -1384,7 +1480,7 @@ step_our_item(void)
 		printf("adsp: %u: item %u is there, at %#lx: a kernel before this one made it, and it is used again\n", step,
 		    ITEM_SMP2P_OURS, SMEM_PHYS + our_item);
 	} else {
-		if (!our_item_make(partition)) {
+		if (!our_item_make(partition, ITEM_SMP2P_OURS, (uint32_t)sizeof(struct smp2p))) {
 			return false;
 		}
 		our_item = our_item_find();
@@ -1413,7 +1509,7 @@ step_our_item(void)
 	hakios_barrier();
 	smp2p_agreed = smp2p_restart_acks = smp2p_restart_acked = false;
 	need(&ipcc);
-	wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_SMP2P);
+	ring(IPCC_LPASS << 16 | IPCC_SMP2P);
 	if (!smem_peek(our_item, &ours, sizeof(ours)) || ours.magic != SMP2P_MAGIC || smp2p_entry(&ours, OUR_ENTRY_STOP) < 0) {
 		printf("adsp: %u: OUR ITEM DOES NOT READ BACK AS WRITTEN\n", step);
 		return false;
@@ -1452,20 +1548,37 @@ step_start(void)
 	announce("listen for the audio DSP's doorbells, ask RPMh for its rails, tell the always-on processor that its image is "
 	    "loaded, and ask TrustZone to authenticate the image and let the DSP out of reset");
 	need(&ipcc);
-	for (unsigned i = 0; i < 8 && (rang = rd(ipcc.base + IPCC_RECEIVED)) != IPCC_NOBODY && rang >> 16 == IPCC_LPASS; i++) {
+	for (unsigned i = 0; i < 8 && (rang = heard()) != IPCC_NOBODY && rang >> 16 == IPCC_LPASS; i++) {
 		put(&ipcc, "heard", IPCC_CLEAR, rang);
 	}
-	put(&ipcc, "listened for", IPCC_ENABLE, IPCC_LPASS << 16 | IPCC_SMP2P);
-	put(&ipcc, "listened for", IPCC_ENABLE, IPCC_LPASS << 16 | IPCC_GLINK);
+	if (!bells_apcs) {                      /* (IPCC's enabling of a signal: there is nothing of the kind with APCS) */
+		put(&ipcc, "listened for", IPCC_ENABLE, IPCC_LPASS << 16 | IPCC_SMP2P);
+		put(&ipcc, "listened for", IPCC_ENABLE, IPCC_LPASS << 16 | IPCC_GLINK);
+	}
 	bzero(&doorbell, sizeof(doorbell));
 	lck_mtx_lock(&dsp_lock);
-	if (!rails(384)) {
-		lck_mtx_unlock(&dsp_lock);
-		return false;
+	{
+		/*
+		 * boot-arg adsp_rails=0/1: whether RPMh is asked for the DSP's two rails while it boots. On miatoll not asked for
+		 * unless adsp_rails=1 (Darwin 16.5, 30 October: its DSPs ask for their own power at once, bit 2 of "slave-kernel"
+		 * 25 to 160 ms after the start, and our request stopped the phone dead at its first time there); elsewhere asked.
+		 */
+		uint32_t want = bells_apcs ? 0 : 1;
+
+		PE_parse_boot_argn("adsp_rails", &want, sizeof(want));
+		if (want == 0) {
+			printf("adsp: %u: the rails are not asked for (adsp_rails=0)\n", step);
+		} else if (!rails(384)) {
+			lck_mtx_unlock(&dsp_lock);
+			return false;
+		} else {
+			rails_asked = true;
+		}
 	}
-	rails_asked = true;
 	if (!mailbox_send("{class: image, res: load_state, name: adsp, val: on}")) {
-		rails(0);
+		if (rails_asked) {
+			rails(0);
+		}
 		rails_asked = false;
 		lck_mtx_unlock(&dsp_lock);
 		return false;
@@ -1478,7 +1591,9 @@ step_start(void)
 		printf("adsp: %u: TRUSTZONE DOES NOT START THE AUDIO DSP: the call returns %d, its answer is %#llx\n", step, result,
 		    answer);
 		mailbox_send("{class: image, res: load_state, name: adsp, val: off}");
-		rails(0);
+		if (rails_asked) {
+			rails(0);
+		}
 		rails_asked = false;
 		lck_mtx_unlock(&dsp_lock);
 		return false;
@@ -1591,7 +1706,7 @@ struct glink_packet {
  * carries APR, the audio services' own protocol (below; Android's apr_tal_rpmsg.c asks for no
  * particular intents: what the DSP sends there is a few hundred bytes, up to a few kilobytes).
  */
-enum { CHANNEL_QRTR, CHANNEL_APR, CHANNEL_PMIC, CHANNELS };
+enum { CHANNEL_QRTR, CHANNEL_APR, CHANNEL_PMIC, CHANNEL_FASTRPC, CHANNELS };
 
 struct glink_channel {
 	const char *name;
@@ -1632,6 +1747,8 @@ static struct {
 		[CHANNEL_APR] = { .name = "apr_audio_svc", .ours = 2, .intents = { { 0x200, 8 }, { 0x1000, 4 }, { 0x2000, 2 } } },
 		/* the battery manager's (battmgr below): answers of a few dozen bytes, a name of 128 */
 		[CHANNEL_PMIC] = { .name = "PMIC_RTR_ADSP_APPS", .ours = 3, .intents = { { 0x200, 6 }, { 0x1000, 2 }, { 0, 0 } } },
+		/* FastRPC's (board/fastrpc.c): its answers are 16 bytes each, a context and a value */
+		[CHANNEL_FASTRPC] = { .name = "fastrpcglink-apps-dsp", .ours = 4, .intents = { { 0x40, 16 }, { 0x200, 2 }, { 0, 0 } } },
 	},
 };
 
@@ -1727,7 +1844,7 @@ glink_put(const void *first, uint32_t first_length, const void *second, uint32_t
 	hakios_barrier();
 	smem_poke(glink.descriptor + GLINK_OUR_HEAD, glink_queue_after(head, padded, glink.ours_size));
 	hakios_barrier();
-	wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_GLINK);
+	ring(IPCC_LPASS << 16 | IPCC_GLINK);
 	glink.said++;
 	return true;
 }
@@ -1996,7 +2113,7 @@ glink_pump(void)
 		}
 		case GLINK_READ_NOTIFY:
 			glink_advance(length);
-			wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_GLINK);
+			ring(IPCC_LPASS << 16 | IPCC_GLINK);
 			break;
 		case GLINK_CLOSE:
 			glink_advance(length);
@@ -2106,16 +2223,42 @@ glink_send(struct glink_channel *channel, const void *data, uint32_t length)
 	return 0;
 }
 
-/* ---- QRTR: hello, and the services the DSP tells of (board/wifi.c, without ports of our own yet) ---- */
+/* ---- QRTR: hello, the services the DSP tells of, and ports of our own (board/mpss.c's, with the DSP's numbers) ---- */
 
+/*
+ * Ports of our own on the audio DSP's router, for the QMI clients of the rest of the kernel (sys/board/qrtr.h): the
+ * sensors' hub, Qualcomm's SSC, is one of the services this DSP offers (400, board/ssc.c). It is the modem's code
+ * (board/mpss.c: why each thing is done so is said there), with what differs: no servers of ours to tell of (a lookup
+ * of the DSP's is said and left unanswered, as before), and the link's thread also carries APR and the battery's
+ * channel.
+ */
 #include "qrtr_frame.h"             /* the header in either version, its constants, and where the datagram is */
+#define HAKIOS_QRTR_MAX         8192            /* the most a datagram holds, either way */
+#define QRTR_FIRST_PORT         0x4000u         /* where Linux begins numbering ports that ask for no number */
 
+struct hakios_qrtr_port {
+	uint32_t number;                        /* 0: free */
+	hakios_qrtr_receive_t receive;
+	hakios_qrtr_server_t server;
+	void *context;
+	struct {
+		uint32_t service, instance;     /* the instance as on the wire: version | instance << 8; 0: any */
+		bool asked;
+		bool fresh;                     /* not yet told of the services that were there before it */
+	} lookups[4];
+};
+
+static LCK_MTX_DECLARE(qrtr_lock, &adsp_lock_group);    /* the tables below */
+static LCK_MTX_DECLARE(qrtr_calling, &adsp_lock_group); /* held by the link's thread around a callback */
+static struct hakios_qrtr_port qrtr_ports[8];
 static struct {
 	uint32_t service, instance, node, port;
 	bool there;
 } qrtr_servers[64];
 static uint32_t qrtr_peer, qrtr_in, qrtr_out, qrtr_hellos, qrtr_lookups;
 static uint32_t qrtr_hello_answered;    /* the opening of "IPCRTR" (its count) whose hello has been answered; 0: none */
+static uint32_t qrtr_next_port = QRTR_FIRST_PORT;
+static thread_t link_thread_is;
 
 static int
 qrtr_out_packet(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to_port, const void *data, uint32_t length)
@@ -2124,6 +2267,9 @@ qrtr_out_packet(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to
 	struct qrtr_header *packet;
 	int error;
 
+	if (length == 0 || length > HAKIOS_QRTR_MAX) {
+		return EMSGSIZE;
+	}
 	packet = kalloc_data(sizeof(*packet) + padded, Z_WAITOK | Z_ZERO);
 	if (packet == NULL) {
 		return ENOMEM;
@@ -2140,6 +2286,174 @@ qrtr_out_packet(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to
 	kfree_data(packet, sizeof(*packet) + padded);
 	qrtr_out += error == 0;
 	return error;
+}
+
+static bool
+qrtr_matches(uint32_t service, uint32_t instance, unsigned server)
+{
+	return qrtr_servers[server].there && qrtr_servers[server].service == service &&
+	       (instance == 0 || qrtr_servers[server].instance == instance);
+}
+
+/* Everybody who looked a service up is told that it has come, or gone. From the link's thread. */
+static void
+qrtr_tell(uint32_t service, uint32_t instance, uint32_t node, uint32_t port, bool arrived)
+{
+	for (unsigned p = 0; p < sizeof(qrtr_ports) / sizeof(qrtr_ports[0]); p++) {
+		for (unsigned l = 0; l < 4; l++) {
+			hakios_qrtr_server_t server = NULL;
+			void *context;
+
+			lck_mtx_lock(&qrtr_lock);
+			if (qrtr_ports[p].number != 0 && qrtr_ports[p].lookups[l].asked && !qrtr_ports[p].lookups[l].fresh &&
+			    qrtr_ports[p].lookups[l].service == service &&
+			    (qrtr_ports[p].lookups[l].instance == 0 || qrtr_ports[p].lookups[l].instance == instance)) {
+				server = qrtr_ports[p].server;
+			}
+			context = qrtr_ports[p].context;
+			lck_mtx_unlock(&qrtr_lock);
+			if (server != NULL) {
+				server(context, arrived, service, instance & 0xff, instance >> 8, node, port);
+			}
+		}
+	}
+}
+
+/*
+ * The service registry's locator (Linux's pd-mapper, QMI service 64), for the DSP: on miatoll (SM7125) the audio services
+ * live in a protection domain of their own, msm/adsp/audio_pd, and the DSP asks the application processor where the
+ * domains are before it brings them up. Answered from this phone's own registry files (adspr.jsn, adsps.jsn, adspua.jsn
+ * beside its firmware), as the modem's driver answers the modem from the modem's. Only on miatoll (bells_apcs); as the
+ * Darwin 16.5 port of this phone did it (bsd/dev/hakios.adsp.c), where it ran.
+ */
+#define SERVREG_SERVICE         64
+#define SERVREG_INSTANCE        257             /* what pd-mapper publishes: version 1, instance 1 */
+#define SERVREG_PORT            0x4040u         /* our port for it */
+#define SERVREG_GET_DOMAIN_LIST 0x21
+#define SERVREG_PFR             0x24
+#define SERVREG_QMI_REQUEST     0
+#define SERVREG_QMI_RESPONSE    2
+
+static const struct {
+	const char *service, *domain;
+	uint32_t instance;
+} servreg_map[] = {
+	{ "tms/servreg", "msm/adsp/root_pd", 74 }, { "tms/servreg", "msm/adsp/sensor_pd", 74 },
+	{ "tms/servreg", "msm/adsp/audio_pd", 74 }, { "avs/audio", "msm/adsp/audio_pd", 74 },
+};
+static uint32_t servreg_requests;
+
+static const uint8_t *
+servreg_tlv(const uint8_t *m, size_t length, uint8_t type, uint16_t *size)
+{
+	for (size_t at = 7; at + 3 <= length;) {
+		uint16_t n = (uint16_t)(m[at + 1] | m[at + 2] << 8);
+
+		if (at + 3 + n > length) {
+			return NULL;
+		}
+		if (m[at] == type) {
+			*size = n;
+			return m + at + 3;
+		}
+		at += 3 + n;
+	}
+	return NULL;
+}
+
+/* A request to our locator: where a service is (its domains and their instance), or a domain's failure noted. From the link's thread. */
+static void
+servreg_receive(uint32_t node, uint32_t port, const uint8_t *m, size_t length)
+{
+	const uint8_t *value;
+	uint8_t answer[512];
+	uint16_t message, size = 0;
+	unsigned at = 7 + 7, found = 0;
+	char wanted[64] = "";
+
+	if (length < 7 || m[0] != SERVREG_QMI_REQUEST) {
+		return;
+	}
+	message = (uint16_t)(m[3] | m[4] << 8);
+	servreg_requests++;
+	bzero(answer, sizeof(answer));
+	answer[0] = SERVREG_QMI_RESPONSE;
+	answer[1] = m[1];
+	answer[2] = m[2];
+	answer[3] = m[3];
+	answer[4] = m[4];
+	answer[7] = 2;                          /* result: success */
+	answer[8] = 4;
+	if (message == SERVREG_GET_DOMAIN_LIST) {
+		value = servreg_tlv(m, length, 1, &size);
+		if (value != NULL) {
+			snprintf(wanted, sizeof(wanted), "%.*s", (int)(size < 63 ? size : 63), (const char *)value);
+			printable(wanted, sizeof(wanted), wanted, sizeof(wanted));
+		}
+		for (unsigned i = 0; i < sizeof(servreg_map) / sizeof(servreg_map[0]); i++) {
+			found += strcmp(servreg_map[i].service, wanted) == 0;
+		}
+		/* TLV 0x10: how many domains in all; 0x11: the table's revision; 0x12: the list, each a string with a byte of
+		 * length, the instance (4 bytes), and the service data (a byte of validity, 4 bytes) */
+		answer[at++] = 0x10;
+		answer[at++] = 2;
+		answer[at++] = 0;
+		answer[at++] = (uint8_t)found;
+		answer[at++] = (uint8_t)(found >> 8);
+		answer[at++] = 0x11;
+		answer[at++] = 2;
+		answer[at++] = 0;
+		answer[at++] = 1;
+		answer[at++] = 0;
+		if (found != 0) {
+			unsigned list = at;
+
+			answer[at++] = 0x12;
+			at += 2;
+			answer[at++] = (uint8_t)found;
+			for (unsigned i = 0; i < sizeof(servreg_map) / sizeof(servreg_map[0]) && at + 64 < sizeof(answer); i++) {
+				if (strcmp(servreg_map[i].service, wanted) != 0) {
+					continue;
+				}
+				answer[at++] = (uint8_t)strlen(servreg_map[i].domain);
+				memcpy(answer + at, servreg_map[i].domain, strlen(servreg_map[i].domain));
+				at += (unsigned)strlen(servreg_map[i].domain);
+				for (unsigned b = 0; b < 4; b++) {
+					answer[at++] = (uint8_t)(servreg_map[i].instance >> (8 * b));
+				}
+				answer[at++] = 0;       /* no service data */
+				at += 4;
+			}
+			answer[list + 1] = (uint8_t)(at - list - 3);
+			answer[list + 2] = (uint8_t)((at - list - 3) >> 8);
+		}
+		tell("adsp: servreg: the DSP asks where \"%s\" is: %u domain%s\n", wanted, found, found == 1 ? "" : "s");
+	} else if (message == SERVREG_PFR) {
+		char what[64] = "";
+
+		value = servreg_tlv(m, length, 1, &size);
+		if (value != NULL) {
+			snprintf(what, sizeof(what), "%.*s", (int)(size < 63 ? size : 63), (const char *)value);
+			printable(what, sizeof(what), what, sizeof(what));
+		}
+		tell("adsp: servreg: the DSP reports a failure of \"%s\"\n", what);
+	} else {
+		printf("adsp: servreg: a request this does not know (%#x)\n", message);
+		answer[10] = 1;                 /* failure */
+		answer[12] = 0x1;               /* malformed */
+	}
+	answer[5] = (uint8_t)(at - 7);
+	answer[6] = (uint8_t)((at - 7) >> 8);
+	qrtr_out_packet(QRTR_DATA, SERVREG_PORT, node, port, answer, at);
+}
+
+/* Our locator told of: to `node' and `port' (a lookup's asker, or the DSP's control port after its hello) */
+static void
+servreg_announce(uint32_t node, uint32_t port)
+{
+	struct qrtr_control server = { .command = QRTR_NEW_SERVER, .words = { SERVREG_SERVICE, SERVREG_INSTANCE, QRTR_US, SERVREG_PORT } };
+
+	qrtr_out_packet(QRTR_NEW_SERVER, QRTR_CONTROL, node, port, &server, sizeof(server));
 }
 
 static void
@@ -2166,8 +2480,12 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 		qrtr_hello_answered = opening;
 		error = qrtr_out_packet(QRTR_HELLO, QRTR_CONTROL, header->from_node, QRTR_CONTROL, &hello, sizeof(hello));
 		printf("adsp: qrtr: HELLO FROM NODE %u; ours to it: %s\n", header->from_node, error == 0 ? "SENT" : "NOT SENT");
+		if (bells_apcs) {
+			servreg_announce(header->from_node, QRTR_CONTROL);      /* (miatoll: our locator, told of at once) */
+		}
 		break;
 	case QRTR_NEW_SERVER:
+		lck_mtx_lock(&qrtr_lock);
 		for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
 			if (qrtr_servers[i].there && qrtr_servers[i].node == control->words[2] && qrtr_servers[i].port == control->words[3]) {
 				found = (int)i;
@@ -2184,37 +2502,69 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 			qrtr_servers[found].node = control->words[2];
 			qrtr_servers[found].port = control->words[3];
 		}
+		lck_mtx_unlock(&qrtr_lock);
 		printf("adsp: qrtr: a service: %u (%#x), version %u, instance %u, at node %u port %u\n", control->words[0],
 		    control->words[0], control->words[1] & 0xff, control->words[1] >> 8, control->words[2], control->words[3]);
+		qrtr_tell(control->words[0], control->words[1], control->words[2], control->words[3], true);
 		break;
 	case QRTR_DEL_SERVER:
-		printf("adsp: qrtr: service %u at node %u port %u has gone\n", control->words[0], control->words[2], control->words[3]);
+	case QRTR_BYE:
+		if (control->command == QRTR_BYE) {
+			printf("adsp: qrtr: BYE from node %u\n", header->from_node);
+		}
 		for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
-			if (qrtr_servers[i].there && qrtr_servers[i].node == control->words[2] && qrtr_servers[i].port == control->words[3]) {
-				qrtr_servers[i].there = false;
+			bool gone;
+
+			lck_mtx_lock(&qrtr_lock);
+			gone = qrtr_servers[i].there && (control->command == QRTR_BYE ? qrtr_servers[i].node == header->from_node :
+			    qrtr_servers[i].node == control->words[2] && qrtr_servers[i].port == control->words[3]);
+			qrtr_servers[i].there = qrtr_servers[i].there && !gone;
+			lck_mtx_unlock(&qrtr_lock);
+			if (gone) {
+				printf("adsp: qrtr: service %u at node %u port %u has gone\n", qrtr_servers[i].service, qrtr_servers[i].node,
+				    qrtr_servers[i].port);
+				qrtr_tell(qrtr_servers[i].service, qrtr_servers[i].instance, qrtr_servers[i].node, qrtr_servers[i].port, false);
 			}
 		}
 		break;
 	case QRTR_NEW_LOOKUP:
-		/* the DSP looks for a service of ours (a protection domain's locator, say): there are none yet */
+		if (bells_apcs) {
+			/*
+			 * miatoll: the DSP looks for a service of ours: the locator (64) is told of if that is it or if any is asked
+			 * for, and the list ends with a server of all zeroes, as Linux's name service answers (net/qrtr/ns.c,
+			 * ctrl_cmd_new_lookup()).
+			 */
+			struct qrtr_control end = { .command = QRTR_NEW_SERVER };
+			bool ours = control->words[0] == SERVREG_SERVICE || control->words[0] == 0;
+
+			if (qrtr_lookups++ < 16) {
+				tell("adsp: qrtr: the DSP looks for service %u (%#x), instance %u: %s\n", control->words[0], control->words[0],
+				    control->words[1], ours ? "the service registry's locator is here" : "nobody here offers it");
+			}
+			if (ours) {
+				servreg_announce(header->from_node, header->from_port);
+			}
+			qrtr_out_packet(QRTR_NEW_SERVER, QRTR_CONTROL, header->from_node, header->from_port, &end, sizeof(end));
+			break;
+		}
+		/* the DSP looks for a service of ours (a protection domain's locator, say): there are none */
 		if (qrtr_lookups++ < 16) {
-			printf("adsp: qrtr: the DSP looks for service %u (%#x), instance %u: nobody here offers it\n", control->words[0],
+			tell("adsp: qrtr: the DSP looks for service %u (%#x), instance %u: nobody here offers it\n", control->words[0],
 			    control->words[0], control->words[1]);
 		}
-		break;
-	case QRTR_BYE:
-		printf("adsp: qrtr: BYE from node %u\n", header->from_node);
-		bzero(qrtr_servers, sizeof(qrtr_servers));
 		break;
 	default:
 		break;
 	}
 }
 
+/* A message from the channel: one datagram. From the link's thread, with qrtr_calling held. */
 static void
 qrtr_input(const uint8_t *data, uint32_t length)
 {
 	struct qrtr_header header;
+	hakios_qrtr_receive_t receive = NULL;
+	void *context = NULL;
 	uint32_t at;
 
 	switch (qrtr_frame(data, length, &header, &at)) {
@@ -2247,8 +2597,151 @@ qrtr_input(const uint8_t *data, uint32_t length)
 		qrtr_control(&header, &control);
 		return;
 	}
-	printf("adsp: qrtr: a datagram of %u bytes from node %u port %u to our port %u: nobody here listens there\n", header.size,
-	    header.from_node, header.from_port, header.to_port);
+	if (bells_apcs && header.to_port == SERVREG_PORT && header.type == QRTR_DATA) {
+		servreg_receive(header.from_node, header.from_port, data + at, header.size);
+		return;
+	}
+	lck_mtx_lock(&qrtr_lock);
+	for (unsigned p = 0; p < sizeof(qrtr_ports) / sizeof(qrtr_ports[0]); p++) {
+		if (qrtr_ports[p].number == header.to_port && header.type == QRTR_DATA) {
+			receive = qrtr_ports[p].receive;
+			context = qrtr_ports[p].context;
+		}
+	}
+	lck_mtx_unlock(&qrtr_lock);
+	if (receive != NULL) {
+		receive(context, header.from_node, header.from_port, data + at, header.size);
+	} else if (qrtr_in <= 64) {
+		printf("adsp: qrtr: a datagram of %u bytes from node %u port %u to our port %u: nobody here listens there\n", header.size,
+		    header.from_node, header.from_port, header.to_port);
+	}
+}
+
+/* Lookups made since the last look are told of the services that were there before them. From the link's thread. */
+static void
+qrtr_fresh(void)
+{
+	for (unsigned p = 0; p < sizeof(qrtr_ports) / sizeof(qrtr_ports[0]); p++) {
+		for (unsigned l = 0; l < 4; l++) {
+			hakios_qrtr_server_t server;
+			uint32_t service, instance;
+			void *context;
+
+			lck_mtx_lock(&qrtr_lock);
+			if (qrtr_ports[p].number == 0 || !qrtr_ports[p].lookups[l].fresh) {
+				lck_mtx_unlock(&qrtr_lock);
+				continue;
+			}
+			qrtr_ports[p].lookups[l].fresh = false;
+			server = qrtr_ports[p].server;
+			service = qrtr_ports[p].lookups[l].service;
+			instance = qrtr_ports[p].lookups[l].instance;
+			context = qrtr_ports[p].context;
+			lck_mtx_unlock(&qrtr_lock);
+			for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]) && server != NULL; i++) {
+				if (qrtr_matches(service, instance, i)) {
+					server(context, true, qrtr_servers[i].service, qrtr_servers[i].instance & 0xff,
+					    qrtr_servers[i].instance >> 8, qrtr_servers[i].node, qrtr_servers[i].port);
+				}
+			}
+		}
+	}
+}
+
+static struct hakios_qrtr_port *
+qrtr_open(hakios_qrtr_receive_t receive, hakios_qrtr_server_t server, void *context)
+{
+	struct hakios_qrtr_port *port = NULL;
+
+	lck_mtx_lock(&qrtr_lock);
+	for (unsigned p = 0; p < sizeof(qrtr_ports) / sizeof(qrtr_ports[0]) && port == NULL; p++) {
+		if (qrtr_ports[p].number == 0) {
+			port = &qrtr_ports[p];
+			bzero(port, sizeof(*port));
+			port->number = qrtr_next_port++;
+			port->receive = receive;
+			port->server = server;
+			port->context = context;
+		}
+	}
+	lck_mtx_unlock(&qrtr_lock);
+	return port;
+}
+
+static int
+qrtr_send(struct hakios_qrtr_port *port, uint32_t node, uint32_t to, const void *data, size_t length)
+{
+	if (port == NULL || port->number == 0 || length > HAKIOS_QRTR_MAX) {
+		return EINVAL;
+	}
+	return qrtr_out_packet(QRTR_DATA, port->number, node, to, data, (uint32_t)length);
+}
+
+static int
+qrtr_lookup(struct hakios_qrtr_port *port, uint32_t service, uint32_t version, uint32_t instance)
+{
+	int error = ENOSPC;
+
+	lck_mtx_lock(&qrtr_lock);
+	for (unsigned l = 0; l < 4 && error != 0 && port != NULL && port->number != 0; l++) {
+		if (!port->lookups[l].asked) {
+			port->lookups[l].service = service;
+			port->lookups[l].instance = instance != 0 ? (version & 0xff) | instance << 8 : 0;
+			port->lookups[l].asked = true;
+			port->lookups[l].fresh = true;
+			error = 0;
+		}
+	}
+	lck_mtx_unlock(&qrtr_lock);
+	return error;
+}
+
+static void
+qrtr_close(struct hakios_qrtr_port *port)
+{
+	struct qrtr_control gone = { .command = QRTR_DEL_CLIENT, .words = { QRTR_US, port ? port->number : 0 } };
+	bool outside = current_thread() != link_thread_is;
+
+	if (port == NULL || port->number == 0) {
+		return;
+	}
+	if (outside) {
+		lck_mtx_lock(&qrtr_calling);            /* (a callback of the port's that is running ends first) */
+	}
+	lck_mtx_lock(&qrtr_lock);
+	port->number = 0;
+	lck_mtx_unlock(&qrtr_lock);
+	if (outside) {
+		lck_mtx_unlock(&qrtr_calling);
+	}
+	if (qrtr_peer != 0 && glink.channel[CHANNEL_QRTR].open) {
+		qrtr_out_packet(QRTR_DEL_CLIENT, gone.words[1], qrtr_peer, QRTR_CONTROL, &gone, sizeof(gone));
+	}
+}
+
+static const struct hakios_qrtr_ops qrtr_ops = { .open = qrtr_open, .send = qrtr_send, .lookup = qrtr_lookup, .close = qrtr_close };
+
+/* The audio DSP's QRTR for the rest of the kernel: NULL until the link is up (sys/board/qrtr.h). */
+const struct hakios_qrtr_ops *
+hakios_adsp_qrtr(void)
+{
+	return glink.channel[CHANNEL_QRTR].open ? &qrtr_ops : NULL;
+}
+
+/* FastRPC's channel, for board/fastrpc.c: whether it is open both ways, and one message on it (may sleep). */
+bool
+hakios_adsp_fastrpc_open(void)
+{
+	return glink.up && glink.channel[CHANNEL_FASTRPC].open;
+}
+
+int
+hakios_adsp_fastrpc_send(const void *message, uint32_t length)
+{
+	if (!hakios_adsp_fastrpc_open()) {
+		return ENXIO;
+	}
+	return glink_send(&glink.channel[CHANNEL_FASTRPC], message, length);
 }
 
 /* ---- APR: the audio services' protocol, on the channel apr_audio_svc ------------------------------------- */
@@ -2498,6 +2991,7 @@ apr_ask(uint8_t service, uint32_t opcode, const void *payload, uint32_t length, 
 #define BATTMGR_SECONDS         10
 #include "plug_watch_core.h"         /* when a plug between two rounds calls for one at once */
 
+
 struct battmgr_message {
 	uint32_t owner, type, opcode;
 	uint32_t words[3];                      /* asked: battery, property, value; answered: property, value, result */
@@ -2735,6 +3229,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 	struct glink_packet *packet;
 	bool gave_up = false;
 
+	link_thread_is = current_thread();
 	bzero(&last, sizeof(last));
 	dsp_words(&last);
 	while (link_wanted) {
@@ -2777,14 +3272,21 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 				break;
 			}
 			if (from == CHANNEL_QRTR) {
+				lck_mtx_lock(&qrtr_calling);
 				qrtr_input(packet->data, packet->length);
+				lck_mtx_unlock(&qrtr_calling);
 			} else if (from == CHANNEL_PMIC) {
 				battmgr_input(packet->data, packet->length);
+			} else if (from == CHANNEL_FASTRPC) {
+				hakios_fastrpc_input(packet->data, packet->length);
 			} else {
 				apr_input(packet->data, packet->length);
 			}
 			kfree_data(packet, sizeof(*packet) + packet->length);
 		}
+		lck_mtx_lock(&qrtr_calling);
+		qrtr_fresh();
+		lck_mtx_unlock(&qrtr_calling);
 	}
 	link_runs = false;
 	thread_terminate(current_thread());
@@ -2817,7 +3319,9 @@ link_stop(void)
 		channel->last = NULL;
 	}
 	lck_mtx_unlock(&glink_lock);
+	lck_mtx_lock(&qrtr_lock);
 	bzero(qrtr_servers, sizeof(qrtr_servers));
+	lck_mtx_unlock(&qrtr_lock);
 	qrtr_peer = 0;
 }
 
@@ -2830,6 +3334,19 @@ step_queues(void)
 	uint32_t head, tail;
 
 	announce("find GLINK's descriptor and the two queues, and read what the audio DSP has put into its own");
+	if (bells_apcs && !glink_find() && glink.descriptor != 0 && glink.theirs != 0 && glink.ours == 0) {
+		/*
+		 * Our queue is ours to make, as Linux's qcom_glink_smem_register() makes it (SMEM_GLINK_NATIVE_XPRT_FIFO_0, 16 KB):
+		 * miatoll's DSP makes the descriptor and its own queue and leaves ours to us (Darwin 16.5).
+		 */
+		uint32_t cacheline = 0, size = 0, partition = smem_partition(SMEM_US, SMEM_ADSP, &cacheline, &size);
+
+		printf("adsp: %u: the DSP has made GLINK's descriptor and its queue; ours (item %u) is ours to make\n", step,
+		    ITEM_GLINK_OUR_QUEUE);
+		if (partition == 0 || !our_item_make(partition, ITEM_GLINK_OUR_QUEUE, 16384)) {
+			return false;
+		}
+	}
 	if (!glink_find()) {
 		printf("adsp: %u: GLINK's items are not all there, or not of a shape this knows (descriptor %#x, ours %#x of %u bytes, "
 		    "the DSP's %#x of %u)\n", step, glink.descriptor, glink.ours, glink.ours_size, glink.theirs, glink.theirs_size);
@@ -3016,6 +3533,8 @@ void
 hakios_adsp_stop(void)
 {
 	battmgr_stop();
+	hakios_ssc_dsp_down();                 /* (the sensors' streams stopped and their port given back first) */
+	hakios_fastrpc_dsp_down();             /* (and the sensors' domain no longer served) */
 	hakios_sound_dsp_down();               /* the amplifiers, the stream and the port first, while the DSP still listens */
 	hakios_mic_dsp_down();                 /* ... and the microphones' path: its stream, its votes and clocks, the codec */
 	lck_mtx_lock(&dsp_lock);
@@ -3040,6 +3559,9 @@ hakios_adsp_stop(void)
 void
 hakios_adsp_quiesce(void)
 {
+	extern void hakios_adsp_sm7150_quiesce(void);  /* board/sm7150_adsp.c: the Pixel 4a's DSP and amplifiers, if it ran */
+
+	hakios_adsp_sm7150_quiesce();
 	hakios_sound_quiesce();                /* the amplifiers off, whatever the DSP's state */
 	if (!dsp_started) {
 		return;
@@ -3078,6 +3600,20 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 	for (unsigned waited = 0; waited < 300 && rootvnode == NULLVP; waited++) {
 		sleep_ms(200);
 	}
+	{
+		/*
+		 * boot-arg adsp_after=S: S seconds more before the DSP is touched, so that the system is up and the log can be read
+		 * while it comes up (miatoll under Darwin 16.5, 30 October: the boot stopped at the firmware's logo, with nothing
+		 * to read, the first time the DSP got past its image). Default 0.
+		 */
+		uint32_t after = 0;
+
+		PE_parse_boot_argn("adsp_after", &after, sizeof(after));
+		if (after != 0) {
+			tell("adsp: the audio DSP is brought up %u s from now (adsp_after)\n", after);
+			sleep_ms(after * 1000);
+		}
+	}
 	run_steps();
 	for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
 		services += qrtr_servers[i].there;
@@ -3088,6 +3624,8 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 		hakios_sound_dsp_up();         /* (boot-arg sound=N: the speakers' path, board/sound.c) */
 		hakios_mic_dsp_up();           /* (boot-arg mic=N: the microphones' path, board/mic.c) */
 		battmgr_start();                /* (how the battery is, from the DSP; battmgr=0: not asked) */
+		hakios_fastrpc_dsp_up();        /* (boot-arg sensors=1: its sensors' domain served its files: board/fastrpc.c) */
+		hakios_ssc_dsp_up(&qrtr_ops);   /* (boot-arg sensors=1: the motion sensors, from its sensor hub: board/ssc.c) */
 	} else {
 		tell("adsp: THE AUDIO DSP DID NOT COME UP: step %u failed (%s); see the kernel's own log for the steps\n", step + 1,
 		    last_write);
@@ -3119,6 +3657,11 @@ hakios_adsp_init(void)
 		    "ipc { }): the DSP's supplies are asked for there, and the DSP is talked to through it\n");
 		return;
 	}
+	bells_apcs = board->name != NULL && strcmp(board->name, "miatoll") == 0;
+	if (bells_apcs) {
+		tell("adsp: miatoll: doorbells through the APCS block at %#x (no IPCC), the image relocated into %#x, the service "
+		    "registry's locator answered here, the rails not asked for unless adsp_rails=1\n", board->ipc.ipcc, board->adsp.memory);
+	}
 	rsc.phys = board->rpmh.rsc;
 	aoss.phys = board->ipc.aoss;
 	ipcc.phys = board->ipc.ipcc;
@@ -3133,7 +3676,7 @@ hakios_adsp_init(void)
 		/* all of it, on a thread of its own, and left up */
 		last_step = STEPS;
 		keep = true;
-		quiet = true;
+		quiet = !option("adsp_loud");    /* adsp_loud: every step's lines in the loader's log too */
 		pause_ms = 0;
 		listen_seconds = 1;
 		new_from = STEPS + 1;

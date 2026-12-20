@@ -287,6 +287,10 @@ dark_check(void)
 
 extern void hakios_dd_seam_key(void);
 
+/* the power-on block's status as last read, said with a press of its keys: a press nobody made (the user saw the screen
+ * wake by itself, 2 December 2026) shows whether the key's bit alone was set or the read brought something else */
+static uint8_t pon_raw;
+
 static void
 button_look(struct button *b, bool pressed)
 {
@@ -313,7 +317,7 @@ button_look(struct button *b, bool pressed)
 	if (pressed) {
 		b->since = now;
 		b->presses++;
-		printf("buttons: %s PRESSED at %s\n", b->name, when);
+		printf("buttons: %s PRESSED at %s, status %#x\n", b->name, when, b == &volume_up ? 0 : pon_raw);
 		if (b == &power) {
 			dark_press();
 		}
@@ -360,6 +364,7 @@ buttons_poll(void)
 		problem = spmi_read(&pon, REG_RT_STATUS, &status, 1);
 		if (problem == NULL) {
 			pon.unread = 0;
+			pon_raw = status;
 			button_look(&power, status & pon_kpdpwr);
 			button_look(&volume_down, status & pon_resin);
 		} else {

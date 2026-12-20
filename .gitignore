@@ -61,3 +61,5 @@ qemu-kernel.log
 /components/files/doc_pages.h
 /components/audiotune/audiotune_files.h
 /userland/userland/obj/
+# the board lock bench takes for a run (BOARD.lock at the top)
+/*.lock

@@ -74,6 +74,7 @@ psci_smp_boot_cpu_number(void)
 #define PSCI_CPU_OFF            0x84000002u
 #define PSCI_CPU_ON             0xC4000003u
 #define PSCI_AFFINITY_INFO      0xC4000004u
+#define PSCI_SYSTEM_RESET       0x84000009u
 #define PSCI_AFFINITY_OFF       1
 
 #define PSCI_SMP_START_SECONDS  5       /* how long a started core is waited for */
@@ -141,7 +142,7 @@ psci_call(uint64_t function, uint64_t arg1, uint64_t arg2, uint64_t arg3)
  * Boot-args: deep_idle=0 (WFI only), deep_idle_state=N (another power_state), deep_idle_us=N.
  */
 #define DEEP_IDLE_MIN_US        2000
-static uint32_t psci_smp_deep_on = 1, psci_smp_deep_state = 0x00000004, psci_smp_deep_us = DEEP_IDLE_MIN_US;
+static uint32_t psci_smp_deep_on = 0, psci_smp_deep_state = 0x00000011, psci_smp_deep_us = DEEP_IDLE_MIN_US;
 static uint64_t psci_smp_deep_min;              /* DEEP_IDLE_MIN_US as absolute time; 0: not yet known */
 static uint64_t psci_smp_idle_len[MAX_CPUS];    /* each core's last wait */
 uint64_t psci_smp_deep_idles[MAX_CPUS];         /* retention waits taken, by cpu number (cputop.c says them) */
@@ -149,13 +150,204 @@ int64_t psci_smp_deep_status;                   /* the firmware's first refusal 
 
 static int64_t psci_call(uint64_t function, uint64_t arg1, uint64_t arg2, uint64_t arg3);
 
+/*
+ * (2026-12-20, miatoll) deep_idle=2: an idle core switched OFF ("pc": SM7125's device tree, lpm-levels pm-cpu-level@1,
+ * psci-cpu-mode 3, is-reset, use-broadcast-timer -> power_state 0x40000003, extended format: PSCI_FEATURES says 3). The
+ * core loses everything: it comes back through the loader's secondary_cpu_entry (pointer-authentication keys) to
+ * LowResetVectorBase, which takes cpu_reset_handler = resume_idle_cpu -> arm_init_idle_cpu() -> psci_smp_idle_resume()
+ * (the GIC's CPU interface, CNTKCTL, its virtual timer) -> cpu_idle_exit(TRUE): XNU's own way back from a non-retention
+ * idle. Its virtual timer stops with it: the SoC's memory-mapped timer, frame 0 (0x17c21000, SPI 8 -- the one Linux
+ * broadcasts with), is set to the earliest deadline of the cores that are off; its interrupt signals those that are due.
+ * Interrupts between processors wake a core that is off (its redistributor stays on). The firmware's first refusal
+ * turns it off for good. deep_idle_us (default 5000) is the least expected idle for it.
+ */
+#define PSCI_OFF_STATE          0x40000003u     /* pc */
+#define PSCI_RAIL_STATE         0x40000004u     /* rail-pc: the core's rail too (Android: from 4001 / 5555 us) */
+#define BC_FRAME_PHYS           0x17c21000ULL
+#define BC_INTID                (32 + 8)
+#define BC_CNTPCT               0x00
+#define BC_CNTP_CVAL            0x20
+#define BC_CNTP_CTL             0x2c
+static bool psci_off_on;                        /* deep_idle=2 and the broadcast timer is there */
+static int bc_cpu = -1;                         /* the core the broadcast interrupt goes to: never switched off */
+static uint32_t psci_rail_us = 0;      /* (12-20 trial 3: no gain over pc; off unless asked) */            /* deep_rail_us: the least expected idle for rail-pc, 0: never */
+static uint64_t psci_rail_min;
+uint64_t psci_smp_rail_idles[MAX_CPUS];
+static vm_offset_t bc_frame;
+static int64_t bc_offset;                       /* frame count - mach_absolute_time() */
+static uint64_t bc_deadline[MAX_CPUS];
+static uint32_t bc_mask;                        /* cores that are (going) off */
+static hw_lock_data_t bc_lock;
+static struct { uint64_t cntkctl, cntv_cval, cntv_ctl, reset_handler; } off_save[MAX_CPUS];
+uint64_t psci_smp_off_returns[MAX_CPUS];        /* CPU_SUSPEND came back without the core going off */
+uint64_t psci_smp_bc_fires;
+extern char resume_idle_cpu[];
+
+static void
+bc_program_locked(void)
+{
+	uint64_t least = UINT64_MAX;
+
+	for (int i = 0; i < MAX_CPUS; i++) {
+		if ((bc_mask & (1u << i)) && bc_deadline[i] < least) {
+			least = bc_deadline[i];
+		}
+	}
+	if (least == UINT64_MAX) {
+		*(volatile uint32_t *)(bc_frame + BC_CNTP_CTL) = 0;
+	} else {
+		*(volatile uint64_t *)(bc_frame + BC_CNTP_CVAL) = (uint64_t)((int64_t)least + bc_offset);
+		*(volatile uint32_t *)(bc_frame + BC_CNTP_CTL) = 1;            /* enabled, not masked */
+	}
+	__builtin_arm_dsb(DSB_SY);
+}
+
+static void
+bc_irq(__unused void *context, __unused uint32_t intid)
+{
+	uint64_t now = mach_absolute_time();
+	uint32_t due = 0;
+
+	hw_lock_lock(&bc_lock, LCK_GRP_NULL);
+	psci_smp_bc_fires++;
+	for (int i = 0; i < MAX_CPUS; i++) {
+		if ((bc_mask & (1u << i)) && bc_deadline[i] <= now + 200) {
+			due |= 1u << i;
+			bc_deadline[i] = UINT64_MAX - 1;        /* (signalled once; it clears itself when it is back) */
+		}
+	}
+	bc_program_locked();
+	hw_lock_unlock(&bc_lock);
+	for (int i = 0; i < MAX_CPUS; i++) {
+		if ((due & (1u << i)) && cpu_datap(i) != NULL) {
+			gic_v3_irq_signal(cpu_datap(i)->cpu_phys_id);
+		}
+	}
+}
+
+/* thread context, once, after the GIC is up (the first psci_smp_start_cpu()) */
+static void
+psci_off_setup(void)
+{
+	extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid),
+	    void *context);
+	extern void loader_log_line(const char *line);
+	uint32_t want = 0;
+	char line[160];
+	uint64_t a, b, m;
+
+	if (!PE_parse_boot_argn("deep_idle", &want, sizeof(want)) || want != 2) {
+		return;
+	}
+	hw_lock_init(&bc_lock);
+	bc_frame = ml_io_map(BC_FRAME_PHYS, PAGE_SIZE);
+	a = *(volatile uint64_t *)(bc_frame + BC_CNTPCT);
+	m = mach_absolute_time();
+	b = *(volatile uint64_t *)(bc_frame + BC_CNTPCT);
+	bc_offset = (int64_t)(a / 2 + b / 2) - (int64_t)m;
+	*(volatile uint32_t *)(bc_frame + BC_CNTP_CTL) = 0;
+	if (a == 0 || b <= a || b - a > 100000) {
+		snprintf(line, sizeof(line), "hakios: deep idle off-mode NOT used: the broadcast timer's count does not run (%llu, %llu)\n", a, b);
+	} else if ((bc_cpu = cpu_number()) < 0 || gic_v3_spi_attach(BC_INTID, false, bc_irq, NULL) != KERN_SUCCESS) {
+		snprintf(line, sizeof(line), "hakios: deep idle off-mode NOT used: interrupt %d not attached\n", BC_INTID);
+	} else {
+		psci_off_on = true;
+		if (!PE_parse_boot_argn("deep_idle_us", &psci_smp_deep_us, sizeof(psci_smp_deep_us))) {
+			psci_smp_deep_us = 2500;
+		}
+		nanoseconds_to_absolutetime((uint64_t)psci_smp_deep_us * NSEC_PER_USEC, &psci_smp_deep_min);
+		(void)PE_parse_boot_argn("deep_rail_us", &psci_rail_us, sizeof(psci_rail_us));
+		nanoseconds_to_absolutetime((uint64_t)psci_rail_us * NSEC_PER_USEC, &psci_rail_min);
+		snprintf(line, sizeof(line), "hakios: deep idle OFF-MODE ON: %#x from %u us (rail %u us), broadcast SPI %d to cpu %d (never off), offset %lld\n",
+		    PSCI_OFF_STATE, psci_smp_deep_us, psci_rail_us, BC_INTID, bc_cpu, bc_offset);
+	}
+	loader_log_line(line);
+}
+
+/* arm_init_idle_cpu(): the core is back from off, MMU on, interrupts off */
+void
+psci_smp_idle_resume(void)
+{
+	int cpu = cpu_number();
+	cpu_data_t *cdp = getCpuDatap();
+
+	if (cpu < 0 || cpu >= MAX_CPUS) {
+		return;
+	}
+	cdp->cpu_reset_handler = off_save[cpu].reset_handler;
+	__builtin_arm_wsr64("ICC_SRE_EL1", __builtin_arm_rsr64("ICC_SRE_EL1") | 1);
+	__builtin_arm_isb(ISB_SY);
+	__builtin_arm_wsr64("ICC_AP1R0_EL1", 0);
+	__builtin_arm_wsr64("ICC_PMR_EL1", 0xff);
+	__builtin_arm_wsr64("ICC_BPR1_EL1", 0);
+	__builtin_arm_wsr64("ICC_IGRPEN1_EL1", 1);
+	__builtin_arm_wsr64("CNTKCTL_EL1", off_save[cpu].cntkctl);
+	__builtin_arm_wsr64("CNTV_CVAL_EL0", off_save[cpu].cntv_cval);
+	__builtin_arm_wsr64("CNTV_CTL_EL0", off_save[cpu].cntv_ctl);
+	__builtin_arm_isb(ISB_SY);
+	hw_lock_lock(&bc_lock, LCK_GRP_NULL);
+	bc_mask &= ~(1u << cpu);
+	bc_program_locked();
+	hw_lock_unlock(&bc_lock);
+	psci_smp_deep_idles[cpu]++;
+	psci_smp_idle_len[cpu] = psci_smp_deep_min;     /* (it was idle that long at least) */
+}
+
+/* the core goes off, or returns here when the firmware did not take it there */
+static void
+psci_off_idle(int cpu, uint64_t next_pop)
+{
+	cpu_data_t *cdp = getCpuDatap();
+	uint64_t entry = ml_static_vtop((vm_offset_t)&LowResetVectorBase);
+	int64_t status;
+	uint64_t now = mach_absolute_time();
+	bool rail = psci_rail_us != 0 && next_pop - now >= psci_rail_min && psci_smp_idle_len[cpu] >= psci_rail_min;
+
+	off_save[cpu].cntkctl = __builtin_arm_rsr64("CNTKCTL_EL1");
+	off_save[cpu].cntv_cval = __builtin_arm_rsr64("CNTV_CVAL_EL0");
+	off_save[cpu].cntv_ctl = __builtin_arm_rsr64("CNTV_CTL_EL0");
+	off_save[cpu].reset_handler = cdp->cpu_reset_handler;
+	hw_lock_lock(&bc_lock, LCK_GRP_NULL);
+	bc_deadline[cpu] = next_pop;
+	bc_mask |= 1u << cpu;
+	bc_program_locked();
+	hw_lock_unlock(&bc_lock);
+	if (rail) {
+		psci_smp_rail_idles[cpu]++;
+	}
+	cdp->cpu_reset_handler = (uintptr_t)ml_static_vtop((vm_offset_t)resume_idle_cpu);
+	CleanPoC_DcacheRegion((vm_offset_t)&cdp->cpu_reset_handler, sizeof(cdp->cpu_reset_handler));
+	CleanPoC_DcacheRegion((vm_offset_t)&off_save[cpu], sizeof(off_save[cpu]));
+	__builtin_arm_dsb(DSB_SY);
+	if (psci_smp_loader_entry != 0) {
+		status = psci_call(PSCI_CPU_SUSPEND, rail ? PSCI_RAIL_STATE : PSCI_OFF_STATE, psci_smp_loader_entry, entry);
+	} else {
+		status = psci_call(PSCI_CPU_SUSPEND, rail ? PSCI_RAIL_STATE : PSCI_OFF_STATE, entry, 0);
+	}
+	/* here: not switched off (an interrupt came first), or refused */
+	cdp->cpu_reset_handler = off_save[cpu].reset_handler;
+	hw_lock_lock(&bc_lock, LCK_GRP_NULL);
+	bc_mask &= ~(1u << cpu);
+	bc_program_locked();
+	hw_lock_unlock(&bc_lock);
+	if (status != 0) {
+		psci_off_on = false;
+		psci_smp_deep_status = status;
+	} else {
+		psci_smp_off_returns[cpu]++;
+	}
+}
+
 void
 psci_smp_idle(uint64_t next_pop)
 {
 	int cpu = cpu_number();
 	uint64_t now = mach_absolute_time(), t1;
 
-	if (psci_smp_deep_on && psci_smp_deep_min != 0 && cpu >= 0 && cpu < MAX_CPUS && next_pop > now &&
+	if (psci_off_on && cpu != bc_cpu && psci_smp_deep_min != 0 && cpu >= 0 && cpu < MAX_CPUS && next_pop > now &&
+	    next_pop - now >= psci_smp_deep_min && psci_smp_idle_len[cpu] >= psci_smp_deep_min) {
+		psci_off_idle(cpu, next_pop);
+	} else if (psci_smp_deep_on && psci_smp_deep_min != 0 && cpu >= 0 && cpu < MAX_CPUS && next_pop > now &&
 	    next_pop - now >= psci_smp_deep_min && psci_smp_idle_len[cpu] >= psci_smp_deep_min) {
 		int64_t status = psci_call(PSCI_CPU_SUSPEND, psci_smp_deep_state, 0, 0);
 
@@ -185,6 +377,9 @@ psci_smp_deep_init(void)
 	(void)PE_parse_boot_argn("deep_idle_state", &psci_smp_deep_state, sizeof(psci_smp_deep_state));
 	(void)PE_parse_boot_argn("deep_idle_us", &psci_smp_deep_us, sizeof(psci_smp_deep_us));
 	features = psci_call(PSCI_FEATURES, PSCI_CPU_SUSPEND, 0, 0);
+	if (psci_smp_deep_on == 2) {
+		psci_smp_deep_on = 0;           /* (deep_idle=2: the off mode, psci_off_setup(), not this one) */
+	}
 	if (features < 0) {
 		psci_smp_deep_on = 0;
 	}
@@ -199,6 +394,21 @@ psci_smp_deep_init(void)
 		    psci_smp_deep_on ? "ON" : "off", features, psci_smp_deep_state, psci_smp_deep_us);
 		loader_log_line(line);
 	}
+}
+
+static const char *psci_error(int64_t status);
+
+/*
+ * The whole phone restarted by its firmware: it comes up as it does from the power key, in Android. The
+ * way out when the loader is no longer there to return to (its USB gone while the kernel runs on), which
+ * loader_return() would only hang in. Returns only if the firmware refuses.
+ */
+void
+psci_system_reset(void)
+{
+	int64_t status = psci_call(PSCI_SYSTEM_RESET, 0, 0, 0);
+
+	printf("psci: SYSTEM_RESET was refused: %s\n", psci_error(status));
 }
 
 static const char *
@@ -292,6 +502,7 @@ psci_smp_start_cpu(int cpu)
 	if (!psci_smp_init_done) {
 		psci_smp_init_done = true;
 		psci_smp_init();
+		psci_off_setup();
 	}
 
 	/*

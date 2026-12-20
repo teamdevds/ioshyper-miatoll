@@ -13,10 +13,36 @@
  */
 #include "mini.h"
 
+/*
+ * Boot-arg root_darwin=1: the system volume is darwin's own first container instead (/dev/ufs_darwin: iOS 27's system
+ * written at darwin's block 0 by darwin/tools/darwin-write.py), and the firmware the container right after it (",c=1").
+ * Without it: the DSU image, and the firmware in darwin's fourth container, as the 16.5 install left it.
+ */
+static int
+root_darwin(void)
+{
+	static char args[1024];
+	size_t size = sizeof(args) - 1;
+	const char *p;
+
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		return 0;
+	}
+	for (p = args; *p != 0; p++) {         /* (libmini has no strstr) */
+		if ((p == args || p[-1] == ' ') && strncmp(p, "root_darwin=1", 13) == 0 && (p[13] == 0 || p[13] == ' ')) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
 int
 main(int argc, char **argv, char **envp)
 {
 	char *init_argv[] = { "/hakios/sbin/init", NULL };
+	const int flash = root_darwin();
+	const char *root_dev = flash ? "/dev/ufs_darwin" : "/dev/ufs_dsu";
+	const char *fw_dev = flash ? "/dev/ufs_darwin,c=1" : "/dev/ufs_darwin,c=3";
 	static const char switch_to[] = "/flash hakios";
 	int fd = open("/dev/console", O_RDWR, 0), tries;
 
@@ -27,21 +53,50 @@ main(int argc, char **argv, char **envp)
 	if (fd > 2) {
 		close(fd);
 	}
-	printf("\n=== stage0dsu: the system volume from the phone's storage (/dev/ufs_dsu) ===\n");
+	printf("\n=== stage0dsu: the system volume from the phone's storage (%s) ===\n", root_dev);
 	/* (the node is made before the first process runs; a few tries in case it is not there yet) */
 	for (tries = 0; tries < 50; tries++) {
-		if (mount("apfs", "/flash", MNT_RDONLY, (void *)"/dev/ufs_dsu") == 0) {
+		if (mount("apfs", "/flash", MNT_RDONLY, (void *)root_dev) == 0) {
 			break;
 		}
 		usleep(100000);
 	}
 	if (tries == 50) {
-		printf("stage0dsu: cannot mount /dev/ufs_dsu on /flash: %s\n", strerror(errno));
+		printf("stage0dsu: cannot mount %s on /flash: %s\n", root_dev, strerror(errno));
 	} else if (sysctlbyname("kern.hakios_switch_root", NULL, NULL, switch_to, sizeof(switch_to) - 1) != 0) {
 		printf("stage0dsu: switching the root: %s\n", strerror(errno));
 	} else {
+		struct stat st;
+
 		chdir("/");
 		printf("stage0dsu: the system volume is the root, this image on /hakios\n");
+		/*
+		 * A phone's own firmware (modem, Wi-Fi, DSPs) where another port of it keeps it: the fourth APFS container of
+		 * "darwin" (the Pixel 4a's Darwin 16.5 install, its root and two cryptexes before it), mounted read only on
+		 * /hakios/fw when this image has that directory and the phone has that partition. Nothing is written.
+		 */
+		if (stat("/hakios/fw", &st) == 0 && stat("/dev/ufs_darwin", &st) == 0) {
+			int fw_tries;
+
+			/*
+			 * A few tries: on miatoll the same container mounted on one boot and was "Invalid argument" on the next
+			 * (2026-12-08, the GPU starting at the same moment), with nothing changed on the flash.
+			 */
+			for (fw_tries = 0; fw_tries < 10; fw_tries++) {
+				if (mount("apfs", "/hakios/fw", MNT_RDONLY, (void *)fw_dev) == 0 ||
+				    /* (a DSU boot once iOS 27 is in darwin: the firmware is its second container, not the fourth) */
+				    (!flash && mount("apfs", "/hakios/fw", MNT_RDONLY, (void *)(fw_dev = "/dev/ufs_darwin,c=1")) == 0)) {
+					break;
+				}
+				printf("stage0dsu: no firmware from %s yet: %s (try %d)\n", fw_dev, strerror(errno), fw_tries + 1);
+				usleep(300000);
+			}
+			if (fw_tries < 10) {
+				printf("stage0dsu: the firmware from %s on /hakios/fw, read only (try %d)\n", fw_dev, fw_tries + 1);
+			} else {
+				printf("stage0dsu: no firmware from %s: %s\n", fw_dev, strerror(errno));
+			}
+		}
 		execve(init_argv[0], init_argv, envp);
 		printf("stage0dsu: cannot run %s: %s\n", init_argv[0], strerror(errno));
 	}

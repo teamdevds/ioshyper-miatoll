@@ -278,6 +278,19 @@ plugin_as_expected(void)
 	return good;
 }
 
+/*
+ * (2026-12-20, miatoll) boot-arg bt_hq=1: the link runs at 3,000,000 baud now (board/bt_uart.c speed_up, ~300 KB/s), not
+ * 115200 (~11 KB/s): no mono, and SBC's standard high-quality bitpool 53 (joint stereo, ~330 kbit/s at 44.1 kHz).
+ */
+static bool
+high_quality(void)
+{
+	char args[1024] = "";
+	size_t got = sizeof(args) - 1;
+
+	return sysctlbyname("kern.bootargs", args, &got, NULL, 0) == 0 && strstr(args, "bt_hq=1") != NULL;
+}
+
 /* the settings, written when they are not there as wanted (cfprefsd keeps them in /private/var/mobile) */
 static void
 settings(unsigned bitpool)
@@ -378,6 +391,11 @@ in_bluetoothd(void)
 
 	unsigned good = 0;
 
+	if (high_quality()) {
+		say("bt_hq=1: stereo, bitpool 53 (the link is fast)");
+		settings(53);
+		return;
+	}
 	for (unsigned i = 0; i < MONO_WORDS; i++) {
 		good += *(uint32_t *)(uintptr_t)(mono[i].address + (uint64_t)slide) == mono[i].now;
 	}
@@ -410,6 +428,9 @@ image_added(const struct mach_header *header, intptr_t slide)
 	}
 	n = strlen(info.dli_fname);
 	if (n < 17 || strcmp(info.dli_fname + n - 17, "/BTAudioHALPlugin") != 0) {
+		return;
+	}
+	if (high_quality()) {
 		return;
 	}
 	if (*(uint32_t *)(base + HAL_FORMAT) != HAL_SBC || *(uint32_t *)(base + HAL_CHANNELS) != 2) {

@@ -21,14 +21,26 @@ rm -rf "$NEW"
 mkdir -p "$NEW" "$OUT"
 # (the server is dropbear, whose scp speaks the old protocol: -O; the phone's host key is the same at every boot,
 # made from ../ssh/ssh_host_ed25519_key)
-# (HM_CACHE_DIR, or /var/tmp/hakios-metal-cache where the plug-in could not make that one: the window server's
-# sandbox; whichever has them)
-for dir in /private/var/db/hakios-metal-cache /private/var/tmp/hakios-metal-cache; do
-	scp -O -q -i "$KEY" -o StrictHostKeyChecking=accept-new "root@$1:$dir/*.stage" "$NEW/" 2> /dev/null && break
+# (the window server's -- mobile's -- directory inside HM_CACHE_DIR, which the image makes for all users to keep one
+# each in (HakiosMetalCA.m: hm_shared_cache_parent); HM_CACHE_DIR itself as an older plug-in used it; or
+# /var/tmp/hakios-metal-cache where the plug-in could not make either: whichever has them)
+# (all of them, not the first that answers: iconservicesagent's user (276) keeps stages of its own, and the kept ones
+# (/private/var/hakios/metal-stages, the seed's place at run time) hold what the image brought; the pack takes the newest)
+for dir in /private/var/db/hakios-metal-cache/501 /private/var/db/hakios-metal-cache/276 /private/var/db/hakios-metal-cache \
+	/private/var/hakios/metal-stages /private/var/tmp/hakios-metal-cache; do
+	scp -O -q -i "$KEY" -o StrictHostKeyChecking=accept-new "root@$1:$dir/*.stage" "$NEW/" 2> /dev/null || true
 done
 stages=("$NEW"/*.stage)
 n=0
 [ -e "${stages[0]}" ] && n=${#stages[@]}
+# (a stage of another build of the compiler is never found again -- its name begins with another generation, or, older
+# still, with none -- and only takes room in every image: what was pulled names this build's, the rest goes; the seed
+# had come to 1934 stages of builds long gone, 12 MB of every small image)
+if [ "$n" -gt 0 ]; then
+	# (the generation most of them are: several directories pulled hold older builds' too, and the first by name may be one)
+	gen=$(for s in "${stages[@]}"; do basename "$s"; done | grep -o '^[0-9a-f]\{8\}-' | sort | uniq -c | sort -rn | awk 'NR == 1 {print $2}' || true)
+	[ -n "$gen" ] && find "${OUT:?}" "${NEW:?}" -maxdepth 1 -name '*.stage' ! -name "$gen*" -delete
+fi
 cp "$NEW"/*.stage "$OUT/" 2> /dev/null || true
 rm -rf "$NEW"
 echo "metal-cache-pull: $n stages from the phone; $(ls "$OUT" | wc -l) in $OUT ($(du -sh "$OUT" | cut -f1)); root26-darwin.sh carries them"

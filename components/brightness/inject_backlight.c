@@ -17,9 +17,12 @@
  *
  * With display modes that complete, SpringBoard's idle timer does what it does on a phone: the lock
  * screen dims and goes dark some ten seconds after the last touch. On this phone that came seconds after
- * the first frame (the user interface takes minutes to come up), and the panel cannot really dim. Every
- * timeout of -[SBBacklightIdleTimer _effectiveTimeoutForBaseTimeout:] (dim, sleep) is a day longer:
- * the screen stays lit until the side button turns it off.
+ * the first frame (the user interface takes minutes to come up), and the panel cannot really dim. Where the
+ * kernel has no backlight (hw.backlight.backend "none" or missing), every timeout of
+ * -[SBBacklightIdleTimer _effectiveTimeoutForBaseTimeout:] (dim, sleep) is a day longer: the screen stays
+ * lit until the side button turns it off. Where it has one (miatoll's WLED, a DSI panel's DCS), the panel
+ * really dims and goes dark, and the idle timer is left as Darwin has it: Auto-Lock works (09.12: the lock
+ * screen never went off by itself on miatoll with the day added).
  *
  * The panel follows the display mode as well, through the kernel's backlight (hw.backlight.power,
  * Documentation/backlight.md): a mode named Off makes the panel dark when its ramp is over, one with Dim in
@@ -104,6 +107,8 @@ set_power(int power)
 }
 
 /* what a display mode means for the panel, by Darwin's name for it: -1 when it cannot be told */
+static bool dim4 = true;               /* CoreBrightness's mode 4 (Dimmed) dims the panel (bl_dim4=0: not) */
+
 static int
 power_for(long long mode)
 {
@@ -114,6 +119,14 @@ power_for(long long mode)
 	if (text != NULL && CFGetTypeID(text) == CFStringGetTypeID()) {
 		CFStringGetCString(text, name, sizeof(name), kCFStringEncodingUTF8);
 		power = strstr(name, "Off") != NULL ? 0 : strstr(name, "Dim") != NULL ? 2 : 1;
+	}
+	/*
+	 * The interface's modes are CoreBrightness's, numbered unlike BLSBacklightDisplayMode, and CoreBrightness exports no
+	 * function that names them: on 27.2 Dimmed is 4 (named "Live" by the function above), ActiveOn 3, Off 0 (09.12, runs
+	 * ios27-205054 and -205708: "transitionToDisplayMode:Dimmed" came in as 4 every time). Boot-arg bl_dim4=0: by name only.
+	 */
+	if (mode == 4 && dim4) {
+		power = 2;
 	}
 	if (trace) {
 		char line[128];
@@ -222,6 +235,7 @@ mode_name_init(void)
 	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
 		arguments[sizeof(arguments) - 1] = '\0';
 		trace = strstr(arguments, "bl_trace=1") != NULL;
+		dim4 = strstr(arguments, "bl_dim4=0") == NULL;
 	}
 	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]) && mode_name == NULL; i++) {
 		mode_name = (mode_name_fn)dlsym(RTLD_DEFAULT, names[i]);
@@ -252,6 +266,119 @@ timeout(id self, SEL selector, double base)
 	return t;
 }
 
+/*
+ * SpringBoard's telephony manager asks the idle timer to update ("TelephonyManager:UpdateSB") whenever the
+ * telephony state it watches changes, and on miatoll (modem up, no SIM, no CommCenter) that is every second.
+ * Each update reconfigures the attention client, and backboardd then restarts the attention-lost timeout:
+ * the 30 s of Auto-Lock never run out (09.12, run ios27-195506: 187 such updates in 3.5 min, the screen never
+ * went off). With no call before and none now, such an update changes nothing a call would, so it is skipped;
+ * while the call count changes it goes through. Boot-arg autolock_tel=1 lets every one through (as Darwin does).
+ */
+typedef bool (*update_fn)(id, SEL, id);
+static update_fn original_update;
+static unsigned long long last_calls;
+static unsigned long skipped;
+
+static bool
+telephony_update(id self, SEL selector, id reason)
+{
+	if (reason != nil && CFGetTypeID((CFTypeRef)reason) == CFStringGetTypeID() &&
+	    CFStringCompare((CFStringRef)reason, CFSTR("TelephonyManager:UpdateSB"), 0) == kCFCompareEqualTo) {
+		Class tm = objc_getClass("SBTelephonyManager");
+		id manager = tm ? ((id (*)(Class, SEL))objc_msgSend)(tm, sel_registerName("sharedTelephonyManager")) : nil;
+		unsigned long long calls = manager ?
+		    ((unsigned long long (*)(id, SEL))objc_msgSend)(manager, sel_registerName("callCount")) : 1;
+
+		if (calls == 0 && last_calls == 0) {
+			if (++skipped == 1 || skipped % 600 == 0) {
+				char line[128];
+				snprintf(line, sizeof(line), "hakios: SpringBoard: idle timer update from telephony with no call skipped (%lu)\n", skipped);
+				say(line);
+			}
+			return false;
+		}
+		last_calls = calls;
+	}
+	return original_update(self, selector, reason);
+}
+
+/*
+ * At the warning (20 s of 30) the idle timer dims the panel; the display layout then changes, but only in its
+ * backlight state (active on -> dimmed), and SpringBoard's -[SBIdleTimerGlobalCoordinator layoutMonitor:
+ * didUpdateDisplayLayout:withContext:] re-applies the idle timer for it, which restarts the timeout: the panel
+ * lights again a second later and the home screen never locks (09.12, run ios27-204340: dim/undim every ~23 s).
+ * A layout whose elements and orientation are those of the last one seen is not passed on.
+ */
+typedef void (*layout_fn)(id, SEL, id, id, id);
+static layout_fn original_layout;
+static id last_layout;
+static unsigned long layouts_skipped;
+
+static void
+layout_update(id self, SEL selector, id monitor, id layout, id context)
+{
+	SEL elements_sel = sel_registerName("elements"), orientation_sel = sel_registerName("interfaceOrientation");
+	bool same = false;
+
+	if (layout != nil && last_layout != nil &&
+	    class_getInstanceMethod(object_getClass(layout), elements_sel) != NULL &&
+	    class_getInstanceMethod(object_getClass(layout), orientation_sel) != NULL) {
+		id a = ((id (*)(id, SEL))objc_msgSend)(layout, elements_sel);
+		id b = ((id (*)(id, SEL))objc_msgSend)(last_layout, elements_sel);
+		long long oa = ((long long (*)(id, SEL))objc_msgSend)(layout, orientation_sel);
+		long long ob = ((long long (*)(id, SEL))objc_msgSend)(last_layout, orientation_sel);
+
+		same = oa == ob && (a == b || (a != nil && b != nil && CFEqual((CFTypeRef)a, (CFTypeRef)b)));
+	}
+	if (layout != nil) {
+		CFRetain((CFTypeRef)layout);
+	}
+	if (last_layout != nil) {
+		CFRelease((CFTypeRef)last_layout);
+	}
+	last_layout = layout;
+	if (same) {
+		if (++layouts_skipped == 1 || layouts_skipped % 200 == 0) {
+			char line[128];
+			snprintf(line, sizeof(line), "hakios: SpringBoard: display layout with only the backlight changed not passed to the idle timer (%lu)\n", layouts_skipped);
+			say(line);
+		}
+		return;
+	}
+	original_layout(self, selector, monitor, layout, context);
+}
+
+static void
+telephony_update_init(const char *arguments)
+{
+	Class coordinator = objc_getClass("SBIdleTimerGlobalCoordinator");
+	Method m = coordinator ? class_getInstanceMethod(coordinator, sel_registerName("_updateIdleTimerForReason:")) : NULL;
+	char types[32] = "?", line[192];
+
+	if (arguments != NULL && strstr(arguments, "autolock_tel=1") != NULL) {
+		say("hakios: SpringBoard: autolock_tel=1: telephony idle timer updates go through\n");
+		return;
+	}
+	if (m == NULL || !types_of(m, types, sizeof(types)) || strcmp(types, "B@:@") != 0) {
+		snprintf(line, sizeof(line), "hakios: SpringBoard: no -[SBIdleTimerGlobalCoordinator _updateIdleTimerForReason:] (%s); telephony updates left alone\n", types);
+		say(line);
+		return;
+	}
+	original_update = (update_fn)method_getImplementation(m);
+	method_setImplementation(m, (IMP)telephony_update);
+	say("hakios: SpringBoard: telephony idle timer updates with no call are skipped (Auto-Lock)\n");
+
+	m = class_getInstanceMethod(coordinator, sel_registerName("layoutMonitor:didUpdateDisplayLayout:withContext:"));
+	if (m == NULL || !types_of(m, types, sizeof(types)) || strcmp(types, "v@:@@@") != 0) {
+		snprintf(line, sizeof(line), "hakios: SpringBoard: no -[SBIdleTimerGlobalCoordinator layoutMonitor:didUpdateDisplayLayout:withContext:] (%s); layouts left alone\n", types);
+		say(line);
+		return;
+	}
+	original_layout = (layout_fn)method_getImplementation(m);
+	method_setImplementation(m, (IMP)layout_update);
+	say("hakios: SpringBoard: display layouts with only the backlight changed do not restart the idle timer (Auto-Lock)\n");
+}
+
 static void
 idle_timer_init(void)
 {
@@ -259,6 +386,24 @@ idle_timer_init(void)
 	Method m = timer ? class_getInstanceMethod(timer, sel_registerName("_effectiveTimeoutForBaseTimeout:")) : NULL;
 	char types[32] = "?", line[160];
 
+	char backend[16] = "";
+	size_t backend_size = sizeof(backend);
+
+	if (sysctlbyname("hw.backlight.backend", backend, &backend_size, NULL, 0) == 0 && backend[0] != 0 &&
+	    strcmp(backend, "none") != 0) {
+		snprintf(line, sizeof(line), "hakios: SpringBoard: the kernel's backlight is %s: the idle timer left as it is (Auto-Lock)\n",
+		    backend);
+		say(line);
+		{
+			char arguments[1024];
+			size_t size = sizeof(arguments);
+			bool have = sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0;
+
+			arguments[sizeof(arguments) - 1] = '\0';
+			telephony_update_init(have ? arguments : NULL);
+		}
+		return;
+	}
 	if (m == NULL || !types_of(m, types, sizeof(types)) || strcmp(types, "d@:d") != 0) {
 		snprintf(line, sizeof(line), "hakios: SpringBoard: no -[SBBacklightIdleTimer _effectiveTimeoutForBaseTimeout:] (%s); idle timer left alone\n", types);
 		say(line);
@@ -330,14 +475,14 @@ reset_allowed(id reason)
 	return true;
 }
 
-typedef void (*update_fn)(id, SEL);
-static update_fn orig_update;
+typedef void (*tel_update_fn)(id, SEL);
+static tel_update_fn orig_tel_update;
 static void
-my_update(id self, SEL _cmd)
+my_tel_update(id self, SEL _cmd)
 {
 	telephony = self;
 	telephony_depth++;
-	orig_update(self, _cmd);
+	orig_tel_update(self, _cmd);
 	telephony_depth--;
 }
 
@@ -388,7 +533,7 @@ hook_typed(const char *cls, const char *name, const char *want, IMP mine, IMP *o
 static void
 idle_resets_init(void)
 {
-	hook_typed("SBTelephonyManager", "updateSpringBoard", "v@:", (IMP)my_update, (IMP *)&orig_update);
+	hook_typed("SBTelephonyManager", "updateSpringBoard", "v@:", (IMP)my_tel_update, (IMP *)&orig_tel_update);
 	hook_typed("SBIdleTimerGlobalCoordinator", "resetIdleTimerForReason:", "v@:@", (IMP)my_reset_reason, (IMP *)&orig_reset_reason);
 	hook_typed("SBIdleTimerGlobalCoordinator", "resetIdleTimerIfNonConsecutiveSource:forReason:", "v@:@@", (IMP)my_reset_source,
 	    (IMP *)&orig_reset_source);

@@ -53,7 +53,7 @@ usb_dummy_notify(void *event, void *ctx)
 }
 
 static int
-usb_start(void)
+usb_start_driver(void)
 {
 	static const efi_guid usb_guid = HAKIOS_USB_DEVICE_GUID;
 	static const efi_guid qcom_usb_guid = QCOM_USB_DEVICE_GUID;
@@ -95,6 +95,35 @@ usb_start(void)
 	}
 	print("usb: started\n");
 	return 1;
+}
+
+/*
+ * -DUSB_KEEP_BELOW=ADDRESS (LOADER_CFLAGS), for a phone whose one long stretch of RAM runs across 4 GB: hold that
+ * RAM, from ADDRESS to 4 GB, while the USB driver takes its buffers, so that they go lower, and give it back before any
+ * window is chosen. On a 4 GB miatoll the driver's megabyte at 0xfff00000 otherwise cuts 0xc0000000-0x17f27d000 in two
+ * and the kernel gets 2 GB of it, not 3 (the 16.5 loader's usb_keep_below, platform_miatoll, did this there).
+ */
+static int
+usb_start(void)
+{
+	uint64_t hold = 0, hold_pages = 0;
+	int started;
+
+#ifdef USB_KEEP_BELOW
+	hold = USB_KEEP_BELOW;
+	if (hold < 0x100000000ULL) {
+		hold_pages = (0x100000000ULL - hold) >> 12;
+		if (EFI_ERROR(BS->allocate_pages(AllocateAddress, EfiLoaderData, hold_pages, &hold))) {
+			print("usb: could not hold %x - 4 GB for the window: the driver's buffers may land there\n", hold);
+			hold_pages = 0;
+		}
+	}
+#endif
+	started = usb_start_driver();
+	if (hold_pages != 0) {
+		BS->free_pages(hold, hold_pages);
+	}
+	return started;
 }
 
 /*

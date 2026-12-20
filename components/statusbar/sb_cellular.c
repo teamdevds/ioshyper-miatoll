@@ -14,16 +14,22 @@
  */
 #include <Block.h>
 #include <dispatch/dispatch.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 #include <CoreFoundation/CoreFoundation.h>
+
+#ifndef HAKIOS_NOCELL_STATUS
+#define HAKIOS_NOCELL_STATUS 0	/* (0: no cellular item, as on an iPad without cellular -- 4 shows a warning triangle, 3 the searching dots; -1: nothing published, the old searching animation) */
+#endif
 
 static void
 sc_say(const char *format, ...)
@@ -95,17 +101,46 @@ cellular_look(void)
 		}
 		return;
 	}
+	int status_off = -1;
 	if (kint("kern.hakios.cellular_up") == 0) {
-		return;
+		/*
+		 * No modem in this boot (no SIM, mcell=1 not given): nothing answers SpringBoard's telephony, and the status bar's
+		 * default entry is "searching" -- its dots animate for ever, and the window server composes a frame 60 times a
+		 * second however still the screen (2026-12-19: backboardd 40-50%% of a core idle, 60 frames/s shown in Settings).
+		 * A still entry instead: status HAKIOS_NOCELL_STATUS, or the number in /private/var/root/sb-nocell-status (a
+		 * test's, read every 5 s).
+		 */
+		static int said_off = -2, said_errno = -1;
+		status_off = HAKIOS_NOCELL_STATUS;
+		int fd = open("/private/var/mobile/sb-nocell-status", O_RDONLY);
+		if (fd < 0) {
+			fd = open("/private/var/root/sb-nocell-status", O_RDONLY);
+		}
+		int err = fd < 0 ? errno : 0;
+		if (fd >= 0) {
+			char b[8] = {0};
+			if (read(fd, b, sizeof(b) - 1) > 0) {
+				status_off = atoi(b);
+			}
+			close(fd);
+		}
+		if (status_off != said_off || err != said_errno) {
+			said_off = status_off;
+			said_errno = err;
+			sc_say("no modem: status %d (test file: %s)", status_off, err ? strerror(err) : "read");
+		}
+		if (status_off < 0) {
+			return;
+		}
 	}
 	int registered = kint("kern.hakios.cellular_registered"), bars = kint("kern.hakios.cellular_bars");
 	int radio = kint("kern.hakios.cellular_radio"), dbm = kint("kern.hakios.cellular_dbm");
 	long long type = radio == 12 ? 10 : radio == 8 ? 6 : radio == 5 ? 4 : radio == 4 ? 3 : 6;
-	long long status = registered ? 5 : 3;
+	long long status = status_off >= 0 ? status_off : registered ? 5 : 3;
 
 	kstring("kern.hakios.cellular_operator", op, sizeof(op));
 	bars = bars < 0 ? 0 : bars > 4 ? 4 : bars;
-	snprintf(key, sizeof(key), "%d %d %lld %s", registered, bars, type, op);
+	snprintf(key, sizeof(key), "%d %d %lld %s %d", registered, bars, type, op, status_off);
 	if (strcmp(key, last_published) == 0) {
 		return;
 	}

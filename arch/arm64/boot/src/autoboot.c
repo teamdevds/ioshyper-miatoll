@@ -98,6 +98,36 @@ autoboot_read(efi_block_io *bio, uint64_t at, uint8_t *dest, uint64_t n)
 	return 1;
 }
 
+/*
+ * (miatoll 2026-12-20) "adb reboot recovery" / "fastboot reboot recovery" leave Android's bootloader message in misc
+ * (command "boot-recovery"), and Xiaomi's boot loader starts recovery for as long as it is there: Lineage's recovery clears
+ * it, this did not -- every restart (iOS's own too) came back here, never to Android. Cleared as recovery does
+ * (the 2 KB struct bootloader_message zeroed), and only when its command is "boot-recovery": iOS once, then Android.
+ */
+static void
+misc_clear_recovery(void)
+{
+	efi_block_io *bio = partition_named("misc");
+	uint64_t bs;
+
+	if (bio == NULL) {
+		print("autoboot: no misc partition: nothing cleared\n");
+		return;
+	}
+	bs = bio->media->block_size;
+	if (bs == 0 || bs > BLOCK_BUFFER_SIZE || 2048 > bs * 1 + (bs < 2048 ? bs : 0) || !autoboot_read(bio, 0, block_buffer, bs)) {
+		print("autoboot: misc not read (block %d): nothing cleared\n", bs);
+		return;
+	}
+	if (memcmp(block_buffer, "boot-recovery", 13) != 0) {
+		print("autoboot: misc: no recovery request\n");
+		return;
+	}
+	memset(block_buffer, 0, 2048);
+	print("autoboot: misc: the recovery request %s\n",
+	    EFI_ERROR(bio->write_blocks(bio, bio->media->media_id, 0, bs, block_buffer)) ? "NOT CLEARED (write failed)" : "cleared: the next start is Android's");
+}
+
 /* the bundle of partition NAME into the resident area and PAYLOAD_BASE: 1 when both are there and right */
 static int
 autoboot_from(const char *name, struct payload_info *pi)
@@ -756,6 +786,9 @@ autoboot(struct payload_info *pi)
 			p++;
 		}
 		if (k > 0 && autoboot_from(name, pi)) {
+			if (pi->menu == NULL) {
+				misc_clear_recovery();
+			}
 			if (pi->menu != NULL) {
 				/* (successful before the run: iOS's own restarts come back here, not to HyperOS) */
 				slot_flags(first, SLOT_SUCCESSFUL, SLOT_UNBOOTABLE);

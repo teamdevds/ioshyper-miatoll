@@ -146,9 +146,13 @@ BIG_PROGRAM = 10 << 20           # daemons bigger than this (locationd, lskdd, .
 # N104/VAD/n104_actuator_general") and CoreHaptics made no engine.
 # (2026-11-24) The Bluetooth headphones' device is a plug-in of the HAL as well, in /System/Library/Audio (the client of
 # bluetoothd's com.apple.BTAudioHALPlugin.xpc): without it headphones connect and nothing plays, on 16.5 (2026-11-08) as here.
+# And of the audio server's own plug-ins, AirPlay's: airplayd loads it to make its endpoint manager (AirPlaySender's
+# manager_createAirPlayHALDriver opens /System/Library/Audio/Plug-Ins/HAL/AirPlayHalogen.driver), and without it airplayd
+# crashed as it started, every 5 s -- its job was dropped then, and audiomxd asked launchd for its service in a loop
+# instead: a core and a half of the two kept busy for nothing, the phone at 85 C (logs of 25.11).
 AUDIO = ('Library/Audio/Plug-Ins/', 'Library/Audio/Tunings/',
          'System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver/',
-         'System/Library/Audio/UISounds/')
+         'System/Library/Audio/UISounds/', 'System/Library/Audio/Plug-Ins/HAL/AirPlayHalogen.driver/')
 SKIP_AUDIO = ('System/Library/Audio/UISounds/nano/',)
 # (ios-hyper, 2026-12-14) The languages the image has: LANGUAGES, codes separated by spaces or commas ("en zh ja"), each
 # with every country and script of it (zh: Simplified, Traditional and Hong Kong Chinese, with Cantonese, yue), or "all".

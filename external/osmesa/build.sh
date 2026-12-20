@@ -93,7 +93,14 @@ BUILD=build-softpipe-zink
 	-Dmoltenvk-dir="$B/moltenvk" -Dc_args="[$PLAT]" -Dcpp_args="[$PLAT]" -Dobjc_args="[$PLAT]" > meson-setup.log 2>&1 ||
 	{ tail -25 meson-setup.log; rm -rf $BUILD; ext_die "meson setup failed ($B/meson-setup.log)"; }
 ninja -C $BUILD > ninja.log 2>&1 || { grep -A12 FAILED ninja.log | head -40; ext_die "the build failed ($B/ninja.log)"; }
-"$LLVM/llvm-strip" -x -o out/libOSMesa.8.dylib $BUILD/src/gallium/targets/osmesa/libOSMesa.8.dylib
+# (miatoll port: LLVM 20's llvm-strip -- no LLVM 21 here -- writes this ld64-linked library with overlapping sections
+# ("malformed object"); cctools' own strip, of the linker's toolset, takes the same local symbols out)
+if [ "$("$LLVM/llvm-config" --version 2>/dev/null | cut -d. -f1)" = 20 ] && [ -x "$CCTOOLS/strip" ]; then
+	cp $BUILD/src/gallium/targets/osmesa/libOSMesa.8.dylib out/libOSMesa.8.dylib
+	"$CCTOOLS/strip" -x out/libOSMesa.8.dylib
+else
+	"$LLVM/llvm-strip" -x -o out/libOSMesa.8.dylib $BUILD/src/gallium/targets/osmesa/libOSMesa.8.dylib
+fi
 "$CCTOOLS/install_name_tool" -id /redwood/lib/libOSMesa.8.dylib out/libOSMesa.8.dylib
 "$CCTOOLS/nm" -gU out/libOSMesa.8.dylib | awk '$3 ~ /^_gl/ { print substr($3, 2) }' > out/exported-gl.txt
 cp mesa-$VERSION/src/mapi/glapi/registry/gl.xml out/gl.xml

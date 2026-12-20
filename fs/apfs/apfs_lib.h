@@ -56,7 +56,8 @@ apfs_ticks(void)
 #include <kern/kalloc.h>
 #define apfs_alloc(n)        kalloc_data((vm_size_t)(n), Z_WAITOK | Z_ZERO)
 #define apfs_free(p, n)      kfree_data((p), (vm_size_t)(n))
-#define apfs_log(...)        printf("apfs: " __VA_ARGS__)
+void apfs_klog(const char *format, ...) __printflike(1, 2);
+#define apfs_log(...)        apfs_klog("apfs: " __VA_ARGS__)
 #else
 #include <errno.h>
 #include <stdbool.h>
@@ -106,6 +107,7 @@ struct apfs_dev {
 	int     (*read)(void *ctx, uint64_t off, void *buf, size_t len);
 	int     (*read_data)(void *ctx, uint64_t off, void *buf, size_t len);
 	int     (*write)(void *ctx, uint64_t off, const void *buf, size_t len);
+	int     (*flush)(void *ctx);    /* the device's write cache to its medium (NULL: nothing to do) */
 };
 
 /* A cached block's memory, given up while somebody may still be reading it (nx->retired) */
@@ -595,4 +597,28 @@ uint64_t apfs_fletcher64(const uint8_t *data, size_t len);
 bool apfs_checksum_ok(const uint8_t *block, uint32_t block_size);
 uint16_t apfs_mode_to_dtype(uint16_t mode);
 
+
+/* an I/O error, said with where it comes from (the first 60 of a run, all files together) */
+static inline int
+apfs_eio_at(const char *file, int line)
+{
+	extern volatile int apfs_eio_said;
+
+	if (apfs_eio_said < 60) {
+		apfs_eio_said++;
+#ifdef KERNEL
+		{
+			extern void loader_log_putc(char c);
+			char m[96];
+			int n = snprintf(m, sizeof(m), "apfs: %s:%d: EIO\n", file, line);
+
+			for (int i = 0; i < n && i < (int)sizeof(m) - 1; i++) {
+				loader_log_putc(m[i]);
+			}
+		}
+#endif
+		apfs_log("%s:%d: EIO\n", file, line);
+	}
+	return 5;
+}
 #endif /* _MISCFS_APFS_APFS_LIB_H_ */

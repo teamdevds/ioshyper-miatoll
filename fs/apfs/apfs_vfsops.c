@@ -6,6 +6,7 @@
 #include <kern/kalloc.h>
 #include <libkern/libkern.h>
 #include <miscfs/apfs/apfs.h>
+#include <miscfs/apfs/apfs_rw.h>
 #include <sys/attr.h>
 #include <sys/buf.h>
 #include <sys/disk.h>
@@ -379,6 +380,33 @@ sysctl_apfs_stats SYSCTL_HANDLER_ARGS
  * The same breakdown, straight to the log.  Needed where there is no user space to read
  * the sysctl: when the volume is the root, nothing else is running.
  */
+extern void hakios_tl(const char *format, ...) __printflike(1, 2);
+/* One line of the counters above, cumulative, for a periodic sampler (bench.c apfs_stats_ms): tl: fs ... */
+void
+apfs_stats_brief(void)
+{
+	struct apfs_mount *am = apfs_stats_mount();
+	struct apfs_nx *nx;
+
+	if (am == NULL) {
+		return;
+	}
+	nx = &am->am_nx;
+	hakios_tl("tl: fs pagein %llu %llu ms %llu B | read %llu %llu ms %llu B | dev %llu %llu ms %llu B | data %llu %llu ms %llu B | "
+	    "inflate %llu %llu ms %llu in %llu out | ahead %llu %llu used %llu | blocks %llu hits %llu | lockwait %llu ms\n",
+	    (unsigned long long)am->am_pagein_calls, (unsigned long long)apfs_ticks_ms(am->am_pagein_ticks),
+	    (unsigned long long)am->am_pagein_bytes,
+	    (unsigned long long)am->am_read_calls, (unsigned long long)apfs_ticks_ms(am->am_read_ticks),
+	    (unsigned long long)am->am_read_bytes,
+	    (unsigned long long)nx->dev_calls, (unsigned long long)apfs_ticks_ms(nx->dev_ticks), (unsigned long long)nx->dev_bytes,
+	    (unsigned long long)nx->data_calls, (unsigned long long)apfs_ticks_ms(nx->data_ticks), (unsigned long long)nx->data_bytes,
+	    (unsigned long long)nx->inflate_calls, (unsigned long long)apfs_ticks_ms(nx->inflate_ticks),
+	    (unsigned long long)nx->inflate_in, (unsigned long long)nx->inflate_out,
+	    (unsigned long long)nx->ra_batches, (unsigned long long)nx->ra_pieces, (unsigned long long)nx->ra_hits,
+	    (unsigned long long)nx->reads, (unsigned long long)nx->hits,
+	    (unsigned long long)apfs_ticks_ms(am->am_lock_wait_ticks));
+}
+
 void
 apfs_stats_print(void)
 {
@@ -386,44 +414,44 @@ apfs_stats_print(void)
 	struct apfs_nx *nx;
 
 	if (am == NULL) {
-		printf("apfs: nothing mounted\n");
+		apfs_klog("apfs: nothing mounted\n");
 		return;
 	}
 	nx = &am->am_nx;
-	printf("apfs: pagein  %llu calls  %llu ms  %llu bytes\n",
+	apfs_klog("apfs: pagein  %llu calls  %llu ms  %llu bytes\n",
 	    (unsigned long long)am->am_pagein_calls,
 	    (unsigned long long)apfs_ticks_ms(am->am_pagein_ticks),
 	    (unsigned long long)am->am_pagein_bytes);
-	printf("apfs: read    %llu calls  %llu ms  %llu bytes\n",
+	apfs_klog("apfs: read    %llu calls  %llu ms  %llu bytes\n",
 	    (unsigned long long)am->am_read_calls,
 	    (unsigned long long)apfs_ticks_ms(am->am_read_ticks),
 	    (unsigned long long)am->am_read_bytes);
-	printf("apfs: device  %llu calls  %llu ms  %llu bytes\n",
+	apfs_klog("apfs: device  %llu calls  %llu ms  %llu bytes\n",
 	    (unsigned long long)nx->dev_calls,
 	    (unsigned long long)apfs_ticks_ms(nx->dev_ticks),
 	    (unsigned long long)nx->dev_bytes);
 	/* file contents, read without the lock (the line above is metadata, with it) */
-	printf("apfs: data    %llu calls  %llu ms  %llu bytes\n",
+	apfs_klog("apfs: data    %llu calls  %llu ms  %llu bytes\n",
 	    (unsigned long long)nx->data_calls,
 	    (unsigned long long)apfs_ticks_ms(nx->data_ticks),
 	    (unsigned long long)nx->data_bytes);
 	/* "by zlib": streams libdeflate refused (bad, or more out than the piece holds), zlib's then */
-	printf("apfs: inflate %llu calls  %llu ms  %llu bytes in  %llu bytes out  %llu by zlib\n",
+	apfs_klog("apfs: inflate %llu calls  %llu ms  %llu bytes in  %llu bytes out  %llu by zlib\n",
 	    (unsigned long long)nx->inflate_calls,
 	    (unsigned long long)apfs_ticks_ms(nx->inflate_ticks),
 	    (unsigned long long)nx->inflate_in, (unsigned long long)nx->inflate_out,
 	    (unsigned long long)nx->inflate_fallbacks);
 	/* requests whose whole pieces went out together (nx->parallel), and how many pieces */
-	printf("apfs: batch   %llu requests  %llu pieces  %u threads at most\n",
+	apfs_klog("apfs: batch   %llu requests  %llu pieces  %u threads at most\n",
 	    (unsigned long long)nx->batch_calls, (unsigned long long)nx->batch_pieces,
 	    nx->parallel != NULL ? nx->parallel_max : 1);
-	printf("apfs: ahead   %llu times  %llu pieces  %llu of them used\n",
+	apfs_klog("apfs: ahead   %llu times  %llu pieces  %llu of them used\n",
 	    (unsigned long long)nx->ra_batches, (unsigned long long)nx->ra_pieces,
 	    (unsigned long long)nx->ra_hits);
-	printf("apfs: blocks  %llu read  %llu cache hits  highest block %llu\n",
+	apfs_klog("apfs: blocks  %llu read  %llu cache hits  highest block %llu\n",
 	    (unsigned long long)nx->reads, (unsigned long long)nx->hits,
 	    (unsigned long long)nx->max_addr);
-	printf("apfs: lock    %llu takes  %llu ms waiting  %llu ms held\n",
+	apfs_klog("apfs: lock    %llu takes  %llu ms waiting  %llu ms held\n",
 	    (unsigned long long)am->am_lock_waits,
 	    (unsigned long long)apfs_ticks_ms(am->am_lock_wait_ticks),
 	    (unsigned long long)apfs_ticks_ms(am->am_lock_held_ticks));
@@ -431,15 +459,15 @@ apfs_stats_print(void)
 		uint64_t max_ns;
 
 		absolutetime_to_nanoseconds(am->am_lock_wait_max, &max_ns);
-		printf("apfs: lock    waits: %llu under 2 us, %llu to 10 us, %llu to 100 us, %llu to 1 ms, %llu longer; "
+		apfs_klog("apfs: lock    waits: %llu under 2 us, %llu to 10 us, %llu to 100 us, %llu to 1 ms, %llu longer; "
 		    "longest %llu us; metadata read from the device %llu ms\n",
 		    am->am_lock_wait_hist[0], am->am_lock_wait_hist[1], am->am_lock_wait_hist[2], am->am_lock_wait_hist[3],
 		    am->am_lock_wait_hist[4], max_ns / 1000, (unsigned long long)apfs_ticks_ms(nx->dev_ticks));
 		absolutetime_to_nanoseconds(am->am_lock_hold_max, &max_ns);
-		printf("apfs: lock    holds: %llu under 10 us, %llu to 100 us, %llu to 1 ms, %llu to 10 ms, %llu longer; "
+		apfs_klog("apfs: lock    holds: %llu under 10 us, %llu to 100 us, %llu to 1 ms, %llu to 10 ms, %llu longer; "
 		    "longest %llu us\n", am->am_lock_hold_hist[0], am->am_lock_hold_hist[1], am->am_lock_hold_hist[2],
 		    am->am_lock_hold_hist[3], am->am_lock_hold_hist[4], max_ns / 1000);
-		printf("apfs: lookups %llu by the name's hash, %llu by reading the directory\n", nx->lookups_hashed,
+		apfs_klog("apfs: lookups %llu by the name's hash, %llu by reading the directory\n", nx->lookups_hashed,
 		    nx->lookups_scanned);
 		{
 			char *rep = kalloc_data(16384, Z_WAITOK | Z_ZERO);
@@ -450,7 +478,7 @@ apfs_stats_print(void)
 				kfree_data(rep, 16384);
 			}
 		}
-		printf("apfs: metadata read without the lock: %llu times, %llu of them already in by another's read; "
+		apfs_klog("apfs: metadata read without the lock: %llu times, %llu of them already in by another's read; "
 		    "retired blocks %llu now, %llu at most; operations going on now %u\n", nx->unlocked_fills, nx->fill_races,
 		    nx->retired_now, nx->retired_most, am->am_nops);
 	}
@@ -563,7 +591,7 @@ apfs_node_vnode(struct apfs_mount *am, uint64_t obj_id, vnode_t dvp,
 	case APFS_S_IFIFO:  vtype = VFIFO; break;
 	case APFS_S_IFSOCK: vtype = VSOCK; break;
 	default:
-		return EIO;
+		return apfs_eio_at(__FILE__, __LINE__);
 	}
 
 	an = kalloc_type(struct apfs_node, Z_WAITOK | Z_ZERO);
@@ -958,7 +986,7 @@ apfs_pool_start(void)
 		thread_deallocate(th);
 		OSIncrementAtomic((volatile SInt32 *)&apfs_pool_threads);
 	}
-	printf("apfs: %u thread%s on a request of many pieces (%u helper%s)\n", want, want == 1 ? "" : "s",
+	apfs_klog("apfs: %u thread%s on a request of many pieces (%u helper%s)\n", want, want == 1 ? "" : "s",
 	    apfs_pool_threads, apfs_pool_threads == 1 ? "" : "s");
 }
 
@@ -1058,7 +1086,7 @@ apfs_mount_common(mount_t mp, vnode_t devvp, vfs_context_t ctx, uint32_t contain
 			nx_size = bc * bs;
 			if (bs < 4096 || bc == 0 || bc > UINT64_MAX / bs || (nx_size % devblock) != 0 ||
 			    (devsize != 0 && dc->dc_base + nx_size > devsize)) {
-				printf("apfs: container %u: %llu blocks of %u do not fit the device\n", i,
+				apfs_klog("apfs: container %u: %llu blocks of %u do not fit the device\n", i,
 				    (unsigned long long)bc, bs);
 				error = EINVAL;
 				break;
@@ -1092,7 +1120,7 @@ apfs_mount_common(mount_t mp, vnode_t devvp, vfs_context_t ctx, uint32_t contain
 		 * without a word.
 		 */
 		if (error != EINVAL) {
-			printf("apfs: cannot read the container: %d\n", error);
+			apfs_klog("apfs: cannot read the container: %d\n", error);
 		}
 		kfree_type(struct apfs_devctx, dc);
 		apfs_free_mount(am);
@@ -1130,7 +1158,7 @@ apfs_mount_common(mount_t mp, vnode_t devvp, vfs_context_t ctx, uint32_t contain
 		if (PE_parse_boot_argn("apfs_cheap", &cheap, sizeof(cheap))) {
 			am->am_nx.cheap_requests = (cheap != 0);
 		}
-		printf("apfs: device %d,%d: requests to it %s\n", major(rdev), minor(rdev),
+		apfs_klog("apfs: device %d,%d: requests to it %s\n", major(rdev), minor(rdev),
 		    am->am_nx.cheap_requests ? "are taken one by one (apfs_cheap=0: put together)" :
 		    "are worth putting together");
 	}
@@ -1162,7 +1190,7 @@ apfs_mount_common(mount_t mp, vnode_t devvp, vfs_context_t ctx, uint32_t contain
 		}
 		apfs_unlock(am);
 		if (!got) {
-			printf("apfs: no readable volume with a root directory\n");
+			apfs_klog("apfs: no readable volume with a root directory\n");
 			kfree_type(struct apfs_devctx, dc);
 			apfs_free_mount(am);
 			return EINVAL;
@@ -1183,8 +1211,15 @@ apfs_mount_common(mount_t mp, vnode_t devvp, vfs_context_t ctx, uint32_t contain
 	sp->f_bused = am->am_vol.alloc_count;
 	sp->f_files = am->am_vol.num_files + am->am_vol.num_dirs;
 	sp->f_ffree = 0;
-	/* (several volumes of one device are told apart by which container and volume) */
-	sp->f_fsid.val[0] = (int32_t)vnode_specrdev(devvp);
+	/*
+	 * Several volumes of one device are told apart by which container and volume -- in val[1], and in val[0], which
+	 * is every file's st_dev: on an iPhone each APFS volume is a device of its own (disk0s1s1, disk0s1s2, ...).
+	 * The first volume of the first container keeps the device's number; another one's gets the container and
+	 * volume in the minor's top byte. With one number for / and /hakios/fw (/dev/ufs_darwin and ,c=1),
+	 * coreservicesd's FileIDTree aborted ("volume for device id 0x200000f already exists") as soon as the data
+	 * volume was APFS, and LaunchServices went with it (no wallpaper, the lock screen's clock in a fallback font).
+	 */
+	sp->f_fsid.val[0] = (int32_t)(vnode_specrdev(devvp) + (((uint32_t)container * 16 + am->am_vol.index) << 16));
 	sp->f_fsid.val[1] = (int32_t)((vfs_typenum(mp) & 0xff) | (container << 8) | (am->am_vol.index << 20));
 	strlcpy(sp->f_fstypename, "apfs", sizeof(sp->f_fstypename));
 
@@ -1194,7 +1229,7 @@ apfs_mount_common(mount_t mp, vnode_t devvp, vfs_context_t ctx, uint32_t contain
 	am->am_next = apfs_mounts;
 	apfs_mounts = am;
 	lck_mtx_unlock(&apfs_pool_lock);
-	printf("apfs: volume %u \"%s\" of container %u (at %llu MB): %llu files, %llu directories, %llu blocks of %u used\n",
+	apfs_klog("apfs: volume %u \"%s\" of container %u (at %llu MB): %llu files, %llu directories, %llu blocks of %u used\n",
 	    am->am_vol.index, am->am_vol.name, container, (unsigned long long)(dc->dc_base >> 20), (unsigned long long)am->am_vol.num_files,
 	    (unsigned long long)am->am_vol.num_dirs,
 	    (unsigned long long)am->am_vol.alloc_count, am->am_nx.block_size);
@@ -1237,6 +1272,7 @@ apfs_mount(mount_t mp, vnode_t devvp, user_addr_t data, vfs_context_t ctx)
 		/* nothing about a mounted volume can change, least of all to read-write */
 		return vfs_iswriteupgrade(mp) ? EROFS : 0;
 	}
+	bool rw = false;
 	if (devvp != NULLVP) {
 		/* mounted as the root: VFS found the device and owns the vnode */
 		return apfs_mountroot(mp, devvp, ctx);
@@ -1267,6 +1303,8 @@ apfs_mount(mount_t mp, vnode_t devvp, user_addr_t data, vfs_context_t ctx)
 				container = (uint32_t)strtoul(opt + 3, NULL, 10);
 			} else if (strncmp(opt + 1, "v=", 2) == 0) {
 				volume = (int)strtoul(opt + 3, NULL, 10);
+			} else if (strcmp(opt + 1, "rw") == 0) {
+				rw = true;      /* read-write (apfs_rw.c): only when asked, and not with MNT_RDONLY */
 			} else {
 				error = EINVAL;
 			}
@@ -1278,6 +1316,16 @@ apfs_mount(mount_t mp, vnode_t devvp, user_addr_t data, vfs_context_t ctx)
 	}
 	if (error == 0 && !vnode_isblk(vp)) {
 		error = ENOTBLK;
+	}
+	if (error == 0 && rw && !vfs_isrdonly(mp)) {
+		/* the volume to be written: its own layer (the device's iocount goes with it) */
+		error = apfs_rw_mount(mp, vp, path, volume, ctx);
+		kfree_data(path, MAXPATHLEN);
+		return error;
+	}
+	if (error == 0 && !vfs_isrdonly(mp)) {
+		/* anything else is read only, as it always was */
+		vfs_setflags(mp, MNT_RDONLY);
 	}
 	if (error == 0) {
 		bool shared = false;
@@ -1330,6 +1378,9 @@ apfs_mount(mount_t mp, vnode_t devvp, user_addr_t data, vfs_context_t ctx)
 static int
 apfs_unmount(mount_t mp, int mntflags, vfs_context_t ctx)
 {
+	if (apfs_rw_owns(mp)) {
+		return apfs_rw_unmount(mp, mntflags, ctx);
+	}
 	struct apfs_mount *am = APFS_MP(mp);
 	int error = vflush(mp, NULLVP, (mntflags & MNT_FORCE) ? FORCECLOSE : 0);
 
@@ -1361,6 +1412,9 @@ apfs_unmount(mount_t mp, int mntflags, vfs_context_t ctx)
 static int
 apfs_root(mount_t mp, vnode_t *vpp, __unused vfs_context_t ctx)
 {
+	if (apfs_rw_owns(mp)) {
+		return apfs_rw_root(mp, vpp, vfs_context_current());
+	}
 	struct apfs_mount *am = APFS_MP(mp);
 
 	return apfs_node_vnode(am, am->am_root_id, NULLVP, NULL, vpp);
@@ -1369,12 +1423,18 @@ apfs_root(mount_t mp, vnode_t *vpp, __unused vfs_context_t ctx)
 static int
 apfs_vget(mount_t mp, ino64_t ino, vnode_t *vpp, __unused vfs_context_t ctx)
 {
+	if (apfs_rw_owns(mp)) {
+		return apfs_rw_vget(mp, ino, vpp, vfs_context_current());
+	}
 	return apfs_node_vnode(APFS_MP(mp), (uint64_t)ino, NULLVP, NULL, vpp);
 }
 
 static int
 apfs_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ctx)
 {
+	if (apfs_rw_owns(mp)) {
+		return apfs_rw_vfs_getattr(mp, fsap, vfs_context_current());
+	}
 	struct apfs_mount *am = APFS_MP(mp);
 	uint64_t files = am->am_vol.num_files + am->am_vol.num_dirs;
 
@@ -1434,23 +1494,25 @@ apfs_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ctx)
 		VFSATTR_SET_SUPPORTED(fsap, f_capabilities);
 	}
 	/*
-	 * Which attributes getattrlist(2) answers here. Darwin 27's CoreServicesInternal asks the root
-	 * volume's list once and drops from every URL resource property request what it does not
-	 * list; its base group then needs ATTR_CMN_ACCTIME before it counts as answered. The VFS
-	 * default list lacks the creation and access times, which apfs_vnop_getattr gives, so without
-	 * these two no file URL was a directory, a file or a link (Files: no boot volume node).
-	 * getvolattrlist ORs the VFS defaults into the common, volume, directory and file groups (so
-	 * the volume group stays the default one), not into the extended common (fork) group: that
-	 * one is the VFS default spelled out.
+	 * Which attributes getattrlist(2) has for this volume's objects.  Left to the VFS default,
+	 * the creation and access times are missing (apfs_vnop_getattr gives both).
+	 * CoreServicesInternal trims what it asks every volume for to what the root volume says it
+	 * has, and then takes no answer as complete (it wants the access time): no file's type is
+	 * ever known, every NSURL resource flag reads 0, DesktopServices finds no boot volume and
+	 * Files crashes.  getvolattrlist() ORs the VFS defaults into the common, volume, directory
+	 * and file groups (so the volume group stays the default one), not into the extended common
+	 * (fork) group: that one is the VFS default spelled out.
 	 */
 	if (VFSATTR_IS_ACTIVE(fsap, f_attributes)) {
 		vol_attributes_attr_t *attr = &fsap->f_attributes;
 
 		bzero(attr, sizeof(*attr));
 		attr->validattr.commonattr = ATTR_CMN_CRTIME | ATTR_CMN_ACCTIME;
+		attr->validattr.dirattr = ATTR_DIR_ENTRYCOUNT;
 		attr->validattr.forkattr = ATTR_CMNEXT_PRIVATESIZE | ATTR_CMNEXT_LINKID |
 		    ATTR_CMNEXT_NOFIRMLINKPATH | ATTR_CMNEXT_REALDEVID | ATTR_CMNEXT_REALFSID |
 		    ATTR_CMNEXT_CLONEID | ATTR_CMNEXT_EXT_FLAGS;
+		attr->nativeattr = attr->validattr;
 		VFSATTR_SET_SUPPORTED(fsap, f_attributes);
 	}
 	if (VFSATTR_IS_ACTIVE(fsap, f_vol_name)) {
@@ -1466,8 +1528,11 @@ apfs_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ctx)
 
 /* Nothing is ever dirty. */
 static int
-apfs_sync(__unused mount_t mp, __unused int waitfor, __unused vfs_context_t ctx)
+apfs_sync(mount_t mp, int waitfor, __unused vfs_context_t ctx)
 {
+	if (apfs_rw_owns(mp)) {
+		return apfs_rw_sync(mp, waitfor, vfs_context_current());
+	}
 	return 0;
 }
 

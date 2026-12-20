@@ -27,13 +27,21 @@
  */
 #define BLOCK_MAGIC        0x4b434f4c42574452ULL       /* "RDWBLOCK" */
 #define BLOCK_VERSION      3
-#define BLOCK_MAX_PARTS    192     /* (popsicle: 154 partitions + 6 units + the DSU image did not fit in 160) */
+#define BLOCK_MAX_PARTS    160     /* miatoll port: the size our loader (boot27-miatoll.img) was built with; ios-hyper made it 192 for popsicle (154 partitions). Loader and kernel must agree: change both together. */
 #define BLOCK_MAX_UNITS    16
 #define BLOCK_PART_UNIT    1u                          /* the entry is a whole logical unit, not a partition */
 #define BLOCK_PART_DSU     2u                          /* the DSU image: blocks mapped through its extents, read only */
 #define BLOCK_PART_RAW_GPT 4u                          /* GPT slice on a raw UEFI Block I/O handle */
 #define BLOCK_OP_READ      0u
 #define BLOCK_OP_WRITE     1u
+/*
+ * darwin's data volume (2026-12-02): written only -- no flush of the device's cache, no read back -- and a flush
+ * asked for apart, where the file system orders its writes (APFS: before and after a checkpoint's superblock), as
+ * a disk is driven. The same places are refused as for BLOCK_OP_WRITE. A loader before these answers them with an
+ * error, and the kernel goes back to BLOCK_OP_WRITE.
+ */
+#define BLOCK_OP_WRITE_FAST 2u
+#define BLOCK_OP_FLUSH     3u
 
 /*
  * The one partition a write may reach, and from which of its blocks. darwin is the port's own

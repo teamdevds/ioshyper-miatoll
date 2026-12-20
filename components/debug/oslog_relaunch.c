@@ -17,6 +17,14 @@
 #include <string.h>
 #include <unistd.h>
 
+/* (Note 9S, 2026-12-19) where the os_log goes: the console (the diagnostic library), or /dev/null for
+   libhakios-oslogq.dylib -- wifid needs its os_log on standard error rather than through logd (it dropped the
+   network after 60 s otherwise, 12-08), but on the console it was hundreds of lines a minute: CPU, and the
+   loader's 2 MB log store full three minutes into a run. */
+#ifndef HAKIOS_OSLOG_SINK
+#define HAKIOS_OSLOG_SINK "/dev/console"
+#endif
+
 static void
 say(const char *format, ...)
 {
@@ -53,7 +61,7 @@ hakios_oslog_init(void)
 	if (_NSGetExecutablePath(path, &size) != 0) {
 		return;
 	}
-	if ((fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK)) >= 0) {
+	if ((fd = open(HAKIOS_OSLOG_SINK, O_WRONLY | O_NOCTTY | O_NONBLOCK)) >= 0) {
 		dup2(fd, STDERR_FILENO);
 		if (fd != STDERR_FILENO) {
 			close(fd);

@@ -122,6 +122,11 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		print("not enough contiguous RAM\n");
 		return 0;
 	}
+	/* ram_low: the kernel's images and its first tables (64 MB) all below the hole */
+	if (hole_lo != 0 && (top + 0x4000000ULL > hole_lo || (rd1_size != 0 && rd1_pa + rd1_size > hole_lo))) {
+		print("ram_low: kernel and ramdisk (to %x) leave too little below the hole at %x: not started\n", top, hole_lo);
+		return 0;
+	}
 
 	/* --- load segments -------------------------------------------------- */
 	lc = (const struct load_command *)(mh + 1);
@@ -158,6 +163,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	gamut_p3 = 0;
 	island_subtype = 0;
 	product_model[0] = 0;
+	artwork_subtype = 0;
 	/* a run that does not ask for writes does not get them, whatever an earlier run of this
 	 * loader asked for (the loader stays resident across runs) */
 	block_write_requested = 0;
@@ -171,6 +177,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		more_cores |= (starts_with(c, "cpus=") || starts_with(c, "cpumask=")) && (c == pi.cmdline || c[-1] == ' ');
 		battery_requested |= starts_with(c, "battery=1") && (c == pi.cmdline || c[-1] == ' ') &&
 		    (c[9] == 0 || c[9] == ' ');
+		loader_spin |= starts_with(c, "loader_spin=1") && (c == pi.cmdline || c[-1] == ' ');   /* hakios-wfe */
 		torch_requested |= starts_with(c, "torch=") && (c == pi.cmdline || c[-1] == ' ') && c[6] >= '1' && c[6] <= '9';
 		camera_requested |= starts_with(c, "cam=5") && (c == pi.cmdline || c[-1] == ' ') && (c[5] == 0 || c[5] == ' ');
 		gamut_p3 |= starts_with(c, "gamut=p3") && (c == pi.cmdline || c[-1] == ' ');
@@ -206,6 +213,12 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 				}
 				product_model[at] = 0;
 			}
+		}
+		if (starts_with(c, "dsu_bytes=") && (c == pi.cmdline || c[-1] == ' ')) {
+			dsu_bytes_wanted = parse_number(c + 10, 10);
+		}
+		if (starts_with(c, "artwork_subtype=") && (c == pi.cmdline || c[-1] == ' ')) {
+			artwork_subtype = (uint32_t)parse_number(c + 16, 10);
 		}
 		if (starts_with(c, "ufs=") && (c == pi.cmdline || c[-1] == ' ') && c[4] >= '1' && c[4] <= '2' &&
 		    (c[5] == 0 || c[5] == ' ')) {
@@ -323,8 +336,41 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	}
 	const char *base_cmdline = (PLAT->uart != 0 && !own_serial) ? "debug=0x8 serial=3 " : "debug=0x8 ";
 	uint32_t n = 0;
-	for (const char *c = base_cmdline; *c && n < BOOT_LINE_LENGTH - 1; c++) {
-		ba->commandLine[n++] = *c;
+	{
+		const char *c = base_cmdline;
+
+		for (; *c && n < BOOT_LINE_LENGTH - 1; c++) {
+			ba->commandLine[n++] = *c;
+		}
+		/* (said, not cut in silence: the arguments past the end are not the kernel's -- the last of them, a run's wifi_mac,
+		 * once left the radio without an address and the phone without a network, and nothing said why) */
+		if (*c) {
+			uint32_t lost = 0;
+
+			while (c[lost]) {
+				lost++;
+			}
+			print("THE BOOT LINE IS TOO LONG: %d bytes of the payload's arguments do not fit in the kernel's %d; from \"%s\" on "
+			    "they are left out\n", (uint64_t)lost, (uint64_t)BOOT_LINE_LENGTH, c);
+		}
+	}
+	if (hole_lo != 0) {
+		char text[64] = "ram_hole=0x";
+		int k = 11;
+		for (int shift = 32; shift >= 0; shift -= 4) {
+			text[k++] = "0123456789abcdef"[(hole_lo >> shift) & 0xF];
+		}
+		for (const char *m = " ram_hole_end=0x"; *m; m++) {
+			text[k++] = *m;
+		}
+		for (int shift = 32; shift >= 0; shift -= 4) {
+			text[k++] = "0123456789abcdef"[(hole_hi >> shift) & 0xF];
+		}
+		text[k++] = ' ';
+		text[k] = 0;
+		for (const char *c = text; *c && n < BOOT_LINE_LENGTH - 1; c++) {
+			ba->commandLine[n++] = *c;
+		}
 	}
 	if (low_dma != 0) {
 		char text[48] = "lowdma=0x";
@@ -507,6 +553,24 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_prop_u32(&w, "board-id", 0x06);
 	dt_prop(&w, "mac-address-wifi0", unit.wifi_address, sizeof(unit.wifi_address));
 	dt_prop(&w, "mac-address-bluetooth0", unit.bluetooth_address, sizeof(unit.bluetooth_address));
+	{
+		/* the phone's own, for its controller and bluetoothd (the kernel's board/bt_uart.c, BoardBluetooth); not printed */
+		uint8_t own[6];
+
+		if (abl_address("bt_addr", "androidboot.btmacaddr=", own)) {
+			dt_prop(&w, "hakios-bluetooth-address", own, sizeof(own));
+			print("bluetooth: the phone's own address passed on (not shown)\n");
+		}
+		/*
+		 * the Wi-Fi station's, for the WLAN driver (board/sm7150_mpss.c reads hakios-wlan-address before its
+		 * VDEV_CREATE): ABL's wlan_mac1, the address Android uses; without it every build had one made-up address.
+		 * Not mac-address-wifi0, which stays this unit's own (MobileGestalt). Not printed.
+		 */
+		if (abl_address("wlan_mac1", "androidboot.wifimacaddr=", own)) {
+			dt_prop(&w, "hakios-wlan-address", own, sizeof(own));
+			print("wlan: the phone's own address passed on (not shown)\n");
+		}
+	}
 	dt_prop(&w, "boot-manifest-hash", unit.manifest_hash, sizeof(unit.manifest_hash));
 	dt_prop(&w, "software-behavior", no_behavior, sizeof(no_behavior));
 	dt_prop_str(&w, "firmware-version", "iBoot-8422.100.650");
@@ -515,6 +579,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_prop_u32(&w, "effective-production-status-ap", 1);
 	dt_prop_u32(&w, "effective-security-mode-ap", 1);
 	dt_prop_u32(&w, "secure-boot", 1);
+	/*
+	 * The digest the boot chain uses and the security domain it is fused for, as iBoot reports them for the iPhone
+	 * (A13: SHA2-384; 1, the production domain). libimage4 chooses its chip by them (_darwin_el0_query_chip): without
+	 * the method it stopped every program linked with it, "non-sensical crypto hash method" -- cryptexd at each start.
+	 */
+	dt_prop_str(&w, "crypto-hash-method", "sha2-384");
+	dt_prop_u32(&w, "security-domain", 1);
 	dt_prop_u32(&w, "production-cert", 1);
 	dt_prop_u32(&w, "development-cert", 0);
 	dt_prop_u32(&w, "embedded-panic-log-size", PANIC_LOG_SIZE);
@@ -525,6 +596,15 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_prop_u32(&w, "nvram-bank-count", 1);
 	dt_prop_u32(&w, "nvram-current-bank", 0);
 	dt_prop(&w, "nvram-proxy-data", nvram_image, sizeof(nvram_image));
+	/*
+	 * Where iBoot puts the properties of the boot manifest it booted with (its MANP). libimage4 opens the node as it
+	 * starts (_darwin_el0_init: /chosen, /product, /defaults, /chosen/manifest-properties, in that order, each a panic
+	 * if it is not there), so every program linked with it -- cryptexd first -- stopped with SIGTRAP before main, and
+	 * launchd started it again, over and over. There is no manifest here: the node is there, with nothing in it, and
+	 * a property asked of it is "not present", which libimage4 takes as it is (it asks for each one by name).
+	 */
+	dt_begin(&w, "manifest-properties");
+	dt_end(&w);
 	dt_begin(&w, "memory-map");
 	/*
 	 * "RAMDisk" becomes /dev/md0, the root (the kernel and launchd treat
@@ -661,8 +741,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		dt_prop_u64(&w, "bus-frequency", 100000000ULL);
 		dt_prop_u64(&w, "memory-frequency", 100000000ULL);
 		dt_prop_u64(&w, "peripheral-frequency", 24000000ULL);
+		/* the kernel's Edge scheduler places threads by the cluster type: E for the slower cores, P for the rest
+		 * (XNU's ml_parse_cpu_topology reads it as a number, 'E' or 'P') */
 		if (plat_core_of(plat, cpu_mpidr[i]) >= 0 && (plat->small_cores & (1u << (plat_core_of(plat, cpu_mpidr[i]) & 31)))) {
 			dt_prop_u32(&w, "small-core", 1);
+			dt_prop_u32(&w, "cluster-type", 'E');
+		} else {
+			dt_prop_u32(&w, "cluster-type", 'P');
 		}
 		dt_end(&w);
 	}
@@ -739,7 +824,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			for (uint64_t off = 0; off < map_size; off += desc_size) {
 				efi_memory_descriptor *d = (efi_memory_descriptor *)(map_buf + off);
 				/* loader/boot-services/runtime code and data, ACPI tables; XNU's own window is handled below */
-				if (d->phys_start >= win_base && d->phys_start < win_base + win_size) {
+				if (d->phys_start >= win_base && d->phys_start < win_base + win_size &&
+				    !(d->phys_start >= hole_lo && d->phys_start < hole_hi)) {
 					continue;
 				}
 				if ((d->type >= 1 && d->type <= 6) || d->type == 9 || d->type == 10) {
@@ -797,8 +883,11 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		    (uint64_t)block_shared.kernel_native.switched_in, (uint64_t)block_shared.kernel_native.switched_out);
 	}
 	if (block_write_requested) {
-		print("ufs: %d writes into darwin, %d bytes, read back the same; %d refused\n", block_writes,
-		    block_write_bytes, block_writes_refused);
+		print("ufs: %d writes into darwin, %d bytes (the data volume's not read back, flushed %d times apart); %d refused\n",
+		    block_writes, block_write_bytes, block_flushes, block_writes_refused);
+	}
+	if (block_dsud_writes != 0) {
+		print("ufs: %d writes into dsudata, %d bytes, read back the same\n", block_dsud_writes, block_dsud_write_bytes);
 	}
 	/* ... and its other cores should all be off again: the next kernel cannot start one that is not -- the core it ran on as
 	 * well, when that was not this one (it turns itself off after it has come back: a moment is given to it) */

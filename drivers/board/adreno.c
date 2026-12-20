@@ -91,8 +91,10 @@
  * cmd-db.c, drivers/firmware/qcom/qcom_scm{,-smc}.c, drivers/soc/qcom/mdt_loader.c. The phone's
  * vendor kernel agrees on every offset used here, and is the only source for the frequency counter.
  */
+#include <sys/sysctl.h>
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/thread_call.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
@@ -110,6 +112,40 @@
 #include "adreno_profile.h"
 
 #include "board.h"
+
+/*
+ * The Pixel 4a's Adreno 618 (feature gpu-a618) has a driver of its own, bsd/dev/board/adreno_a618.c, from the Darwin 16.5
+ * port of that phone: on such a board each entry point of this file hands over to it.
+ */
+void a618_adreno_quiesce(void);
+void a618_gpu_stop(void);
+void a618_adreno_stop(void);
+bool a618_gpu_ready(void);
+bool a618_gpu_parameter(uint32_t which, uint64_t *value);
+uint64_t a618_gpu_address(uint64_t size);
+void a618_gpu_address_free(uint64_t address, uint64_t size);
+void a618_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *holes, unsigned *most, uint64_t *lost,
+    uint32_t *refused);
+bool a618_gpu_map(uint64_t address, uint64_t phys, bool read_only);
+void a618_gpu_mapped(void);
+void a618_gpu_unmap(uint64_t address, uint64_t size);
+void a618_gpu_to_memory(void *start, uint64_t size);
+bool a618_gpu_done(uint32_t fence);
+uint32_t a618_gpu_last(void);
+void a618_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7]);
+uint32_t a618_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count);
+void a618_gpu_report(const char *why);
+void a618_gpu_ib(uint64_t ib[2]);
+uint32_t a618_gpu_ib_words(uint64_t address);
+bool a618_gpu_recover(void);
+void a618_adreno_minute(void);
+void a618_adreno_init(void);
+
+static inline bool
+gpu_is_a618(void)
+{
+	return hakios_board_has(HAKIOS_HAS_GPU_A618);
+}
 #include "log.h"
 #include "time.h"
 
@@ -189,20 +225,92 @@ announce(const char *what)
 	hold(false);
 }
 
+/*
+ * A register whose block has no clock does not answer: the load waits for ever and its core with it (on this SoC a
+ * read of a display pipe the firmware left idle, its clock gated by the hardware itself: 202436-run.log, 204350-run.log),
+ * while the other cores go on. So every read and write of get() and put() is watched from another core: one that has
+ * not come back after WATCH_MS is said in the log ("THE BUS HUNG"), where the host's run sees it and has the loader --
+ * which still answers from its own core -- restart the phone at once, not minutes later by the watchdog.
+ */
+#define WATCH_MS        300
+static volatile uint64_t watch_since;          /* mach_absolute_time() an access began, 0: none under way */
+static volatile uint32_t watch_phys;
+static const char *volatile watch_name;
+static thread_call_t watch_call;
+
+static void
+watch_again(void)
+{
+	uint64_t interval;
+
+	nanoseconds_to_absolutetime((uint64_t)WATCH_MS / 2 * NSEC_PER_MSEC, &interval);
+	thread_call_enter_delayed(watch_call, mach_absolute_time() + interval);
+}
+
+static void
+watch_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
+{
+	static uint32_t told_phys;
+	const uint64_t since = watch_since, now = mach_absolute_time();
+	uint64_t ns = 0;
+
+	if (since != 0 && now > since) {
+		absolutetime_to_nanoseconds(now - since, &ns);
+		if (ns >= (uint64_t)WATCH_MS * NSEC_PER_MSEC && told_phys != watch_phys) {
+			told_phys = watch_phys;
+			printf("adreno: THE BUS HUNG: the access to %s at %#x has not come back in %llu ms (its block's clock is off?)\n",
+			    watch_name != NULL ? watch_name : "?", watch_phys, ns / NSEC_PER_MSEC);
+		}
+	}
+	watch_again();
+}
+
+/* an access to PHYS about to begin (NAME saying what), or (PHYS 0) the last one back; for the display driver too
+ * (hakios_mmio_watch) */
+static void watch(const char *name, uint32_t phys);
+void hakios_mmio_watch(const char *name, uint32_t phys);
+void
+hakios_mmio_watch(const char *name, uint32_t phys)
+{
+	watch(name, phys);
+}
+
+static void
+watch(const char *name, uint32_t phys)
+{
+	if (watch_call == NULL) {
+		watch_call = thread_call_allocate_with_options(watch_tick, NULL, THREAD_CALL_PRIORITY_KERNEL, 0);
+		if (watch_call != NULL) {
+			watch_again();
+		}
+	}
+	if (phys == 0) {
+		watch_since = 0;
+		return;
+	}
+	watch_name = name;
+	watch_phys = phys;
+	watch_since = mach_absolute_time();
+}
+
 static uint32_t
 get(struct block *b, const char *name, uint32_t offset)
 {
 	uint32_t value;
 
 	need(b);
+	watch(b->name, b->phys + offset);
 	if (quiet) {
-		return rd(b->base + offset);
+		value = rd(b->base + offset);
+		watch(NULL, 0);
+		return value;
 	}
 	if (step == newest_step) {
 		printf("adreno: %u: about to read %s %s at %#x\n", step, b->name, name, b->phys + offset);
 		hold(true);
 	}
 	value = rd(b->base + offset);
+	watch(NULL, 0);
 	printf("adreno: %u: %s %s (%#x) = %#x\n", step, b->name, name, b->phys + offset, value);
 	return value;
 }
@@ -217,7 +325,9 @@ put(struct block *b, const char *name, uint32_t offset, uint32_t value)
 		    b->phys + offset);
 		hold(true);
 	}
+	watch(b->name, b->phys + offset);
 	wr(b->base + offset, value);
+	watch(NULL, 0);
 }
 
 /* Set bits of a register unless they are set. Returns what the register holds afterwards. */
@@ -3165,6 +3275,10 @@ hakios_adreno_quiesce(void)
 		hakios_gen8_quiesce();
 		return;
 	}
+	if (gpu_is_a618()) {
+		a618_adreno_quiesce();
+		return;
+	}
 	if (cx_off) {
 		return;
 	}
@@ -3358,6 +3472,10 @@ hakios_gpu_stop(void)
 		gen8_gpu_stop();
 		return;
 	}
+	if (gpu_is_a618()) {
+		a618_gpu_stop();
+		return;
+	}
 	if (gpu_kept) {
 		uint32_t waited = 0;
 
@@ -3386,6 +3504,10 @@ hakios_adreno_stop(void)
 		gen8_gpu_stop();
 		return;
 	}
+	if (gpu_is_a618()) {
+		a618_adreno_stop();
+		return;
+	}
 	uint32_t dirty = 0;
 
 	if (gpu_kept && !(PE_parse_boot_argn("adreno_dirty", &dirty, sizeof(dirty)) && dirty)) {
@@ -3399,12 +3521,15 @@ hakios_gpu_ready(void)
 	if (hakios_board_has(HAKIOS_HAS_GPU_GEN8)) {
 		return gen8_gpu_ready();
 	}
+	if (gpu_is_a618()) {
+		return a618_gpu_ready();
+	}
 	return gpu_kept;
 }
 
 /*
  * The 3D core's clock now, as the SoC's frequency counter measures it, in MHz (28 ms, asleep); 0 when the GPU is
- * not up or its core has no power. For hakios_thermal.c's lines: the core's speed is the GMU's to set, and a GPU
+ * not up or its core has no power. For board/thermal.c's lines: the core's speed is the GMU's to set, and a GPU
  * slowed by heat is told apart from a slow frame only so.
  */
 uint32_t
@@ -3425,6 +3550,9 @@ hakios_gpu_parameter(uint32_t which, uint64_t *value)
 {
 	if (hakios_board_has(HAKIOS_HAS_GPU_GEN8)) {
 		return gen8_gpu_parameter(which, value);
+	}
+	if (gpu_is_a618()) {
+		return a618_gpu_parameter(which, value);
 	}
 	if (gpu_profile == NULL) { return false; }
 	switch (which) {
@@ -3488,6 +3616,9 @@ hakios_gpu_address(uint64_t size)
 	if (hakios_board_has(HAKIOS_HAS_GPU_GEN8)) {
 		return gen8_gpu_address(size);
 	}
+	if (gpu_is_a618()) {
+		return a618_gpu_address(size);
+	}
 	/*
 	 * (a size of 0, or one within a granule of 2^64, made a span of 0: an address given and not taken from the free
 	 * list, given again to the next buffer, and its free later a hole of nothing that made the real one's look freed twice)
@@ -3520,6 +3651,10 @@ hakios_gpu_address_free(uint64_t address, uint64_t size)
 {
 	if (hakios_board_has(HAKIOS_HAS_GPU_GEN8)) {
 		gen8_gpu_address_free(address, size);
+		return;
+	}
+	if (gpu_is_a618()) {
+		a618_gpu_address_free(address, size);
 		return;
 	}
 	unsigned at;
@@ -3577,6 +3712,10 @@ hakios_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *ho
 		gen8_gpu_space(used, live, largest, holes, most, lost, refused);
 		return;
 	}
+	if (gpu_is_a618()) {
+		a618_gpu_space(used, live, largest, holes, most, lost, refused);
+		return;
+	}
 	*largest = 0;
 	for (unsigned i = 0; i < gpu_free_count; i++) {
 		if (gpu_free[i].size > *largest) {
@@ -3598,6 +3737,9 @@ hakios_gpu_map(uint64_t address, uint64_t phys, bool read_only)
 	if (hakios_board_has(HAKIOS_HAS_GPU_GEN8)) {
 		return gen8_gpu_map(address, phys, read_only);
 	}
+	if (gpu_is_a618()) {
+		return a618_gpu_map(address, phys, read_only);
+	}
 	return space_map(&core_space, address, phys, PTE_CORE | (read_only ? PTE_READ_ONLY : 0));
 }
 
@@ -3608,6 +3750,10 @@ hakios_gpu_mapped(void)
 		gen8_gpu_mapped();
 		return;
 	}
+	if (gpu_is_a618()) {
+		a618_gpu_mapped();
+		return;
+	}
 	space_commit(&core_space);
 }
 
@@ -3616,6 +3762,10 @@ hakios_gpu_unmap(uint64_t address, uint64_t size)
 {
 	if (hakios_board_has(HAKIOS_HAS_GPU_GEN8)) {
 		gen8_gpu_unmap(address, size);
+		return true;
+	}
+	if (gpu_is_a618()) {
+		a618_gpu_unmap(address, size);
 		return true;
 	}
 	uint32_t context = smmu_context(&core_space);
@@ -3649,8 +3799,54 @@ hakios_gpu_to_memory(void *start, uint64_t size)
 		gen8_gpu_to_memory(start, size);
 		return;
 	}
+	if (gpu_is_a618()) {
+		a618_gpu_to_memory(start, size);
+		return;
+	}
 	to_memory((vm_offset_t)start, size);
 }
+
+/*
+ * gpu_fair_ms (iokit/Kernel/BoardGPU.cpp): every program but the window server submits once its last submission is done
+ * or that many milliseconds have gone by. 30 by default: Maps panned, A/B in one boot (26.11, fair2/fair3), 60.5 -> 65.2
+ * frames a second at 2x samples and 42 -> 50.5 at 4x, the frames over 34 ms 52-61 -> 1-9 a stretch -- Maps handed the
+ * GPU frame after frame, 71 a second where the window server showed 54, each of the window server's waiting ~30 ms behind
+ * them. Boot-arg gpu_fair_ms=N sets it (0: off); sysctl kern.hakios.gpu_fair_ms changes it in a run.
+ */
+uint32_t hakios_gpu_fair_ms = 30;
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_fair_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_gpu_fair_ms, 0,
+    "every program but the window server waits for its last GPU submission, at most this many ms (0: off)");
+
+/*
+ * The GPU's programs' buffers given back and kept for the next of the same size (iokit/Kernel/BoardGPU.cpp, struct
+ * gpu_kept) are let go once given back longer than this many seconds ago (0: only when their program asks again, as
+ * before); sysctl kern.hakios.gpu_kept_seconds. And what every program holds, a line each: sysctl kern.hakios.gpu_memory.
+ */
+uint32_t hakios_gpu_kept_seconds = 10;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_kept_seconds, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_gpu_kept_seconds, 0,
+    "a GPU buffer kept for its program is let go this many seconds after it was given back (0: never so)");
+
+extern int hakios_gpu_memory_report(char *out, size_t room);
+
+static int
+sysctl_gpu_memory SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	const size_t room = 16384;
+	char *text = kalloc_data(room, Z_WAITOK | Z_ZERO);
+	int n, error;
+
+	if (text == NULL) {
+		return ENOMEM;
+	}
+	n = hakios_gpu_memory_report(text, room);
+	error = SYSCTL_OUT(req, text, (size_t)n + 1);
+	kfree_data(text, room);
+	return error;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, gpu_memory, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_gpu_memory, "A",
+    "what each program of the GPU holds: its own buffers, the surfaces it draws into, what it keeps; and the surfaces");
 
 /* How far the 3D core has got. */
 bool
@@ -3658,6 +3854,9 @@ hakios_gpu_done(uint32_t fence)
 {
 	if (hakios_board_has(HAKIOS_HAS_GPU_GEN8)) {
 		return gen8_gpu_done(fence);
+	}
+	if (gpu_is_a618()) {
+		return a618_gpu_done(fence);
 	}
 	volatile uint32_t *word = (volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT);
 
@@ -3670,6 +3869,9 @@ hakios_gpu_last(void)
 {
 	if (hakios_board_has(HAKIOS_HAS_GPU_GEN8)) {
 		return gen8_gpu_last();
+	}
+	if (gpu_is_a618()) {
+		return a618_gpu_last();
 	}
 	return gpu_fence;
 }
@@ -3733,6 +3935,10 @@ hakios_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7])
 		gen8_gpu_worked(microseconds, submissions, by);
 		return;
 	}
+	if (gpu_is_a618()) {
+		a618_gpu_worked(microseconds, submissions, by);
+		return;
+	}
 	gpu_times();
 	*microseconds = gpu_ticks * 10 / 192;
 	*submissions = gpu_timed_count;
@@ -3752,6 +3958,9 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 {
 	if (hakios_board_has(HAKIOS_HAS_GPU_GEN8)) {
 		return gen8_gpu_submit(addresses, words, count);
+	}
+	if (gpu_is_a618()) {
+		return a618_gpu_submit(addresses, words, count);
 	}
 	uint32_t wanted, room = 0;
 
@@ -3808,12 +4017,40 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 	return gpu_fence;
 }
 
+/* where the command processor is in its two levels of command buffers (the GPU's addresses; 0: in none) */
+void
+hakios_gpu_ib(uint64_t ib[2])
+{
+	if (hakios_board_has(HAKIOS_HAS_GPU_GEN8)) {
+		/* (popsicle: adreno_gen8.c has no such read here, and this file's registers are not mapped there: none known) */
+		ib[0] = ib[1] = 0;
+		return;
+	}
+	if (gpu_is_a618()) {
+		a618_gpu_ib(ib);
+		return;
+	}
+	ib[0] = rd(gpu.base + CP_IB1_REM_SIZE) != 0 ? (uint64_t)rd(gpu.base + CP_IB1_BASE + 4) << 32 | rd(gpu.base + CP_IB1_BASE) : 0;
+	ib[1] = rd(gpu.base + CP_IB2_REM_SIZE) != 0 ? (uint64_t)rd(gpu.base + CP_IB2_BASE + 4) << 32 | rd(gpu.base + CP_IB2_BASE) : 0;
+}
+
+/* The words of the command buffer at ADDRESS as the ring names it (0: not known; the A618's driver only) */
+uint32_t
+hakios_gpu_ib_words(uint64_t address)
+{
+	return gpu_is_a618() ? a618_gpu_ib_words(address) : 0;
+}
+
 /* A submission does not come back: what the 3D core and its SMMU context say. */
 void
 hakios_gpu_report(const char *why)
 {
 	if (hakios_board_has(HAKIOS_HAS_GPU_GEN8)) {
 		gen8_gpu_report(why);
+		return;
+	}
+	if (gpu_is_a618()) {
+		a618_gpu_report(why);
 		return;
 	}
 	uint32_t context = smmu_context(&core_space);
@@ -3895,6 +4132,9 @@ hakios_gpu_recover(void)
 {
 	if (hakios_board_has(HAKIOS_HAS_GPU_GEN8)) {
 		return gen8_gpu_recover();
+	}
+	if (gpu_is_a618()) {
+		return a618_gpu_recover();
 	}
 	uint32_t fence_status;
 
@@ -4005,6 +4245,10 @@ static struct block tsens = { "tsens1", 0, 0x200 };                     /* soc: 
 void
 hakios_adreno_minute(void)
 {
+	if (gpu_is_a618()) {
+		a618_adreno_minute();
+		return;
+	}
 	int32_t tenths[2];
 
 	if (!gpu_kept || tsens.phys == 0) {
@@ -4189,6 +4433,69 @@ display_probe(void)
 		printf("adreno: 0: the scan: at %llu us line %u of frame %u\n", nanos / 1000 % 1000000, rd(disp_intf.base + INTF_LINE_COUNT),
 		    rd(disp_intf.base + INTF_FRAME_COUNT));
 		sleep_us(1300);
+	}
+	/*
+	 * Who reads the framebuffer: the source pipes' fetch (their address, sizes, format, stride), the control path's
+	 * layer and flush registers and the first mixer's stages -- for showing a frame by its address (flipping) rather
+	 * than by writing it into the one buffer the firmware set going. The blocks as the device tree's sde node gives
+	 * them, from the display block at 0xae00000: sspp vig0 0x5000, dma0-2 0x25000 0x27000 0x29000; ctl0 0x16000;
+	 * mixer0 0x45000. Reads only.
+	 */
+	{
+		/* (a pipe that is not fetching has its clock gated by the hardware, and a read of it hangs the bus -- dma1 in
+		 * 202436-run.log, dma0 in 204350-run.log, which had answered once: the gating follows the pipe's idling. So each
+		 * pipe's clock is forced on first, as Linux's dpu_hw_top setup_clk_force_ctrl does it -- the device tree's
+		 * qcom,sde-sspp-clk-ctrl: vig0 0x2ac bit 0, dma0 0x2ac bit 8, dma1 0x2b4 bit 8, dma2 0x2c4 bit 8 in the top
+		 * block at 0xae01000; its clk-status beside them -- and put back as it was after.) */
+		static struct block pipes[4] = { { "sspp_vig0", 0x0ae05000, 0x1000 }, { "sspp_dma0", 0x0ae25000, 0x1000 },
+						 { "sspp_dma1", 0x0ae27000, 0x1000 }, { "sspp_dma2", 0x0ae29000, 0x1000 } };
+		static struct block mdp_top = { "mdp_top", 0x0ae01000, 0x1000 };
+		static const uint32_t clk_ctrl[4] = { 0x2ac, 0x2ac, 0x2b4, 0x2c4 }, clk_bit[4] = { 0, 8, 8, 8 };
+		static const uint32_t clk_status[4] = { 0x2b0, 0x2b0, 0x2b8, 0x2c8 }, status_bit[4] = { 0, 12, 12, 12 };
+		static struct block ctl0 = { "ctl0", 0x0ae16000, 0x1000 }, lm0 = { "lm0", 0x0ae45000, 0x1000 };
+		static const struct { const char *name; uint32_t at; } pipe_regs[] = {
+			{ "src_size", 0x00 }, { "src_img_size", 0x04 }, { "src_xy", 0x08 }, { "out_size", 0x0c }, { "out_xy", 0x10 },
+			{ "src0_addr", 0x14 }, { "src1_addr", 0x18 }, { "src_ystride0", 0x24 }, { "src_ystride1", 0x28 },
+			{ "src_format", 0x30 }, { "src_unpack", 0x34 }, { "src_op_mode", 0x38 }, { "src_constant_color", 0x3c },
+			{ "fetch_config", 0x48 }, { "danger_lut", 0x60 }, { "safe_lut", 0x64 }, { "sw_pix_ext_c0_lr", 0x100 },
+			{ "traffic_shaper", 0x80 }, { "ubwc_static", 0x144 }, { "cdp_cntl", 0x134 }, { "multirect_opmode", 0x170 },
+		};
+		static const struct { const char *name; uint32_t at; } ctl_regs[] = {
+			{ "layer0", 0x00 }, { "layer1", 0x04 }, { "layer2", 0x08 }, { "top", 0x14 }, { "flush", 0x18 }, { "start", 0x1c },
+			{ "prepare", 0xd0 }, { "sw_reset", 0x30 }, { "layer0_ext", 0x40 }, { "layer0_ext2", 0x70 }, { "layer0_ext3", 0xa0 },
+			{ "intf_active", 0xf4 }, { "cdm_active", 0xf8 }, { "fetch_pipe_active", 0xfc }, { "merge_3d_active", 0xe4 },
+			{ "dsc_active", 0xe8 }, { "wb_active", 0xec }, { "intf_flush", 0x110 }, { "dsc_flush", 0x114 }, { "periph_flush", 0x128 },
+		};
+		announce("who reads the framebuffer: the source pipes, ctl0 and mixer 0 (0xae05000..0xae45000: NOT READ BEFORE)");
+		for (int i = 0; i < 4; i++) {
+			const uint32_t was = get(&mdp_top, "clk_ctrl", clk_ctrl[i]);
+
+			get(&mdp_top, "clk_status", clk_status[i]);
+			if (!(was & (1u << clk_bit[i]))) {
+				put(&mdp_top, "clk_ctrl (the pipe's clock forced on)", clk_ctrl[i], was | (1u << clk_bit[i]));
+				sleep_us(50);
+			}
+			printf("adreno: 0: %s: clock status %#x (bit %u)\n", pipes[i].name, get(&mdp_top, "clk_status", clk_status[i]), status_bit[i]);
+			for (unsigned r = 0; r < sizeof(pipe_regs) / sizeof(pipe_regs[0]); r++) {
+				get(&pipes[i], pipe_regs[r].name, pipe_regs[r].at);
+			}
+			if (!(was & (1u << clk_bit[i]))) {
+				put(&mdp_top, "clk_ctrl (as it was)", clk_ctrl[i], was);
+			}
+		}
+		/* (vig0's scaler, QSEED3lite at 0xa00, answers its version, 0x3000, and the word after it; the third read hung
+		 * the bus: 203000-run.log -- not read) */
+		for (unsigned r = 0; r < sizeof(ctl_regs) / sizeof(ctl_regs[0]); r++) {
+			get(&ctl0, ctl_regs[r].name, ctl_regs[r].at);
+		}
+		get(&lm0, "op_mode", 0x00);
+		get(&lm0, "out_size", 0x04);
+		get(&lm0, "border_color_0", 0x08);
+		for (int stage = 0; stage < 3; stage++) {
+			get(&lm0, "stage_op", 0x20 + 0x18 * stage);
+			get(&lm0, "stage_fg_alpha", 0x24 + 0x18 * stage);
+			get(&lm0, "stage_bg_alpha", 0x28 + 0x18 * stage);
+		}
 	}
 out:
 	fine = saved_fine;
@@ -4382,6 +4689,10 @@ blocks_of_board(void)
 void
 hakios_adreno_init(void)
 {
+	if (gpu_is_a618()) {
+		a618_adreno_init();
+		return;
+	}
 	static const char *const what[] = {
 		"", "the clocks outside", "the fuses", "the clock controller", "the CX half's power", "the clocks", "the first words",
 		"the GMU's RPMh sequencer", "the SMMU", "an SMMU context", "the GMU's memory", "TrustZone", "the zap shader's header",

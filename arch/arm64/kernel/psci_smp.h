@@ -26,6 +26,7 @@ extern void             psci_smp_stop_others(void);
 
 /* (2026-12-14) an idle processor's wait: WFI, or the firmware's retention state when the next timer is far (psci_smp.c) */
 extern void             psci_smp_idle(uint64_t next_pop);
+extern void             psci_smp_idle_resume(void);
 extern uint64_t         psci_smp_deep_idles[];
 extern int64_t          psci_smp_deep_status;
 extern void             psci_smp_stop_here(void);

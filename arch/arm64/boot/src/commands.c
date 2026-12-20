@@ -1,4 +1,48 @@
 /* Part of the loader (included by loader.c, not compiled alone): the commands taken over USB. */
+
+/*
+ * The reason a reset is for, as the stock kernel's `reboot bootloader' leaves it, when the board names it (loader {
+ * reboot-reason, reboot-cookie }): the bootloader, not the active slot -- without it a reset tried Android first
+ * (the Pixel 4a: SOFT_RB_SPARE of the PM6150's power-on block, slave 0 0x88f = 2 << 1, and the IMEM cookie
+ * 0x77665500). The byte goes through the PMIC arbiter's channel of the APID that maps the register's peripheral and
+ * that this execution environment (0) owns, as the downstream spmi-pmic-arb.c writes on version 5; nothing else is
+ * written. After the 16.5 loader's reset_to_bootloader().
+ */
+static void
+reboot_reason(void)
+{
+	const typeof(PLAT->reboot) *r = &PLAT->reboot;
+	uint32_t ppid = (r->pmic >> 16) << 8 | ((r->pmic & 0xffff) >> 8);
+	int apid = -1;
+
+	if (r->pmic == 0) {
+		return;
+	}
+	for (uint32_t i = 0; 0x900 + 4 * i < 0x1100; i++) {
+		uint32_t map = *(volatile uint32_t *)(uintptr_t)(r->core + 0x900 + 4 * i);
+
+		if (map != 0 && ((map >> 8) & 0xfff) == ppid && (*(volatile uint32_t *)(uintptr_t)(r->cnfg + 0x700 + 4 * i) & 7) == 0) {
+			apid = (int)i;          /* (the last that fits, as the driver picks) */
+		}
+	}
+	if (apid >= 0) {
+		volatile uint32_t *ch = (volatile uint32_t *)(uintptr_t)(r->channels + 0x10000ULL * (uint32_t)apid);
+		uint32_t n;
+
+		ch[0x10 / 4] = r->value;
+		ch[0] = (r->pmic & 0xff) << 4;  /* EXT_WRITEL, one byte */
+		for (n = 0; n < 100000 && !(ch[0x08 / 4] & 1); n++) {
+			BS->stall(1);
+		}
+		print("reboot: the reason %s\n", n < 100000 && !(ch[0x08 / 4] & 0xe) ? "written" : "NOT written (the arbiter)");
+	} else {
+		print("reboot: no APID of this environment for PPID %x: the reason not written\n", ppid);
+	}
+	if (r->cookie_pa != 0) {
+		*(volatile uint32_t *)(uintptr_t)r->cookie_pa = r->cookie;
+	}
+	BS->stall(100000);
+}
 static void
 fb_command(char *cmd)
 {
@@ -37,31 +81,58 @@ fb_command(char *cmd)
 				}
 				format_into(size, sizeof(size), "0x%x", room < 0xffffffffULL ? room : 0xffffffffULL);
 				fb_reply("OKAY", size);
+			} else if (str_eq(var, "peek")) {
+				fb_reply("OKAY", peeked);
 			} else if (str_eq(var, "result")) {
 				fb_reply("OKAY", last_result);
 			} else if (str_eq(var, "screen") && SCREEN.base != 0) {
 				/* width height bytes-per-row */
 				char geom[64];
+				uint64_t v[3] = { SCREEN.width, SCREEN.height, SCREEN.stride };
 
-				format_into(geom, sizeof(geom), "%d %d %d", (uint64_t)SCREEN.width, (uint64_t)SCREEN.height,
-				    (uint64_t)SCREEN.stride);
+				/* (the last "oem screenshot"'s, when there was one: a frame the kernel showed may be of its own size) */
+				if (shot_stride != 0) {
+					v[0] = shot_width, v[1] = shot_height, v[2] = shot_stride;
+				}
+				format_into(geom, sizeof(geom), "%d %d %d", v[0], v[1], v[2]);
 				fb_reply("OKAY", geom);
 			} else {
 				fb_reply("OKAY", "");
 			}
 		} else if (starts_with(cmd, "oem peek ") && !busy) {
-			/* (popsicle, 2026-11-23) "oem peek OFFSET COUNT" (hex): the UFS host controller's registers, read only */
+			/*
+			 * (merge) two forms, told apart by how many numbers follow:
+			 * (popsicle, 2026-11-23) "oem peek OFFSET COUNT" (hex): the UFS host controller's registers, read only, printed.
+			 * (miatoll) "oem peek ADDRESS" (hex): one 32-bit register of the display block (0xae00000..0xaefffff), read only, while
+			 * the firmware drives the panel (its clocks on): which source pipe fetches the framebuffer, for a board file's
+			 * display { scanout-pipe ctl0 } (MiniIOMobileFramebuffer's flipping). Nothing outside that block is read.
+			 */
 			const char *c = cmd + 9;
-			uint64_t off, n;
+			uint64_t at, n;
 
-			if (PLAT == NULL || PLAT->ufs == 0 || !number_given(&c, 16, &off) || !number_given(&c, 16, &n) || *c != 0 ||
-			    (off & 3) || n == 0 || n > 64 || off >= 0x3000 || off + 4 * n > 0x3000) {
-				fb_reply("FAIL", "oem peek OFFSET COUNT: hex, word-aligned, inside the UFS controller's 0x3000");
+			if (!number_given(&c, 16, &at)) {
+				fb_reply("FAIL", "oem peek ADDRESS (display block) or oem peek OFFSET COUNT (UFS controller): hex");
 				return;
 			}
-			for (uint64_t i = 0; i < n; i++) {
-				uint32_t v = *(volatile uint32_t *)(uintptr_t)(PLAT->ufs + off + 4 * i);
-				print("peek: ufs+%x = %x\n", off + 4 * i, (uint64_t)v);
+			if (*c != 0) {
+				uint64_t off = at;
+
+				if (PLAT == NULL || PLAT->ufs == 0 || !number_given(&c, 16, &n) || *c != 0 ||
+				    (off & 3) || n == 0 || n > 64 || off >= 0x3000 || off + 4 * n > 0x3000) {
+					fb_reply("FAIL", "oem peek OFFSET COUNT: hex, word-aligned, inside the UFS controller's 0x3000");
+					return;
+				}
+				for (uint64_t i = 0; i < n; i++) {
+					uint32_t v = *(volatile uint32_t *)(uintptr_t)(PLAT->ufs + off + 4 * i);
+					print("peek: ufs+%x = %x\n", off + 4 * i, (uint64_t)v);
+				}
+			} else {
+				if (at < 0xae00000 || at > 0xaeffffc || at % 4) {
+					fb_reply("FAIL", "oem peek ADDRESS: hex, 4-aligned, in 0xae00000..0xaeffffc");
+					return;
+				}
+				/* (fastboot shows no text with an OKAY to "oem": the value is "getvar peek"'s) */
+				format_into(peeked, sizeof(peeked), "0x%x", (uint64_t)*(volatile uint32_t *)(uintptr_t)at);
 			}
 			fb_reply("OKAY", "");
 		} else if (starts_with(cmd, "oem read ") && !busy) {
@@ -270,10 +341,34 @@ fb_command(char *cmd)
 				fb_reply("FAIL", "no display");
 				return;
 			}
-			staged_data = (const char *)(uintptr_t)SCREEN.base;
-			staged_len = (uint64_t)SCREEN.stride * SCREEN.height;
+			/* (a kernel that shows frames by address says which: a buffer past the firmware's, in its reservation; or, a
+			 * newer one, any frame with its own geometry -- the window server's surface the pipe scans out and stretches) */
+			uint64_t shown = SCREEN.base, width = SCREEN.width, height = SCREEN.height, stride = SCREEN.stride;
+			if (running_live != NULL && running_live->magic2 == KERNEL_LIVE_MAGIC2 && running_live->magic3 == KERNEL_LIVE_MAGIC3) {
+				const volatile struct kernel_live *live = running_live;
+				uint64_t at = 0, geometry = 0;
+				int steady = 0;
+				for (int tries = 0; tries < 1000 && !steady; tries++) {
+					uint64_t seq = live->magic4 == KERNEL_LIVE_MAGIC4 ? live->screen_seq : 0;
+					__asm__ volatile ("dmb ish" : : : "memory");
+					at = live->screen;
+					geometry = live->magic4 == KERNEL_LIVE_MAGIC4 ? live->screen_geometry : 0;
+					__asm__ volatile ("dmb ish" : : : "memory");
+					steady = (seq & 1) == 0 && (live->magic4 != KERNEL_LIVE_MAGIC4 || live->screen_seq == seq);
+				}
+				uint64_t gw = geometry & 0xffff, gh = (geometry >> 16) & 0xffff, gs = geometry >> 32;
+				if (steady && geometry != 0 && at >= 0x80000000ULL && gw != 0 && gh != 0 && gw <= 8192 && gh <= 8192 && gs >= 4 * gw &&
+				    gs <= 65536) {
+					shown = at, width = gw, height = gh, stride = gs;
+				} else if (steady && at > SCREEN.base && at < SCREEN.base + 0x4000000ULL) {
+					shown = at;
+				}
+			}
+			shot_width = width, shot_height = height, shot_stride = stride;
+			staged_data = (const char *)(uintptr_t)shown;
+			staged_len = stride * height;
 			/* what the kernel drew went to memory, past our cache: drop the lines we still hold of it */
-			for (uint64_t at = SCREEN.base & ~63ULL; at < SCREEN.base + staged_len; at += 64) {
+			for (uint64_t at = shown & ~63ULL; at < shown + staged_len; at += 64) {
 				__asm__ volatile ("dc civac, %0" : : "r" (at) : "memory");
 			}
 			__asm__ volatile ("dsb sy" : : : "memory");
@@ -351,6 +446,7 @@ fb_command(char *cmd)
 		} else if (starts_with(cmd, "reboot") || starts_with(cmd, "oem reboot")) {
 			fb_reply("OKAY", "");
 			BS->stall(200000);
+			reboot_reason();
 			ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
 		} else {
 			fb_reply("FAIL", "unknown command");

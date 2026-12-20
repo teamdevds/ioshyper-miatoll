@@ -365,6 +365,56 @@ diff --git a/osfmk/kern/sched.h b/osfmk/kern/sched.h
 +extern bool sched_slow_secondaries;
 +
  #endif  /* _KERN_SCHED_H_ */
+diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -1384,6 +1384,37 @@ sched_clutch_bucket_init(
+  *
+  * Initializer for clutch bucket groups.
+  */
++/*
++ * hakios: boot-arg hakios_esplit=MASK -- the QoS buckets (bit 1 << sched_bucket_t: 1 FIXPRI, 2 SHARE_FG, 4 SHARE_IN,
++ * 8 SHARE_DF, 16 SHARE_UT, 32 SHARE_BG) whose threads prefer the efficiency cores' pset from the start, as Apple's
++ * performance controller would recommend them there (sched_edge_tg_preferred_pset_change); every other bucket the boot
++ * processor's pset as before. Without CLPC every thread group preferred the two A76s, and the six A55s ran nothing
++ * (runs 151806-154903). With hakios_edges=1 (board/bench.c) threads still spill either way under load. 0: as before. Default 56.
++ */
++static uint32_t hakios_esplit_mask = UINT32_MAX;        /* (not read yet) */
++
++static pset_id_t
++hakios_esplit_pset(sched_bucket_t bucket)
++{
++	uint32_t mask = os_atomic_load(&hakios_esplit_mask, relaxed);
++
++	if (mask == UINT32_MAX) {
++		mask = 56;      /* (default: SHARE_DF, SHARE_UT, SHARE_BG -- A/B 162531 vs 163428: first frame 6-74 ms vs 47-480 ms, 41 vs 33 fps) */
++		PE_parse_boot_argn("hakios_esplit", &mask, sizeof(mask));
++		os_atomic_store(&hakios_esplit_mask, mask, relaxed);
++	}
++	if (mask & (1u << bucket)) {
++		for (int i = 0; i < sched_num_psets && i < MAX_PSETS; i++) {
++			processor_set_t pset = pset_array[i];
++
++			if (pset != PROCESSOR_SET_NULL && pset->pset_type == PSET_AMP_E) {
++				return pset->pset_id;
++			}
++		}
++	}
++	return sched_boot_pset->pset_id;
++}
++
+ static void
+ sched_clutch_bucket_group_init(
+ 	sched_clutch_bucket_group_t clutch_bucket_group,
+@@ -1401,7 +1432,7 @@ sched_clutch_bucket_group_init(
+ 
+ 	os_atomic_store(&clutch_bucket_group->scbg_timeshare_tick, 0, relaxed);
+ 	os_atomic_store(&clutch_bucket_group->scbg_pri_shift, INT8_MAX, relaxed);
+-	os_atomic_store(&clutch_bucket_group->scbg_preferred_pset, sched_boot_pset->pset_id, relaxed);
++	os_atomic_store(&clutch_bucket_group->scbg_preferred_pset, hakios_esplit_pset(bucket), relaxed);
+ 	/*
+ 	 * All thread groups should be initialized to be interactive; this allows the newly launched
+ 	 * thread groups to fairly compete with already running thread groups.
 diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
 --- a/osfmk/kern/sched_prim.c
 +++ b/osfmk/kern/sched_prim.c
@@ -704,27 +754,71 @@ diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
 diff --git a/osfmk/kern/thread_policy.c b/osfmk/kern/thread_policy.c
 --- a/osfmk/kern/thread_policy.c
 +++ b/osfmk/kern/thread_policy.c
-@@ -404,6 +404,20 @@ thread_policy_set_internal(
+@@ -49,6 +49,7 @@ static KALLOC_TYPE_DEFINE(thread_qos_override_zone,
+ #ifdef MACH_BSD
+ extern int      proc_selfpid(void);
+ extern char *   proc_name_address(void *p);
++extern int      proc_pid(struct proc *p);
+ extern void     rethrottle_thread(void * uthread);
+ #endif /* MACH_BSD */
+ 
+@@ -337,6 +338,30 @@ static_assert(offsetof(thread_time_constraint_with_priority_policy_data_t, compu
+ static_assert(offsetof(thread_time_constraint_with_priority_policy_data_t, constraint) == offsetof(thread_time_constraint_policy_data_t, constraint));
+ static_assert(offsetof(thread_time_constraint_with_priority_policy_data_t, preemptible) == offsetof(thread_time_constraint_policy_data_t, preemptible));
+ 
++/*
++ * HakiOS: a realtime request cut or refused, said for the first 24 of them: which program's numbers
++ * were made for a 24 MHz clock (the limits here are in this counter's ticks: min_rt_quantum 50 us,
++ * max_rt_quantum 50 ms).
++ */
++extern void loader_log_line(const char *line);   /* osfmk/arm64/loader_return.c */
++
++static void
++hakios_rt_note(thread_t thread, thread_time_constraint_with_priority_policy_t info, const char *what)
++{
++	static uint32_t said;
++	void *p = get_bsdtask_info(get_threadtask(thread));
++
++	if (os_atomic_inc_orig(&said, relaxed) >= 24) {
++		return;
++	}
++	char line[200];
++
++	snprintf(line, sizeof(line), "hakios: realtime request of %s[%d] %s: period %u computation %u constraint %u (limits %u..%u)\n",
++	    p ? proc_name_address(p) : "?", p ? proc_pid((struct proc *)p) : -1, what, info->period, info->computation,
++	    info->constraint, min_rt_quantum, max_rt_quantum);
++	loader_log_line(line);           /* (the loader's log: printf alone does not reach it) */
++}
++
+ kern_return_t
+ thread_policy_set_internal(
+ 	thread_t                     thread,
+@@ -404,10 +429,25 @@ thread_policy_set_internal(
  
  		info = (thread_time_constraint_with_priority_policy_t)policy_info;
  
 +		/*
-+		 * hakios (12-04): the audio server asks for computation = the whole IO cycle. Safari's video
-+		 * playback sets an 85 ms cycle (4096 frames at 48 kHz), over the 50 ms max_rt_quantum: refused,
-+		 * the IO thread never ran and every audio queue start failed with -66681 (no sound, video stuck).
-+		 * Clamp to the maximum instead, as the computation < constraint/2 case below already does.
++		 * HakiOS: Apple's code asks for at most 1200000 ticks of computation -- the 50 ms limit on a 24 MHz
++		 * clock (the audio HAL's IO thread: period 1638400, computation 1200000). On a 19.2 MHz counter 50 ms
++		 * is 960000 ticks, so the request was refused, the HAL's IO thread failed to start and audiomxd
++		 * aborted ~80 s into every boot ('RPC timeout within audiomxd'). Too much computation is cut to the
++		 * limit instead of refused.
++		 * (popsicle, 12-04) Likewise Safari's video playback: an 85 ms cycle (4096 frames at 48 kHz) asks for
++		 * computation = the whole IO cycle, over the 50 ms max_rt_quantum: refused, the IO thread never ran and
++		 * every audio queue start failed with -66681 (no sound, video stuck).
 +		 */
-+		if (info->computation > max_rt_quantum && info->constraint >= info->computation) {
-+			static int hakios_rt_clamp_logged;
-+			if (hakios_rt_clamp_logged++ < 4) {
-+				printf("hakios: rt computation %u clamped to %u (constraint %u, period %u)\n",
-+				    info->computation, max_rt_quantum, info->constraint, info->period);
-+			}
++		if (info->computation > max_rt_quantum && info->constraint >= max_rt_quantum) {
++			hakios_rt_note(thread, info, "cut to the limit");
 +			info->computation = max_rt_quantum;
 +		}
  
  		if (info->constraint < info->computation ||
  		    info->computation > max_rt_quantum ||
+ 		    info->computation < min_rt_quantum) {
++			hakios_rt_note(thread, info, "refused");
+ 			result = KERN_INVALID_ARGUMENT;
+ 			break;
+ 		}
 diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
 --- a/osfmk/kern/work_interval.c
 +++ b/osfmk/kern/work_interval.c

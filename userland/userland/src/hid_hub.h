@@ -218,6 +218,20 @@ hub_start(IOHIDEventSystemClientRef client, IOHIDServiceClientRef buttons)
 		return;                 /* (a kernel without the sensor hub's driver: no such services, as before) */
 	}
 	hub_buttons = buttons;
+	{
+		/*
+		 * (2026-12-20) hw.sensors.lux is there on every board (sm8850_dsp.c is built for all): without popsicle's hub
+		 * (boot-arg ssc=) these services would only stand beside sensors=1's (inject.c ssc_motion_start) and never
+		 * send -- a second light sensor at 0 for CoreBrightness. The lock button is kept for raise to wake.
+		 */
+		char args[1024] = "";
+		size_t got = sizeof(args) - 1;
+
+		if (sysctlbyname("kern.bootargs", args, &got, NULL, 0) != 0 || strstr(args, "ssc=") == NULL) {
+			say("hakios: hub: no ssc= boot-arg: no hub services (sensors=1's are the phone's)\n");
+			return;
+		}
+	}
 	hub_als_create = (hub_als_fn)dlsym(RTLD_DEFAULT, "IOHIDEventCreateAmbientLightSensorEvent");
 	hub_prox_create = (hub_prox_fn)dlsym(RTLD_DEFAULT, "IOHIDEventCreateProximtyEvent");
 	hub_compass_create = (hub_xyz_fn)dlsym(RTLD_DEFAULT, "IOHIDEventCreateCompassEvent");

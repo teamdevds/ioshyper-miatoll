@@ -23,6 +23,7 @@ taken from linux-apfs/apfsprogs' mkapfs (and checked with its apfsck, which has 
 image clean: tools/apfs/check-image.sh).  Hard links are not made: a name is a file.
 """
 import argparse
+import collections
 import concurrent.futures
 import hashlib
 import os
@@ -330,9 +331,22 @@ class Volume:
         forks = iter(())
         if self.compress:
             # compressed by as many processes as there are processors, taken in the files' order
-            pool = concurrent.futures.ProcessPoolExecutor()
-            forks = pool.map(compressed_fork, [n.source for n in files if n.size > 0 and not self.is_plain(n)],
-                             chunksize=16)
+            # (miatoll port: pool.map submits every file at once and keeps each result until its turn comes; behind one
+            # slow file the finished ones piled up past WSL's 7.6 GB and the kernel killed the build. A window of
+            # MKAPFS_WINDOW files in flight -- the same results, in the same order -- keeps the memory bounded.)
+            jobs = int(os.environ.get('MKAPFS_JOBS', '0')) or None
+            pool = concurrent.futures.ProcessPoolExecutor(max_workers=jobs)
+            window = int(os.environ.get('MKAPFS_WINDOW', '64'))
+
+            def in_order(sources):
+                pending = collections.deque()
+                for source in sources:
+                    pending.append(pool.submit(compressed_fork, source))
+                    if len(pending) >= window:
+                        yield pending.popleft().result()
+                while pending:
+                    yield pending.popleft().result()
+            forks = in_order([n.source for n in files if n.size > 0 and not self.is_plain(n)])
         for node in files:
             if node.size == 0:
                 continue

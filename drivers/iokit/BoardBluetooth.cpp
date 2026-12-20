@@ -51,8 +51,14 @@ static bool
 loader_address(uint8_t address[6])
 {
 	IORegistryEntry * chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
-	OSData * data = chosen != NULL ? OSDynamicCast(OSData, chosen->getProperty("mac-address-bluetooth0")) : NULL;
+	/* the phone's own (the loader's hakios-bluetooth-address: the Pixel 4a's bootloader's bt_addr), else this unit's
+	 * (mac-address-bluetooth0, MobileGestalt's): the controller is given the same one (board/bt_uart.c, NVM tag 2) */
+	OSData * data = chosen != NULL ? OSDynamicCast(OSData, chosen->getProperty("hakios-bluetooth-address")) : NULL;
 	bool found = false;
+
+	if (data == NULL || data->getLength() < 6) {
+		data = chosen != NULL ? OSDynamicCast(OSData, chosen->getProperty("mac-address-bluetooth0")) : NULL;
+	}
 
 	if (data != NULL && data->getLength() >= 6) {
 		memcpy(address, data->getBytesNoCopy(), 6);
@@ -68,7 +74,8 @@ board_bt_publish(void)
 	BoardBluetooth * made;
 	IOService * platform;
 	uint8_t address[6];
-	uint32_t encoding = 1, speed = 3000000;
+	/* (merge of 2026-12-16) H4BC (3) by default, as this tree had it; the popsicle tree's default is H4 (1): bt_transport=1 */
+	uint32_t encoding = 3, speed = 3000000;     /* (bluetoothd asks for this speed; the bridge keeps it, the UART runs as it runs) */
 	bool own = false;
 
 	if (published != NULL) {
@@ -104,8 +111,8 @@ board_bt_publish(void)
 	}
 	made->registerService();
 	published = made;
-	IOLog("bt: service \"bluetooth\" registered (%s address %02x:%02x:..., transport %u)\n", own ? "the controller's" : "the loader's",
-	    address[0], address[1], encoding);
+	IOLog("bt: service \"bluetooth\" registered (%s address, not logged; transport %u, %s)\n", own ? "the controller's" : "the loader's",
+	    encoding, encoding == 3 ? "H4BC" : encoding == 1 ? "H4" : "other");
 	return 0;
 }
 

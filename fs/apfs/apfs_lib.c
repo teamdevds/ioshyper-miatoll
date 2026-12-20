@@ -12,6 +12,27 @@
  */
 
 #include "apfs_lib.h"
+volatile int apfs_eio_said;
+#ifdef KERNEL
+#include <stdarg.h>
+/* what this filesystem says: into the kernel's log and the loader's (the run log), so that a run's last words are kept */
+void
+apfs_klog(const char *format, ...)
+{
+	extern void loader_log_putc(char c);
+	char m[256];
+	va_list ap;
+	int n;
+
+	va_start(ap, format);
+	n = vsnprintf(m, sizeof(m), format, ap);
+	va_end(ap);
+	printf("%s", m);
+	for (int i = 0; i < n && i < (int)sizeof(m) - 1; i++) {
+		loader_log_putc(m[i]);
+	}
+}
+#endif
 
 #if defined(KERNEL) || defined(APFS_HOST_UNICODE)
 #define APFS_HAVE_UNICODE 1
@@ -32,6 +53,20 @@
 #else
 #include <openssl/sha.h>
 #endif
+
+/* every I/O error this file returns, said with its line (the first 40 of a run) */
+static int
+apfs_eio_here(int line)
+{
+	static volatile int said;
+
+	if (said < 40) {
+		said++;
+		apfs_log("apfs_lib.c:%d: EIO\n", line);
+	}
+	return 5;
+}
+
 
 /* The pieces a resource-fork-compressed file is cut into. */
 #define APFS_RSRC_PIECE APFS_DECMPFS_BLOCK_SIZE
@@ -318,7 +353,7 @@ nx_block_unlocked(struct apfs_nx *nx, uint64_t addr, const uint8_t **out, bool v
 			if (!apfs_checksum_ok(b->data, bs)) {
 				apfs_log("block %llu: bad checksum\n", (unsigned long long)addr);
 				apfs_free(mine, (size_t)count * bs);
-				return EIO;
+				return apfs_eio_here(__LINE__);
 			}
 			b->checked = true;
 		}
@@ -333,7 +368,7 @@ nx_block_unlocked(struct apfs_nx *nx, uint64_t addr, const uint8_t **out, bool v
 		if (verify && !apfs_checksum_ok(b->data, bs)) {
 			apfs_log("block %llu: bad checksum\n", (unsigned long long)addr);
 			apfs_free(mine, (size_t)count * bs);
-			return EIO;             /* (the slot stays empty: cache_victim took it out of its chain) */
+			return apfs_eio_here(__LINE__);             /* (the slot stays empty: cache_victim took it out of its chain) */
 		}
 		b->checked = verify;
 		b->hashed = false;
@@ -373,7 +408,7 @@ nx_block(struct apfs_nx *nx, uint64_t addr, const uint8_t **out, bool verify)
 	int error;
 
 	if (addr == 0 || addr >= nx->block_count) {
-		return EIO;
+		return apfs_eio_here(__LINE__);
 	}
 	if (addr > nx->max_addr) {
 		nx->max_addr = addr;
@@ -384,7 +419,7 @@ nx_block(struct apfs_nx *nx, uint64_t addr, const uint8_t **out, bool verify)
 			/* brought in as a neighbour, asked for now */
 			if (!apfs_checksum_ok(b->data, nx->block_size)) {
 				apfs_log("block %llu: bad checksum\n", (unsigned long long)addr);
-				return EIO;
+				return apfs_eio_here(__LINE__);
 			}
 			b->checked = true;
 		}
@@ -440,7 +475,7 @@ nx_block(struct apfs_nx *nx, uint64_t addr, const uint8_t **out, bool verify)
 	nx->reads++;
 	if (verify && !apfs_checksum_ok(victim->data, nx->block_size)) {
 		apfs_log("block %llu: bad checksum\n", (unsigned long long)addr);
-		return EIO;
+		return apfs_eio_here(__LINE__);
 	}
 	victim->checked = verify;
 	victim->hashed = false;
@@ -538,35 +573,35 @@ node_parse(struct apfs_btree *tree, const uint8_t *blk, struct node *n)
 	n->leaf = (n->flags & APFS_BTNODE_LEAF) != 0;
 
 	if (n->level >= APFS_MAX_LEVELS || n->leaf != (n->level == 0)) {
-		return EIO;             /* (a leaf is level 0, and only a leaf is) */
+		return apfs_eio_here(__LINE__);             /* (a leaf is level 0, and only a leaf is) */
 	}
 	n->toc_off = 56 + ts_off;
 	n->toc_len = ts_len;
 	if (n->toc_off < 56 || n->toc_off > bs || n->toc_len > bs - n->toc_off) {
-		return EIO;
+		return apfs_eio_here(__LINE__);
 	}
 	n->key_base = n->toc_off + n->toc_len;
 	n->val_end = bs;
 	if (n->flags & APFS_BTNODE_ROOT) {
 		if (bs < 56 + sizeof(struct apfs_btree_info)) {
-			return EIO;
+			return apfs_eio_here(__LINE__);
 		}
 		n->val_end = bs - (uint32_t)sizeof(struct apfs_btree_info);
 	}
 	if (n->key_base > n->val_end) {
-		return EIO;
+		return apfs_eio_here(__LINE__);
 	}
 	/* the table of contents must hold the entries the header claims */
 	ent = n->fixed ? 4u : 8u;
 	if (n->nkeys > (bs / ent)) {
-		return EIO;
+		return apfs_eio_here(__LINE__);
 	}
 	need = n->nkeys * ent;
 	if (need > n->toc_len) {
-		return EIO;
+		return apfs_eio_here(__LINE__);
 	}
 	if (n->fixed && n->leaf && tree->key_size == 0) {
-		return EIO;         /* fixed layout with no size to use */
+		return apfs_eio_here(__LINE__);         /* fixed layout with no size to use */
 	}
 	return 0;
 }
@@ -582,7 +617,7 @@ node_entry(struct apfs_btree *tree, const struct node *n, uint32_t i,
 	uint32_t koff, voff, kl, vl;
 
 	if (i >= n->nkeys) {
-		return EIO;
+		return apfs_eio_here(__LINE__);
 	}
 	if (n->fixed) {
 		koff = le16(n->blk + n->toc_off + 4 * i);
@@ -597,7 +632,7 @@ node_entry(struct apfs_btree *tree, const struct node *n, uint32_t i,
 	}
 	/* a key lives at key_base + offset and must end before the value area */
 	if (koff > n->val_end - n->key_base || kl > n->val_end - n->key_base - koff) {
-		return EIO;
+		return apfs_eio_here(__LINE__);
 	}
 	*kp = n->blk + n->key_base + koff;
 	*klen = (uint16_t)kl;
@@ -609,7 +644,7 @@ node_entry(struct apfs_btree *tree, const struct node *n, uint32_t i,
 	}
 	/* a value is measured backwards from the end of the value area */
 	if (voff > n->val_end || vl > voff || n->val_end - voff < n->key_base) {
-		return EIO;
+		return apfs_eio_here(__LINE__);
 	}
 	*vp = n->blk + n->val_end - voff;
 	*vlen = (uint16_t)vl;
@@ -628,7 +663,7 @@ node_child(struct apfs_btree *tree, const struct node *n, uint32_t i, uint64_t *
 		return error;
 	}
 	if (v == NULL || vl < 8) {
-		return EIO;
+		return apfs_eio_here(__LINE__);
 	}
 	*oid = le64(v);
 	return 0;
@@ -689,7 +724,7 @@ node_hash_check(struct apfs_nx *nx, uint64_t addr, const uint8_t *blk, const uin
 	apfs_sha256(blk, nx->block_size, d);
 	if (memcmp(d, hash, len) != 0) {
 		apfs_log("block %llu: not the node its parent names (SHA-256)\n", (unsigned long long)addr);
-		return EIO;
+		return apfs_eio_here(__LINE__);
 	}
 	if (b != NULL) {
 		memcpy(b->hash8, d, sizeof(b->hash8));
@@ -712,11 +747,11 @@ node_at_h(struct apfs_btree *tree, uint64_t addr, uint64_t hash8, const uint8_t 
 		uint8_t h[8];
 
 		if ((le16(*blk + 32) & APFS_BTNODE_NOHEADER) == 0) {
-			return EIO;
+			return apfs_eio_here(__LINE__);
 		}
 		if (addr != tree->root) {
 			if (hash8 == 0) {
-				return EIO;     /* (a node below the root always comes with its parent's hash) */
+				return apfs_eio_here(__LINE__);     /* (a node below the root always comes with its parent's hash) */
 			}
 			memcpy(h, &hash8, 8);
 			error = node_hash_check(tree->nx, addr, *blk, h, 8);
@@ -726,7 +761,7 @@ node_at_h(struct apfs_btree *tree, uint64_t addr, uint64_t hash8, const uint8_t 
 		}
 	} else if (obj_type(*blk) != APFS_OBJECT_TYPE_BTREE &&
 	    obj_type(*blk) != APFS_OBJECT_TYPE_BTREE_NODE) {
-		return EIO;
+		return apfs_eio_here(__LINE__);
 	}
 	return node_parse(tree, *blk, n);
 }
@@ -829,7 +864,7 @@ btree_open(struct apfs_nx *nx, struct apfs_omap *omap, uint64_t root_oid,
 		}
 	}
 	if (bs < 56 + sizeof(struct apfs_btree_info)) {
-		return EIO;
+		return apfs_eio_here(__LINE__);
 	}
 	error = nx_block(nx, addr, &blk, false);
 	if (error) {
@@ -846,7 +881,7 @@ btree_open(struct apfs_nx *nx, struct apfs_omap *omap, uint64_t root_oid,
 		}
 		if (obj_type(blk) != APFS_OBJECT_TYPE_BTREE) {
 			apfs_log("block %llu is not a b-tree root\n", (unsigned long long)addr);
-			return EIO;
+			return apfs_eio_here(__LINE__);
 		}
 	}
 	tree->root = addr;
@@ -873,7 +908,7 @@ omap_open(struct apfs_nx *nx, uint64_t omap_addr, struct apfs_omap *omap)
 	}
 	if (obj_type(blk) != APFS_OBJECT_TYPE_OMAP) {
 		apfs_log("block %llu is not an object map\n", (unsigned long long)omap_addr);
-		return EIO;
+		return apfs_eio_here(__LINE__);
 	}
 	tree_oid = le64(blk + 48);          /* om_tree_oid, a physical tree */
 	error = btree_open(nx, NULL, tree_oid, &omap->tree);
@@ -900,7 +935,7 @@ omap_find(struct apfs_omap *omap, uint64_t oid, apfs_xid_t want_xid, uint64_t *a
 	struct apfs_omap_hit *hit = NULL;
 
 	if (!omap->ready) {
-		return EIO;
+		return apfs_eio_here(__LINE__);
 	}
 	if (tree->nx->omap_cache != NULL) {
 		uint64_t h = (oid ^ (tree->root * 0xff51afd7ed558ccdULL)) * 0x9E3779B97F4A7C15ULL;
@@ -941,7 +976,7 @@ omap_find(struct apfs_omap *omap, uint64_t oid, apfs_xid_t want_xid, uint64_t *a
 				return error;
 			}
 			if (kl < 16) {
-				return EIO;
+				return apfs_eio_here(__LINE__);
 			}
 			o = le64(k);
 			x = le64(k + 8);
@@ -967,12 +1002,12 @@ omap_find(struct apfs_omap *omap, uint64_t oid, apfs_xid_t want_xid, uint64_t *a
 				return ENOENT;
 			}
 			if (v == NULL || vl < 16) {
-				return EIO;
+				return apfs_eio_here(__LINE__);
 			}
 			/* omap_val: flags, size, then the block address */
 			*addr = le64(v + 8);
 			if (*addr == 0 || *addr >= tree->nx->block_count) {
-				return EIO;
+				return apfs_eio_here(__LINE__);
 			}
 			if (hit != NULL) {
 				hit->map = tree->root;
@@ -995,7 +1030,7 @@ omap_find(struct apfs_omap *omap, uint64_t oid, apfs_xid_t want_xid, uint64_t *a
 			return error;
 		}
 	}
-	return EIO;             /* deeper than any real tree: treat as damage */
+	return apfs_eio_here(__LINE__);             /* deeper than any real tree: treat as damage */
 }
 
 /* ------------------------------------------------------------------ container */
@@ -1221,7 +1256,7 @@ apfs_vol_open(struct apfs_nx *nx, uint32_t index, struct apfs_vol *vol)
 	if (obj_type(blk) != APFS_OBJECT_TYPE_FS || le32(blk + 32) != APFS_MAGIC_VOL) {
 		apfs_log("volume %u: block %llu is not a volume superblock\n", index,
 		    (unsigned long long)addr);
-		return EIO;
+		return apfs_eio_here(__LINE__);
 	}
 	vol->incompat = le64(blk + 56);
 	vol->alloc_count = le64(blk + 88);
@@ -1348,7 +1383,7 @@ seek_to(struct apfs_btree *tree, const struct seek_target *t, struct apfs_cursor
 		uint32_t i, pick = 0;
 
 		if (cur->depth >= APFS_MAX_LEVELS) {
-			return EIO;
+			return apfs_eio_here(__LINE__);
 		}
 		cur->node[cur->depth] = addr;
 		if (n.nkeys == 0) {
@@ -1369,7 +1404,7 @@ seek_to(struct apfs_btree *tree, const struct seek_target *t, struct apfs_cursor
 					return error;
 				}
 				if (kl < 8) {
-					return EIO;
+					return apfs_eio_here(__LINE__);
 				}
 				if (seek_cmp(k, kl, t) < 0) {
 					lo = mid + 1;
@@ -1398,7 +1433,7 @@ seek_to(struct apfs_btree *tree, const struct seek_target *t, struct apfs_cursor
 				return error;
 			}
 			if (cur->depth + 1 >= APFS_MAX_LEVELS) {
-				return EIO;
+				return apfs_eio_here(__LINE__);
 			}
 			cur->depth++;
 			cur->hash8[cur->depth] = h8;
@@ -1447,7 +1482,7 @@ apfs_cursor_next(struct apfs_cursor *cur, struct apfs_rec *rec)
 			return error;
 		}
 		if (!n.leaf) {
-			return EIO;
+			return apfs_eio_here(__LINE__);
 		}
 		if (cur->index[cur->depth] < n.nkeys) {
 			const uint8_t *k, *v;
@@ -1458,7 +1493,7 @@ apfs_cursor_next(struct apfs_cursor *cur, struct apfs_rec *rec)
 				return error;
 			}
 			if (kl < 8) {
-				return EIO;
+				return apfs_eio_here(__LINE__);
 			}
 			cur->index[cur->depth]++;
 			rec->key = k;
@@ -1481,7 +1516,7 @@ apfs_cursor_next(struct apfs_cursor *cur, struct apfs_rec *rec)
 				return error;
 			}
 			if (n.leaf) {
-				return EIO;
+				return apfs_eio_here(__LINE__);
 			}
 			cur->index[cur->depth]++;
 			if (cur->index[cur->depth] < n.nkeys) {
@@ -1499,7 +1534,7 @@ apfs_cursor_next(struct apfs_cursor *cur, struct apfs_rec *rec)
 				return error;
 			}
 			if (cur->depth + 1 >= APFS_MAX_LEVELS) {
-				return EIO;
+				return apfs_eio_here(__LINE__);
 			}
 			cur->depth++;
 			cur->node[cur->depth] = child;
@@ -1523,7 +1558,7 @@ apfs_cursor_next(struct apfs_cursor *cur, struct apfs_rec *rec)
 				 * than the tree says it has nodes, and the walk is over)
 				 */
 				if (child == cur->last_leaf || ++cur->leaves > 2 * tree->node_count + 16) {
-					return EIO;
+					return apfs_eio_here(__LINE__);
 				}
 				cur->last_leaf = child;
 				break;
@@ -1552,7 +1587,7 @@ xfields_find(const uint8_t *buf, uint16_t len, uint8_t want, const uint8_t **out
 	}
 	num = le16(buf);
 	if ((uint32_t)4 + 4 * (uint32_t)num > len) {
-		return EIO;
+		return apfs_eio_here(__LINE__);
 	}
 	off = (uint16_t)(4 + 4 * num);
 	for (i = 0; i < num; i++) {
@@ -1561,7 +1596,7 @@ xfields_find(const uint8_t *buf, uint16_t len, uint8_t want, const uint8_t **out
 		uint32_t pad = ((uint32_t)xsize + 7u) & ~7u;
 
 		if ((uint32_t)off + xsize > len) {
-			return EIO;
+			return apfs_eio_here(__LINE__);
 		}
 		if (xtype == want) {
 			*out = buf + off;
@@ -1598,7 +1633,7 @@ apfs_inode_get(struct apfs_vol *vol, uint64_t obj_id, struct apfs_inode *ino)
 		return ENOENT;
 	}
 	if (rec.val == NULL || rec.val_len < 92) {
-		return EIO;
+		return apfs_eio_here(__LINE__);
 	}
 	ino->obj_id = obj_id;
 	ino->parent_id = le64(rec.val);
@@ -1712,14 +1747,14 @@ apfs_readdir(struct apfs_vol *vol, uint64_t dir_id, apfs_dir_cb cb, void *ctx)
 		 */
 		if (vol->hashed_names) {
 			if (rec.key_len < 12) {
-				return EIO;
+				return apfs_eio_here(__LINE__);
 			}
 			name_len = le32(rec.key + 8) & APFS_J_DREC_LEN_MASK;
 			if (name_len == 0 || 12 + name_len > rec.key_len) {
-				return EIO;
+				return apfs_eio_here(__LINE__);
 			}
 			if (name_len > sizeof(name)) {
-				return EIO;
+				return apfs_eio_here(__LINE__);
 			}
 			if (!drec_name_ok(rec.key + 12, name_len)) {
 				goto bad_name;
@@ -1727,14 +1762,14 @@ apfs_readdir(struct apfs_vol *vol, uint64_t dir_id, apfs_dir_cb cb, void *ctx)
 			memcpy(name, rec.key + 12, name_len);
 		} else {
 			if (rec.key_len < 10) {
-				return EIO;
+				return apfs_eio_here(__LINE__);
 			}
 			name_len = le16(rec.key + 8);
 			if (name_len == 0 || 10 + name_len > rec.key_len) {
-				return EIO;
+				return apfs_eio_here(__LINE__);
 			}
 			if (name_len > sizeof(name)) {
-				return EIO;
+				return apfs_eio_here(__LINE__);
 			}
 			if (!drec_name_ok(rec.key + 10, name_len)) {
 				goto bad_name;
@@ -1744,7 +1779,7 @@ apfs_readdir(struct apfs_vol *vol, uint64_t dir_id, apfs_dir_cb cb, void *ctx)
 		name_len--;                     /* the stored length counts the zero byte */
 		name[name_len] = '\0';
 		if (rec.val == NULL || rec.val_len < 18) {
-			return EIO;
+			return apfs_eio_here(__LINE__);
 		}
 		file_id = le64(rec.val);
 		d_type = (uint8_t)(le16(rec.val + 16) & APFS_DREC_TYPE_MASK);
@@ -1756,7 +1791,7 @@ apfs_readdir(struct apfs_vol *vol, uint64_t dir_id, apfs_dir_cb cb, void *ctx)
 bad_name:
 	apfs_log("directory %llu: a record whose name is empty or has a zero byte or a '/' in it\n",
 	    (unsigned long long)dir_id);
-	return EIO;
+	return apfs_eio_here(__LINE__);
 }
 
 struct lookup_ctx {
@@ -1961,12 +1996,12 @@ lookup_hashed(struct apfs_vol *vol, uint64_t dir_id, const char *name, size_t na
 			/* (as apfs_readdir() takes it: the lookup that reads the directory instead fails the same) */
 			apfs_log("directory %llu: a record whose name is empty or has a zero byte or a '/' in "
 			    "it\n", (unsigned long long)dir_id);
-			return EIO;
+			return apfs_eio_here(__LINE__);
 		}
 		if (len >= 1 && 12 + len <= rec.key_len &&
 		    names_equal((const char *)rec.key + 12, len - 1, name, name_len, fold)) {
 			if (rec.val == NULL || rec.val_len < 18) {
-				return EIO;
+				return apfs_eio_here(__LINE__);
 			}
 			if (file_id != NULL) {
 				*file_id = le64(rec.val);
@@ -2004,10 +2039,10 @@ apfs_dirrec_walk(struct apfs_vol *vol, int (*cb)(void *ctx, uint64_t dir_id, con
 		nlh = le32(rec.key + 8);
 		len = nlh & APFS_J_DREC_LEN_MASK;
 		if (len < 1 || 12 + len > rec.key_len) {
-			return EIO;
+			return apfs_eio_here(__LINE__);
 		}
 		if (rec.val == NULL || rec.val_len < 18) {
-			return EIO;
+			return apfs_eio_here(__LINE__);
 		}
 		error = cb(ctx, rec.obj_id, (const char *)rec.key + 12, len - 1, nlh >> APFS_J_DREC_HASH_SHIFT,
 		    le64(rec.val));
@@ -2104,19 +2139,19 @@ xattr_parse(const struct apfs_rec *rec, struct apfs_xattr *xa)
 	uint16_t xdata_len;
 
 	if (rec->val == NULL || rec->val_len < 4) {
-		return EIO;
+		return apfs_eio_here(__LINE__);
 	}
 	memset(xa, 0, sizeof(*xa));
 	xa->flags = le16(rec->val);
 	xdata_len = le16(rec->val + 2);
 	if ((uint32_t)4 + xdata_len > rec->val_len) {
-		return EIO;
+		return apfs_eio_here(__LINE__);
 	}
 	xa->data = rec->val + 4;
 	xa->data_len = xdata_len;
 	if (xa->flags & APFS_XATTR_DATA_STREAM) {
 		if (xdata_len < 16) {
-			return EIO;
+			return apfs_eio_here(__LINE__);
 		}
 		xa->stream_id = le64(xa->data);
 		xa->stream_size = le64(xa->data + 8);
@@ -2151,11 +2186,11 @@ apfs_xattr_list(struct apfs_vol *vol, uint64_t obj_id, apfs_xattr_cb cb, void *c
 			return 0;
 		}
 		if (rec.key_len < 10) {
-			return EIO;
+			return apfs_eio_here(__LINE__);
 		}
 		name_len = le16(rec.key + 8);
 		if (name_len == 0 || name_len > sizeof(name) || 10 + name_len > rec.key_len) {
-			return EIO;
+			return apfs_eio_here(__LINE__);
 		}
 		memcpy(name, rec.key + 10, name_len);
 		name_len--;
@@ -2268,7 +2303,7 @@ apfs_xattr_read(struct apfs_vol *vol, uint64_t obj_id, const char *name, void *b
 	if (fc.flags & APFS_XATTR_DATA_STREAM) {
 		return apfs_read_stream(vol, fc.stream_id, fc.stream_size, 0, buf, len, out);
 	}
-	return EIO;
+	return apfs_eio_here(__LINE__);
 }
 
 /* ------------------------------------------------------------------ contents */
@@ -2303,7 +2338,7 @@ fext_seek(struct apfs_btree *tree, uint64_t id, uint64_t off, struct apfs_cursor
 		uint32_t lo = 0, hi = n.nkeys, pick;
 
 		if (cur->depth >= APFS_MAX_LEVELS) {
-			return EIO;
+			return apfs_eio_here(__LINE__);
 		}
 		cur->node[cur->depth] = addr;
 		if (n.nkeys == 0) {
@@ -2321,7 +2356,7 @@ fext_seek(struct apfs_btree *tree, uint64_t id, uint64_t off, struct apfs_cursor
 				return error;
 			}
 			if (kl < 16) {
-				return EIO;
+				return apfs_eio_here(__LINE__);
 			}
 			if (le64(k) < id || (le64(k) == id && le64(k + 8) <= off)) {
 				lo = mid + 1;
@@ -2339,7 +2374,7 @@ fext_seek(struct apfs_btree *tree, uint64_t id, uint64_t off, struct apfs_cursor
 			return error;
 		}
 		if (cur->depth + 1 >= APFS_MAX_LEVELS) {
-			return EIO;
+			return apfs_eio_here(__LINE__);
 		}
 		cur->depth++;
 		{
@@ -2383,7 +2418,7 @@ ext_next(struct ext_iter *it, uint64_t *logical, uint64_t *length, uint64_t *phy
 			uint64_t id;
 
 			if (rec.key_len < 16 || rec.val == NULL || rec.val_len < 16) {
-				return EIO;
+				return apfs_eio_here(__LINE__);
 			}
 			id = le64(rec.key);
 			if (id < it->id) {
@@ -2397,7 +2432,7 @@ ext_next(struct ext_iter *it, uint64_t *logical, uint64_t *length, uint64_t *phy
 				return ENOENT;
 			}
 			if (rec.key_len < 16 || rec.val == NULL || rec.val_len < 24) {
-				return EIO;
+				return apfs_eio_here(__LINE__);
 			}
 		}
 		*logical = le64(rec.key + 8);
@@ -2430,7 +2465,7 @@ apfs_extent_at(struct apfs_vol *vol, uint64_t stream_id, uint64_t off,
 		}
 		if (length == 0 || (length % vol->nx->block_size) != 0 ||
 		    (logical % vol->nx->block_size) != 0) {
-			return EIO;     /* an extent of APFS begins and ends on a block */
+			return apfs_eio_here(__LINE__);     /* an extent of APFS begins and ends on a block */
 		}
 		if (off < logical) {
 			return ENOENT;          /* a gap in the records: not a hole, damage */
@@ -2514,7 +2549,7 @@ apfs_read_stream(struct apfs_vol *vol, uint64_t stream_id, uint64_t stream_size,
 			return error;
 		}
 		if (length == 0 || (length % bs) != 0) {
-			return EIO;
+			return apfs_eio_here(__LINE__);
 		}
 		if (logical >= end) {
 			break;                  /* extents are in order: past what we need */
@@ -2524,7 +2559,7 @@ apfs_read_stream(struct apfs_vol *vol, uint64_t stream_id, uint64_t stream_size,
 		}
 		if (phys >= vol->nx->block_count ||
 		    length / bs > vol->nx->block_count - phys) {
-			return EIO;
+			return apfs_eio_here(__LINE__);
 		}
 		if (phys + length / bs - 1 > vol->nx->max_data_addr) {
 			vol->nx->max_data_addr = phys + length / bs - 1;
@@ -2612,7 +2647,7 @@ stream_plan(struct apfs_vol *vol, uint64_t stream_id, uint64_t off, uint64_t len
 			return error;
 		}
 		if (length == 0 || (length % bs) != 0) {
-			return EIO;
+			return apfs_eio_here(__LINE__);
 		}
 		if (logical >= end) {
 			break;                  /* extents are in order: past what we need */
@@ -2622,7 +2657,7 @@ stream_plan(struct apfs_vol *vol, uint64_t stream_id, uint64_t off, uint64_t len
 		}
 		if (phys >= vol->nx->block_count ||
 		    length / bs > vol->nx->block_count - phys) {
-			return EIO;
+			return apfs_eio_here(__LINE__);
 		}
 		if (phys + length / bs - 1 > vol->nx->max_data_addr) {
 			vol->nx->max_data_addr = phys + length / bs - 1;
@@ -2827,7 +2862,7 @@ cfile_read_offsets(struct apfs_vol *vol, const struct apfs_inode *ino, struct ap
 		apfs_log("inode %llu: an LZBITMAP resource fork of %llu bytes for %llu bytes of file\n",
 		    (unsigned long long)ino->obj_id, (unsigned long long)cf->rsrc_size,
 		    (unsigned long long)cf->size);
-		return EIO;
+		return apfs_eio_here(__LINE__);
 	}
 	tbl = apfs_alloc(tbl_len);
 	cf->piece_off = apfs_alloc((size_t)count * sizeof(uint32_t));
@@ -2891,11 +2926,11 @@ cfile_read_table(struct apfs_vol *vol, const struct apfs_inode *ino,
 		return error;
 	}
 	if (got < sizeof(head)) {
-		return EIO;
+		return apfs_eio_here(__LINE__);
 	}
 	cf->table_base = (uint64_t)be32(head) + 4;
 	if (cf->table_base + 4 > cf->rsrc_size) {
-		return EIO;
+		return apfs_eio_here(__LINE__);
 	}
 	error = apfs_read_stream(vol, cf->rsrc_id, cf->rsrc_size, cf->table_base, head, 4,
 	    &got);
@@ -2903,7 +2938,7 @@ cfile_read_table(struct apfs_vol *vol, const struct apfs_inode *ino,
 		return error;
 	}
 	if (got < 4) {
-		return EIO;
+		return apfs_eio_here(__LINE__);
 	}
 	cf->piece_count = le32(head);
 	if (cf->piece_count == 0 ||
@@ -2914,11 +2949,11 @@ cfile_read_table(struct apfs_vol *vol, const struct apfs_inode *ino,
 		    (unsigned long long)cf->size,
 		    (unsigned long long)((cf->size + APFS_DECMPFS_BLOCK_SIZE - 1) /
 		    APFS_DECMPFS_BLOCK_SIZE));
-		return EIO;
+		return apfs_eio_here(__LINE__);
 	}
 	tbl_len = (size_t)cf->piece_count * 8;
 	if (cf->table_base + 4 + tbl_len > cf->rsrc_size) {
-		return EIO;
+		return apfs_eio_here(__LINE__);
 	}
 	cf->piece_off = apfs_alloc((size_t)cf->piece_count * sizeof(uint32_t));
 	cf->piece_len = apfs_alloc((size_t)cf->piece_count * sizeof(uint32_t));
@@ -3128,7 +3163,7 @@ apfs_inflate_fast(struct libdeflate_decompressor *d, const uint8_t *src, size_t 
 	size_t got = 0;
 
 	if (src_len == 0) {
-		return EIO;
+		return apfs_eio_here(__LINE__);
 	}
 	if (src[0] == 0xFF) {           /* stored, not compressed */
 		size_t n = src_len - 1 < dst_len ? src_len - 1 : dst_len;
@@ -3165,7 +3200,7 @@ apfs_inflate_counted(struct apfs_nx *nx, const uint8_t *src, size_t src_len, uin
 	uint64_t t0;
 
 	if (src_len == 0) {
-		return EIO;
+		return apfs_eio_here(__LINE__);
 	}
 	if (src[0] == 0xFF) {
 		size_t n = src_len - 1;
@@ -3199,7 +3234,7 @@ apfs_inflate_counted(struct apfs_nx *nx, const uint8_t *src, size_t src_len, uin
 		nx->inflate_out += *out;
 	}
 	if (zerr != Z_STREAM_END && zerr != Z_OK && zerr != Z_BUF_ERROR) {
-		return EIO;
+		return apfs_eio_here(__LINE__);
 	}
 	return 0;
 }
@@ -3227,7 +3262,7 @@ apfs_decode_piece(uint32_t type, struct libdeflate_decompressor *d, const uint8_
 		return apfs_inflate_fast(d, src, src_len, dst, dst_len, out, fell_back);
 	}
 	if (src_len == 0) {
-		return EIO;
+		return apfs_eio_here(__LINE__);
 	}
 	if (src[0] == 'Z') {
 		size_t n = 0;
@@ -3235,7 +3270,7 @@ apfs_decode_piece(uint32_t type, struct libdeflate_decompressor *d, const uint8_
 
 		if (r < 0 || n > dst_len) {
 			apfs_log("an LZBITMAP piece of %zu bytes for %zu: %d (%zu out)\n", src_len, dst_len, r, n);
-			return EIO;
+			return apfs_eio_here(__LINE__);
 		}
 		*out = n;
 		return 0;
@@ -3248,7 +3283,7 @@ apfs_decode_piece(uint32_t type, struct libdeflate_decompressor *d, const uint8_
 		return 0;
 	}
 	apfs_log("an LZBITMAP piece of %zu bytes that starts with %02x\n", src_len, src[0]);
-	return EIO;
+	return apfs_eio_here(__LINE__);
 }
 
 static int
@@ -3262,7 +3297,7 @@ decmpfs_attr(struct apfs_nx *nx, uint32_t type, const uint8_t *src, size_t src_l
 
 		if (n != want) {
 			if (n == 0) {
-				return EIO;
+				return apfs_eio_here(__LINE__);
 			}
 			p++;
 			n--;
@@ -3320,7 +3355,7 @@ read_cfile_attr(struct apfs_vol *vol, const struct apfs_inode *ino,
 	alloc = APFS_XATTR_MAX_EMBEDDED_SIZE + 16;
 	if (xa.flags & APFS_XATTR_DATA_STREAM) {
 		if (xa.stream_size > 64u * 1024u * 1024u) {
-			return EIO;
+			return apfs_eio_here(__LINE__);
 		}
 		alloc = (size_t)xa.stream_size;
 	}
@@ -3710,7 +3745,7 @@ read_cfile_rsrc(struct apfs_vol *vol, const struct apfs_inode *ino,
 	*out = 0;
 	(void)ino;
 	if (cf->piece_count == 0 || cf->piece_off == NULL) {
-		return EIO;
+		return apfs_eio_here(__LINE__);
 	}
 	if (off >= cf->size) {
 		return 0;
@@ -3721,7 +3756,7 @@ read_cfile_rsrc(struct apfs_vol *vol, const struct apfs_inode *ino,
 	first = off / APFS_DECMPFS_BLOCK_SIZE;
 	last = (off + len - 1) / APFS_DECMPFS_BLOCK_SIZE;
 	if (last >= cf->piece_count) {
-		return EIO;
+		return apfs_eio_here(__LINE__);
 	}
 
 	for (i = first; i <= last; i++) {

@@ -134,19 +134,26 @@ public:
     uint32_t handle() const { return handle_; }
     uint64_t size() const { return size_; }
     uint64_t gpuAddress() const { return iova_; }
-    void* cpu() const { return cpu_; }      // write-combined: write it in order, read it rarely
+    // write-combined: write it in order, read it rarely. Mapped into this process the first time it is asked for
+    // (Gpu::mapLazily): most buffers are a texture's that only the GPU touches, and the mapping was the dear part of
+    // making one -- 9 to 20 ms for 32 KB to 1.6 MB in the window server's heavy frames, the kernel's own work under
+    // 0.1 ms (tl: N, run ios27-015105). An IOSurface's buffer is mapped at once, as before.
+    void* cpu() const;
 
 private:
     friend class Gpu;
-    Bo(Gpu& gpu, uint32_t handle, uint64_t size, uint64_t iova, void* cpu)
-        : gpu_(gpu), handle_(handle), size_(size), iova_(iova), cpu_(cpu) {}
+    Bo(Gpu& gpu, uint32_t handle, uint64_t size, uint64_t iova, void* cpu, bool lazy = false, uint32_t flags = 0)
+        : gpu_(gpu), handle_(handle), size_(size), iova_(iova), cpu_(cpu), lazy_(lazy), flags_(flags) {}
     Gpu& gpu_;
     uint32_t handle_;
     uint64_t size_;
     uint64_t iova_;
-    void* cpu_;
+    mutable std::atomic<void*> cpu_;
+    mutable bool lazy_;   // not mapped yet: cpu() maps it (once; a failed mapping is not tried again)
     bool owned_ = true;   // false: another Bo owns the handle (Gpu::disown)
     bool counted_ = false;   // in Gpu::allocatedBytes: memory this driver asked for (not an IOSurface's)
+    uint32_t flags_ = 0;     // GEM_NEW's flags (a pooled buffer is given again only for the same ones)
+    bool poolable_ = false;  // made by newBo: may go to the pool when let go (Gpu::release), if it is mapped by then
 };
 
 struct BoUse {
@@ -186,7 +193,10 @@ public:
     uint64_t faults();
 
     // a buffer of SIZE bytes (rounded up to a page), its GPU address and its mapping; nullptr with *error set
-    std::unique_ptr<Bo> newBo(uint64_t size, uint32_t flags, int* error);
+    // (from the pool when one of the size is there: arcturus's, see release(); zeroed again when ZERO, as a new one is)
+    std::unique_ptr<Bo> newBo(uint64_t size, uint32_t flags, int* error, bool zero = true, bool* reused = nullptr);
+    void setPoolEnabled(bool on) { poolEnabled_ = on; }
+    bool poolEnabled() const { return poolEnabled_; }
     // the bytes of every Bo newBo made and that is still the GPU's: MTLDevice's currentAllocatedSize, which a game
     // sizes what it keeps resident by (Resident Evil 4 asks)
     uint64_t allocatedBytes() const { return allocated_.load(std::memory_order_relaxed); }
@@ -229,9 +239,27 @@ public:
 private:
     friend class Bo;
     std::mutex queuesLock_;
+    std::mutex mapLock_;   // (Bo::cpu's first mapping)
+public:
+    void* mapLazily(const Bo& bo);
+private:
     std::condition_variable queuesGone_;
     uint32_t queues_ = 0;   // (under queuesLock_) QueueHolds alive
     std::atomic<uint64_t> allocated_{0};
+    // buffers let go, kept for the next newBo of their size (from arcturus, graphics/arcturus/src/gpu.cpp, MIT): only
+    // mapped ones -- an unmapped one costs the kernel under 0.1 ms to make, its mapping was the dear part (Bo::cpu)
+    struct PooledBo {
+        uint32_t handle;
+        uint32_t flags;
+        uint64_t size;
+        uint64_t iova;
+        void* cpu;
+    };
+    std::mutex poolLock_;
+    std::vector<PooledBo> pool_;
+    uint64_t poolBytes_ = 0;
+    bool poolEnabled_ = false;
+    bool closing_ = false;
     void release(Bo& bo);
     std::unique_ptr<Transport> t_;
 };

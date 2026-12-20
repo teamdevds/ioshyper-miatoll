@@ -90,7 +90,7 @@ every_feature_said(void)
 	    b->imu.sign[1] == 1 && b->imu.sign[2] == -1, "the motion sensor's board data");
 	hakios_board_init();
 	for (unsigned bit = 0; b != NULL && bit < hakios_feature_count; bit++) {
-		if (b->features & (1u << bit)) {
+		if (b->features & (1ull << bit)) {
 			char name[64];
 
 			/* (as a word of its own: the name, then a space or the line's end) */
@@ -111,7 +111,7 @@ every_feature_said(void)
 static void
 features_cut_short(void)
 {
-	struct hakios_board all = { .features = 0xffffffffu };
+	struct hakios_board all = { .features = ~0ull };
 	char text[64];
 	size_t first = strlen(hakios_feature_names[0]);
 
@@ -196,7 +196,7 @@ emulator(void)
 	CHECK(adreno_profile_for_board() == NULL, "no GPU to start");
 	CHECK(hakios_board() != NULL && hakios_board()->backlight.type == HAKIOS_BACKLIGHT_SOFT, "the row of QEMU");
 	for (unsigned bit = 0; bit < 32; bit++) {
-		CHECK(hakios_board_has(1u << bit) == ((1u << bit) == HAKIOS_HAS_VIRTIO), "QEMU has its virtio devices and no "
+		CHECK(hakios_board_has(1ull << bit) == ((1ull << bit) == HAKIOS_HAS_VIRTIO), "QEMU has its virtio devices and no "
 		    "feature of a phone (bit %u)", bit);
 	}
 	CHECK(strcmp(get_string("features"), "virtio") == 0, "hw.board.features \"%s\"", get_string("features"));
@@ -210,7 +210,7 @@ unknown(void)
 	CHECK(hakios_board() == NULL, "no row");
 	CHECK(adreno_profile_for_board() == NULL, "no GPU to start");
 	for (unsigned bit = 0; bit < 32; bit++) {
-		CHECK(!hakios_board_has(1u << bit), "no feature (bit %u)", bit);
+		CHECK(!hakios_board_has(1ull << bit), "no feature (bit %u)", bit);
 	}
 	CHECK(strcmp(get_string("name"), "unknown") == 0, "hw.board.name %s", get_string("name"));
 	hakios_board_init();
@@ -232,8 +232,8 @@ table(void)
 		    "%s: cpufreq-epss without cpufreq { }", b->name);
 		CHECK(b->backlight.type != HAKIOS_BACKLIGHT_DCS || (b->backlight.bytes >= 1 && b->backlight.bytes <= 2),
 		    "%s: DCS bytes %u", b->name, b->backlight.bytes);
-		CHECK(!(b->features & HAKIOS_HAS_DISPLAY_SCAN) || (b->display.intf != 0 && b->clocks.dispcc != 0 &&
-		    !b->backlight.video_mode), "%s: display-scan without an interface, or on a video panel", b->name);
+		CHECK(!(b->features & HAKIOS_HAS_DISPLAY_SCAN) || (b->display.intf != 0 && b->clocks.dispcc != 0),
+		    "%s: display-scan without an interface (a video panel's readout is followed too)", b->name);
 		CHECK(!(b->features & HAKIOS_HAS_BUTTONS_PMIC) || (b->spmi.core != 0 && b->spmi.cnfg != 0 && b->spmi.observer != 0 &&
 		    b->buttons.pon != 0 && b->buttons.volume_up != 0), "%s: buttons-pmic without spmi { } or buttons { }", b->name);
 		CHECK(b->rtc.peripheral == 0 || b->spmi.core != 0, "%s: rtc { } without spmi { }", b->name);

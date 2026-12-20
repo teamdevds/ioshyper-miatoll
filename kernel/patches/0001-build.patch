@@ -79,10 +79,27 @@ diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
  kern_csr.o_INCFLAGS += -I$(SRCROOT)/osfmk
  kern_debug.o_INCFLAGS += -I$(SRCROOT)/osfmk
  
+diff --git a/bsd/conf/Makefile.template b/bsd/conf/Makefile.template
+--- a/bsd/conf/Makefile.template
++++ b/bsd/conf/Makefile.template
+@@ -644,5 +644,13 @@ do_build_all:: do_all
+ 
+ %RULES
+ 
++# HakiOS: HFS Plus built in (bsd/hfs, Apple's hfs-627.100.6), compiled as its kext was: against the kernel's KPI,
++# not its insides (no XNU/BSD/MACH_KERNEL_PRIVATE), kext-config.h first, its own headers beside it, and its warnings
++# its own (it is Apple's code as it was published, not this kernel's)
++HFS_OBJS = $(patsubst %.c,%.o,$(notdir $(wildcard $(SRCROOT)/bsd/hfs/*.c)))
++$(foreach o,$(HFS_OBJS),$(eval $(o)_CFLAGS_ADD += -UXNU_KERNEL_PRIVATE -UBSD_KERNEL_PRIVATE -UMACH_KERNEL_PRIVATE \
++	-include $(SRCROOT)/bsd/hfs/kext-config.h -I$(SRCROOT)/bsd/hfs -idirafter $(SDKROOT)/usr/include))
++$(foreach o,$(HFS_OBJS),$(eval $(o)_CWARNFLAGS_ADD += -w))
++
+ include $(MakeInc_rule)
+ include $(MakeInc_dir)
 diff --git a/bsd/conf/files b/bsd/conf/files
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -108,6 +108,79 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+@@ -108,6 +108,100 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
  bsd/dev/unix_startup.c			standard
  
  bsd/dev/monotonic.c         optional config_cpu_counters
@@ -93,11 +110,28 @@ diff --git a/bsd/conf/files b/bsd/conf/files
 +bsd/dev/board/goodix.c	standard
 +bsd/dev/board/bt_uart.c	standard
 +bsd/dev/board/bt_host.c	standard
++bsd/dev/board/bt_wcn6750.c	standard
++bsd/dev/board/hid.c	standard
++bsd/dev/board/loc.c	standard
++bsd/dev/board/ssc.c	standard
++bsd/dev/board/fastrpc.c	standard
 +bsd/dev/board/fts.c	standard
 +bsd/dev/board/synaptics.c	standard
 +bsd/dev/board/adreno_gen8.c	standard
 +bsd/dev/board/sm8850_dsp.c	standard
 +bsd/dev/board/ft5x06.c	standard
++bsd/dev/board/ftm5.c	standard
++bsd/dev/board/ft8756.c	standard
++bsd/dev/board/sm7150_rpmh.c	standard
++bsd/dev/board/sm7150_wlan_util.c	standard
++bsd/dev/board/sm7150_mpss.c	standard
++bsd/dev/board/sm7150_adsp.c	standard
++bsd/dev/board/sm7150_venus.c	standard
++bsd/dev/board/cs35l41.c	standard
++bsd/dev/board/rt5514.c	standard
++bsd/dev/board/pm6150_battery.c	standard
++bsd/dev/board/miatoll_battery.c	standard
++bsd/dev/board/haptic_aw8624.c	standard
 +bsd/dev/board/cputop.c	standard
 +bsd/dev/board/buttons.c	standard
 +bsd/dev/board/rtc.c	standard
@@ -112,11 +146,14 @@ diff --git a/bsd/conf/files b/bsd/conf/files
 +bsd/dev/board/ddr.c	standard
 +bsd/dev/board/bench.c	standard
 +bsd/dev/board/adreno.c	standard
++bsd/dev/board/adreno_a618.c	standard
 +bsd/dev/board/audio.c	standard
 +bsd/dev/board/virtio_sound.c	standard
 +bsd/dev/board/speaker.c	standard
++bsd/dev/board/speaker_tas2562.c	standard
 +bsd/dev/board/guard.c	standard
 +bsd/dev/board/haptic.c	standard
++bsd/dev/board/haptic_drv2624.c	standard
 +bsd/dev/board/haptic_cs40l26.c	standard
 +bsd/dev/board/imu.c	standard
 +bsd/dev/board/torch.c	standard
@@ -124,6 +161,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
 +bsd/dev/board/cs35l43.c	standard
 +bsd/dev/board/board.c	standard
 +bsd/dev/board/backlight.c	standard
++bsd/dev/board/cmdpanel.c	standard
 +bsd/dev/board/rear.c	standard
 +bsd/dev/board/thermal.c	standard
 +bsd/dev/board/camera.c	standard
@@ -162,7 +200,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  
  bsd/libkern/crc32.c			standard
  bsd/libkern/random.c			standard
-@@ -155,6 +228,14 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
+@@ -155,6 +249,57 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
  bsd/miscfs/mockfs/mockfs_fsnode.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vfsops.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vnops.c	optional mockfs
@@ -173,11 +211,54 @@ diff --git a/bsd/conf/files b/bsd/conf/files
 +bsd/miscfs/apfs/apfs_store.c		optional apfs
 +bsd/miscfs/apfs/apfs_vfsops.c		optional apfs
 +bsd/miscfs/apfs/apfs_vnops.c		optional apfs
++bsd/miscfs/apfs/apfs_node.c		optional apfs
++bsd/miscfs/apfs/apfs_w.c		optional apfs
++bsd/miscfs/apfs/apfs_bt.c		optional apfs
++bsd/miscfs/apfs/apfs_fsw.c		optional apfs
++bsd/miscfs/apfs/apfs_rw.c		optional apfs
 +bsd/miscfs/ramfs/ramfs.c			optional ramfs
++bsd/hfs/BTree.c		optional hfs
++bsd/hfs/BTreeAllocate.c		optional hfs
++bsd/hfs/BTreeMiscOps.c		optional hfs
++bsd/hfs/BTreeNodeOps.c		optional hfs
++bsd/hfs/BTreeNodeReserve.c		optional hfs
++bsd/hfs/BTreeScanner.c		optional hfs
++bsd/hfs/BTreeTreeOps.c		optional hfs
++bsd/hfs/BTreeWrapper.c		optional hfs
++bsd/hfs/CatalogUtilities.c		optional hfs
++bsd/hfs/FileExtentMapping.c		optional hfs
++bsd/hfs/FileIDsServices.c		optional hfs
++bsd/hfs/MacOSStubs.c		optional hfs
++bsd/hfs/UnicodeWrappers.c		optional hfs
++bsd/hfs/VolumeAllocation.c		optional hfs
++bsd/hfs/hfs_attrlist.c		optional hfs
++bsd/hfs/hfs_btreeio.c		optional hfs
++bsd/hfs/hfs_builtin.c		optional hfs
++bsd/hfs/hfs_catalog.c		optional hfs
++bsd/hfs/hfs_chash.c		optional hfs
++bsd/hfs/hfs_cnode.c		optional hfs
++bsd/hfs/hfs_cprotect.c		optional hfs
++bsd/hfs/hfs_endian.c		optional hfs
++bsd/hfs/hfs_extents.c		optional hfs
++bsd/hfs/hfs_fsinfo.c		optional hfs
++bsd/hfs/hfs_hotfiles.c		optional hfs
++bsd/hfs/hfs_journal.c		optional hfs
++bsd/hfs/hfs_link.c		optional hfs
++bsd/hfs/hfs_lookup.c		optional hfs
++bsd/hfs/hfs_notification.c		optional hfs
++bsd/hfs/hfs_quota.c		optional hfs
++bsd/hfs/hfs_readwrite.c		optional hfs
++bsd/hfs/hfs_resize.c		optional hfs
++bsd/hfs/hfs_search.c		optional hfs
++bsd/hfs/hfs_vfsops.c		optional hfs
++bsd/hfs/hfs_vfsutils.c		optional hfs
++bsd/hfs/hfs_vnops.c		optional hfs
++bsd/hfs/hfs_xattr.c		optional hfs
++bsd/hfs/rangelist.c		optional hfs
  
  bsd/miscfs/routefs/routefs_ops.c	optional routefs
  
-@@ -380,6 +461,7 @@ bsd/security/audit/audit_syscalls.c		standard
+@@ -380,6 +525,7 @@ bsd/security/audit/audit_syscalls.c		standard
  bsd/security/audit/audit_worker.c		optional config_audit
  
  bsd/pthread/pthread_shims.c		standard
@@ -185,7 +266,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  bsd/pthread/pthread_priority.c		standard
  bsd/pthread/pthread_workqueue.c		standard
  
-@@ -403,6 +485,7 @@ bsd/kern/kern_debug.c			standard
+@@ -403,6 +549,7 @@ bsd/kern/kern_debug.c			standard
  bsd/kern/kern_symfile.c			standard
  bsd/kern/kern_descrip.c			standard
  bsd/kern/kern_guarded.c			standard
@@ -196,12 +277,13 @@ diff --git a/bsd/conf/files b/bsd/conf/files
 diff --git a/config/MASTER b/config/MASTER
 --- a/config/MASTER
 +++ b/config/MASTER
-@@ -112,6 +112,8 @@ options		CONFIG_WORKLOOP_DEBUG	# <config_workloop_debug>
+@@ -112,6 +112,9 @@ options		CONFIG_WORKLOOP_DEBUG	# <config_workloop_debug>
  #	4.4 filesystems
  #
  options		MOCKFS		# Boot from an executable	# <mockfs>
 +options		APFS		# Apple File System, read only	# <apfs>
 +options		RAMFS		# Read-write filesystem in memory	# <ramfs>
++options		HFS		# HFS Plus, read-write: the data volume on the flash	# <hfs>
  options		FIFO		# fifo support			# <fifo>
  options		FDESC		# fdesc_fs support		# <fdesc>
  options		DEVFS		# devfs support			# <devfs>
@@ -220,7 +302,7 @@ diff --git a/iokit/IOKit/IOCircularDataQueueImplementation.h b/iokit/IOKit/IOCir
 diff --git a/iokit/conf/files b/iokit/conf/files
 --- a/iokit/conf/files
 +++ b/iokit/conf/files
-@@ -80,6 +80,16 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
+@@ -80,6 +80,21 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
  iokit/Kernel/IOGuardPageMemoryDescriptor.cpp		optional iokitcpp
  
  iokit/Kernel/IOPlatformExpert.cpp			optional iokitcpp
@@ -228,16 +310,21 @@ diff --git a/iokit/conf/files b/iokit/conf/files
 +iokit/Kernel/MiniIOSurface.cpp			optional iokitcpp
 +iokit/Kernel/MiniIOMobileFramebuffer.cpp		optional iokitcpp
 +iokit/Kernel/BoardGPU.cpp				optional iokitcpp
++iokit/Kernel/BoardVideo.cpp			optional iokitcpp
 +iokit/Kernel/BoardWLAN.cpp			optional iokitcpp
 +iokit/Kernel/BoardBattery.cpp			optional iokitcpp
 +iokit/Kernel/BoardHaptics.cpp			optional iokitcpp
 +iokit/Kernel/BoardBluetooth.cpp		optional iokitcpp
++iokit/Kernel/BoardLightSensor.cpp		optional iokitcpp
++iokit/Kernel/BoardMedia.cpp			optional iokitcpp
++iokit/Kernel/MiniFairPlay.cpp				optional iokitcpp
++iokit/Kernel/MiniIOHIDResource.cpp			optional iokitcpp
 +iokit/Kernel/MiniAppleKeyStore.cpp			optional iokitcpp
 +iokit/Kernel/MiniIONetworkStack.cpp			optional iokitcpp
  iokit/Kernel/IOPlatformIO.cpp				optional iokitcpp
  
  iokit/Kernel/IOCPU.cpp					optional iokitcpp
-@@ -111,8 +121,10 @@ iokit/Tests/TestServices/TestIODeviceMemoryRosetta.cpp optional iokitcpp
+@@ -111,8 +126,10 @@ iokit/Tests/TestServices/TestIODeviceMemoryRosetta.cpp optional iokitcpp
  iokit/Tests/TestServices/TestIOUserClient2022Entitlements.cpp optional iokitcpp
  iokit/Tests/TestServices/TestIOServiceUserNotification.cpp optional iokitcpp
  iokit/Tests/TestServices/TestIODataQueues.cpp optional iokitcpp
@@ -436,7 +523,7 @@ diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
  osfmk/arm64/bcopy.s standard
  osfmk/arm64/bzero.s standard
  osfmk/arm/caches.c		standard
-@@ -123,6 +123,15 @@ osfmk/arm64/corecrypto/sha256_compress_arm64.s	standard
+@@ -123,6 +123,16 @@ osfmk/arm64/corecrypto/sha256_compress_arm64.s	standard
  osfmk/arm64/x86_64_compat.c	standard
  
  osfmk/arm/counter.c	standard
@@ -448,6 +535,7 @@ diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
 +osfmk/arm64/psci_smp.c	optional nos_arm_asm
 +osfmk/arm64/a64emu.c	standard
 +osfmk/arm64/prof.c	standard
++osfmk/arm64/vm_bsd.c	standard
 +osfmk/arm64/cpu_idle.c	standard
  
  # ECC Support

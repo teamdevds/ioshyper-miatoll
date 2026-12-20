@@ -34,9 +34,9 @@
  * recent part (a ring); room is left for what is appended on the way out (the kernel message
  * buffer, a panic's text). loader_log_linearize() puts the pieces in order before returning.
  */
-#define LOADER_LOG_SIZE (1536 * 1024)
+#define LOADER_LOG_SIZE (4608 * 1024)   /* (was 1536 K, ring 1 M: one round of touch_synth_suite with touch_lat; 2026-12-08) */
 #define LOADER_LOG_HEAD (256 * 1024)
-#define LOADER_LOG_RING (1024 * 1024)
+#define LOADER_LOG_RING (4096 * 1024)
 
 #if defined(GENERIC_GIC_V3_IRQ)
 extern void gic_v3_irq_quiesce(void);
@@ -62,7 +62,9 @@ extern void hakios_goodix_quiesce(void);
 extern void hakios_fts_quiesce(void);
 extern void hakios_ft5x06_quiesce(void);
 extern void hakios_torch_quiesce(void);
+extern void hakios_bt_wcn6750_quiesce(void);
 extern void hakios_backlight_quiesce(void);
+extern void hakios_display_quiesce(void);   /* iokit/Kernel/MiniIOMobileFramebuffer.cpp: flipping undone */
 extern void hakios_thermal_quiesce(void);
 extern void hakios_scmi_perf_quiesce(void);
 extern void hakios_camera_quiesce(void);
@@ -399,6 +401,16 @@ struct loader_live {
 	uint64_t magic2;                /* "XNULIVE2": what follows is there (a loader may meet an older kernel) */
 	const uint64_t *sound;          /* loader_sound: the same for a recording of the sound */
 	volatile uint64_t crumb;        /* the last loader_checkpoint(n) passed, for a watching loader */
+	uint64_t magic3;                /* "XNULIVE3": what follows is there */
+	/* the physical address of the frame the panel shows, when the display driver shows frames by address (flipping,
+	 * iokit/Kernel/MiniIOMobileFramebuffer.cpp); 0: the firmware's framebuffer, as the loader knows it. "oem screenshot" */
+	volatile uint64_t screen;
+	uint64_t magic4;                /* "XNULIVE4": what follows is there */
+	/* ...and the frame's own geometry when it is not of the panel's: width | height << 16 | bytes per row << 32 (a surface
+	 * of the window server's, which the pipe stretches to the panel: scanout); 0: the panel's. SCREEN_SEQ is odd while the
+	 * two change, so that the loader never takes one frame's address with another's geometry */
+	volatile uint64_t screen_seq;
+	volatile uint64_t screen_geometry;
 };
 
 /*
@@ -414,7 +426,27 @@ struct loader_live loader_live = {
 	.log_wrapped = &loader_log_wrapped, .log_head = LOADER_LOG_HEAD, .log_ring = LOADER_LOG_RING,
 	.recording = loader_recording,
 	.magic2 = 0x324556494c554e58ULL, .sound = loader_sound,
+	.magic3 = 0x334556494c554e58ULL,
+	.magic4 = 0x344556494c554e58ULL,
 };
+
+void loader_screen_shown(uint64_t phys);
+void loader_screen_shown_frame(uint64_t phys, uint32_t width, uint32_t height, uint32_t stride);
+void
+loader_screen_shown_frame(uint64_t phys, uint32_t width, uint32_t height, uint32_t stride)
+{
+	loader_live.screen_seq++;
+	__builtin_arm_dmb(0xb);         /* (ish: the loader reads from core 0) */
+	loader_live.screen_geometry = (uint64_t)(width & 0xffff) | (uint64_t)(height & 0xffff) << 16 | (uint64_t)stride << 32;
+	loader_live.screen = phys;
+	__builtin_arm_dmb(0xb);
+	loader_live.screen_seq++;
+}
+void
+loader_screen_shown(uint64_t phys)
+{
+	loader_screen_shown_frame(phys, 0, 0, 0);
+}
 
 /* Valid from the first instruction of C code: does not depend on gVirtBase/gPhysBase being set up. */
 static inline uint64_t
@@ -598,6 +630,7 @@ loader_return(void)
 	hakios_ufs_quiesce();          /* this kernel's requests to the storage done, UEFI's list as it was, for the log */
 	hakios_adreno_quiesce();       /* the GPU block, if it was started, has tables in memory that is about to be reused */
 	hakios_wifi_quiesce();         /* the Wi-Fi DSP, if it still runs (a panic), is not left to itself */
+	hakios_bt_wcn6750_quiesce();   /* the WCN6750 (board/bt_wcn6750.c) held in reset, its UART stopped */
 	hakios_adsp_quiesce();         /* nor the audio DSP */
 	hakios_mpss_quiesce();         /* nor the modem */
 	hakios_ddr_quiesce();          /* and the vote for the memory's bandwidth taken away */
@@ -609,6 +642,7 @@ loader_return(void)
 	hakios_ft5x06_quiesce();       /* ... and the one on I2C, its bus's pins given back as they were found */
 	hakios_torch_quiesce();        /* the flashlight off, if it was lit */
 	hakios_backlight_quiesce();     /* the panel's light back where the loader expects it */
+	hakios_display_quiesce();       /* the panel back on the firmware's framebuffer, the frame on it copied there (flipping) */
 	hakios_thermal_quiesce();       /* the processors' groups back at the rows they were found at */
 	hakios_scmi_perf_quiesce();     /* ... and, where the firmware sets them (SCMI), at the levels they were found at */
 	hakios_camera_quiesce();       /* the camera powered down, if it was powered up */
@@ -805,20 +839,101 @@ loader_return_timer_init(void)
 STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, loader_return_timer_init);
 
 /*
+ * stacks_every=N: the processes of stacks= (default backboardd SpringBoard) every N seconds, from N on,
+ * for a stall that comes at a time nobody can pick -- configd's ~64 s silence after a Wi-Fi join
+ * (stacks="configd wifid" stacks_every=10): the threads' user stacks while it lasts.
+ */
+static thread_call_t stacks_every_call;
+static uint32_t stacks_every;
+
+static void
+stacks_every_fire(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	uint64_t deadline;
+
+	hk_stack_snapshot();
+	clock_interval_to_deadline(stacks_every, NSEC_PER_SEC, &deadline);
+	thread_call_enter_delayed(stacks_every_call, deadline);
+}
+
+__startup_func
+static void
+stacks_every_init(void)
+{
+	uint64_t deadline;
+
+	if (!PE_parse_boot_argn("stacks_every", &stacks_every, sizeof(stacks_every)) || stacks_every == 0) {
+		return;
+	}
+	if (stacks_every < 2) {
+		stacks_every = 2;
+	}
+	stacks_every_call = thread_call_allocate(stacks_every_fire, NULL);
+	clock_interval_to_deadline(stacks_every, NSEC_PER_SEC, &deadline);
+	thread_call_enter_delayed(stacks_every_call, deadline);
+}
+STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, stacks_every_init);
+
+/*
  * A loader that watches from another core also listens to the host, and passes on a request to
  * end the run ("bench stop") by setting loader_live.stop. Look once a second.
  */
+extern int sync_internal(void);         /* bsd/vfs/vfs_syscalls.c */
 static thread_call_t loader_stop_call;
+
+/*
+ * The kernel's own end of the run (boot-arg var_broken_stop, default 1): the data volume stopped taking writes
+ * (apfs_rw: a commit failed -- the flash keeps the last good one), and iOS waits on it with the screen hung (run
+ * 2026-12-12 00:38). Ended as the host's "oem stop" ends it, at the next look; first-boot.sh sees the kernel back and
+ * restarts the phone into Android.
+ */
+static uint32_t var_broken_stop = 1;
+static volatile bool loader_self_stop;
+static const char *loader_self_stop_why;
+
+void hakios_run_self_stop(const char *why);
+void
+hakios_run_self_stop(const char *why)
+{
+	if (var_broken_stop && !loader_self_stop) {
+		loader_self_stop_why = why;
+		loader_self_stop = true;
+	}
+}
 
 static void
 loader_stop_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 {
 	uint64_t deadline;
 
-	if (loader_live.stop) {
+	if (loader_live.stop || loader_self_stop) {
 		static const char banner[] = "\n--- the host asked for the end of the run: back to the loader ---\n";
-		for (const char *c = banner; *c; c++) {
+		static const char self[] = "\n--- THE KERNEL ENDS THE RUN ITSELF (a safe stop): ";
+		const char *c;
+
+		for (c = loader_live.stop ? banner : self; *c; c++) {
 			loader_log_putc(*c);
+		}
+		if (!loader_live.stop) {
+			for (c = loader_self_stop_why ? loader_self_stop_why : "?"; *c; c++) {
+				loader_log_putc(*c);
+			}
+			for (c = " ---\n"; *c; c++) {
+				loader_log_putc(*c);
+			}
+		}
+		/*
+		 * The volumes' writes to the flash first: a reset after this run otherwise lost what had not reached the
+		 * disk yet -- a 234 MB application copied in over SSH minutes before, and every answer to a system prompt
+		 * (Wallet asked again after each run) on the Pixel 4a's HFS /private/var. XNU's in-kernel sync, bounded.
+		 */
+		{
+			static const char syncing[] = "--- the volumes synced first ---\n";
+
+			(void)sync_internal();
+			for (const char *c = syncing; *c; c++) {
+				loader_log_putc(*c);
+			}
 		}
 		hakios_var_save_on_return();
 		hakios_adreno_stop();
@@ -835,6 +950,7 @@ __startup_func
 static void
 loader_stop_poll_init(void)
 {
+	PE_parse_boot_argn("var_broken_stop", &var_broken_stop, sizeof(var_broken_stop));
 	loader_stop_call = thread_call_allocate(loader_stop_poll, NULL);
 	loader_stop_poll(NULL, NULL);
 }
@@ -1314,6 +1430,12 @@ hk_stack_snapshot_depth(unsigned depth)
 		return;
 	}
 	PE_parse_boot_arg_str("stacks", wanted, sizeof(wanted));
+	/* (a boot-arg ends at a space: stacks=configd,wifid names two) */
+	for (char *c = wanted; *c; c++) {
+		if (*c == ',') {
+			*c = ' ';
+		}
+	}
 	lck_mtx_lock(&tasks_threads_lock);
 	queue_iterate(&tasks, task, task_t, tasks) {
 		void *p = get_bsdtask_info(task);

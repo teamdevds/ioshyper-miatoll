@@ -64,6 +64,8 @@ sapd_sign(NSData *data)
 
 	request.HTTPMethod = @"POST";
 	request.HTTPBody = data;
+	/* (sapd's first setup can take over a minute while iOS starts -- the x86 emulation is CPU bound: wait for it) */
+	request.timeoutInterval = 90;
 	[request setValue:@"application/octet-stream" forHTTPHeaderField:@"Content-Type"];
 	[[[NSURLSession sharedSession] dataTaskWithRequest:request
 	    completionHandler:^(NSData *body, NSURLResponse *response, NSError *error) {
@@ -74,7 +76,7 @@ sapd_sign(NSData *data)
 		    }
 		    dispatch_semaphore_signal(done);
 	    }] resume];
-	dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
+	dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 95 * NSEC_PER_SEC));
 	return signature;
 }
 
@@ -165,6 +167,9 @@ new_sig_sync(id self, SEL _cmd, id data, NSInteger type, id bag, NSError **error
  * signature -- so replacing it outright is what finally bypasses the whole FairPlay SAP session. We hand the
  * bytes to the local sapd and return its signature; the FairPlay path is never taken.
  */
+static bool is_bare(id self);
+static NSError *bare_error(void);
+
 static id (*old_fp_signData)(id, SEL, id, NSError **);
 
 static id
@@ -180,6 +185,14 @@ new_fp_signData(id self, SEL _cmd, id data, NSError **error)
 		}
 		return signature;
 	}
+	if (is_bare(self)) {
+		say("hakios: mescal: AMSMescalFairPlay signData %lu bytes -> sapd gave nothing; a bare signer: an error, not FairPlay\n",
+		    (unsigned long)[data length]);
+		if (error != NULL) {
+			*error = bare_error();
+		}
+		return nil;
+	}
 	say("hakios: mescal: AMSMescalFairPlay signData %lu bytes -> sapd gave nothing, falling back to FairPlay\n",
 	    (unsigned long)[data length]);
 	return old_fp_signData(self, _cmd, data, error);
@@ -192,10 +205,38 @@ new_fp_signData(id self, SEL _cmd, id data, NSError **error)
  * object anyway (a fresh bare instance when the real one fails) and say it isComplete, so AMS goes on to call
  * signData, which we send to sapd. The FairPlay SAP crypto is never needed on the device.
  */
-static id (*old_fp_initType)(id, SEL, intptr_t, id, NSError **);
+/* a bare signer (never through FairPlay's init): Apple's own methods must never run on it -- its ivars are empty */
+static char bare_key;
+
+static bool
+is_bare(id self)
+{
+	return self != nil && objc_getAssociatedObject(self, &bare_key) != nil;
+}
+
+static NSError *
+bare_error(void)
+{
+	return [NSError errorWithDomain:@"AMSErrorDomain" code:-42605
+	    userInfo:@{ NSLocalizedDescriptionKey: @"sapd gave no signature, and this device has no FairPlay to fall back on" }];
+}
+
+/*
+ * An init: it takes over self (consumed) and hands back an object the caller owns (retained), and both must be said,
+ * or ARC treats this C function as an ordinary one -- the bare signer came back unowned, was freed while AMS held it,
+ * and AMS's next -exchangeData:error: went to whatever took its memory (-[OS_os_log exchangeData:error:]: unrecognized
+ * selector; WeatherWidget aborted, run 215716, whenever sapd did not answer).
+ * (merge 12-16: "type" an intptr_t, as theirs has it -- an integer, not an object to retain; see signaturePromiseFromData)
+ */
+typedef id (*fp_init_fn)(__attribute__((ns_consumed)) id, SEL, intptr_t, id, NSError **) __attribute__((ns_returns_retained));
+static fp_init_fn old_fp_initType;
 
 static id
-new_fp_initType(id self, SEL _cmd, intptr_t type, id logKey, NSError **error)
+new_fp_initType(__attribute__((ns_consumed)) id self, SEL _cmd, intptr_t type, id logKey, NSError **error)
+    __attribute__((ns_returns_retained));
+
+static id
+new_fp_initType(__attribute__((ns_consumed)) id self, SEL _cmd, intptr_t type, id logKey, NSError **error)
 {
 	NSError *e = nil;
 	id result = old_fp_initType(self, _cmd, type, logKey, &e);
@@ -211,7 +252,14 @@ new_fp_initType(id self, SEL _cmd, intptr_t type, id logKey, NSError **error)
 		*error = nil;
 	}
 	say("hakios: mescal: AMSMescalFairPlay initWithMescalType failed (SAPInit); a bare signer stands in for sapd\n");
-	return class_createInstance(objc_getClass("AMSMescalFairPlay"), 0);
+	{
+		id bare = class_createInstance(objc_getClass("AMSMescalFairPlay"), 0);
+
+		if (bare != nil) {
+			objc_setAssociatedObject(bare, &bare_key, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+		}
+		return bare;
+	}
 }
 
 static char (*old_fp_isComplete)(id, SEL);
@@ -259,8 +307,14 @@ static id (*old_fp_exchange)(id, SEL, id, NSError **);
 static id
 new_fp_exchange(id self, SEL _cmd, id data, NSError **error)
 {
-	say("hakios: mescal: AMSMescalFairPlay exchangeData called (%lu bytes) -- SAP handshake step\n",
-	    (unsigned long)[data length]);
+	say("hakios: mescal: AMSMescalFairPlay exchangeData called (%lu bytes) -- SAP handshake step%s\n",
+	    (unsigned long)[data length], is_bare(self) ? " (a bare signer: refused)" : "");
+	if (is_bare(self)) {
+		if (error != NULL) {
+			*error = bare_error();
+		}
+		return nil;
+	}
 	return old_fp_exchange(self, _cmd, data, error);
 }
 
@@ -448,7 +502,7 @@ hakios_mescal_init(void)
 			Method cm2 = class_getInstanceMethod(fp, sel_registerName("isComplete"));
 
 			if (im != NULL) {
-				old_fp_initType = (id (*)(id, SEL, intptr_t, id, NSError **))method_getImplementation(im);
+				old_fp_initType = (fp_init_fn)method_getImplementation(im);
 				method_setImplementation(im, (IMP)new_fp_initType);
 				say("hakios: mescal: -[AMSMescalFairPlay initWithMescalType:logKey:error:] survives SAPInit failure\n");
 			}

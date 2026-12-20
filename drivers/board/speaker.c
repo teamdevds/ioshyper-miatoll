@@ -82,6 +82,18 @@
 #include "board.h"
 #include "log.h"
 
+/*
+ * miatoll's speaker is one TI TAS2562 on the tertiary MI2S interface, not two Awinic amplifiers: on that board
+ * (by its name) every call of the speaker's API below is handed to board/speaker_tas2562.c.
+ */
+extern bool hakios_tas2562_here(void);
+extern bool hakios_tas2562_prepare(void);
+extern bool hakios_tas2562_start(void);
+extern bool hakios_tas2562_volume(uint32_t below, uint32_t step_ms);
+extern bool hakios_tas2562_healthy(void);
+extern void hakios_tas2562_stop(void);
+extern void hakios_tas2562_quiesce(void);
+
 static vm_offset_t tlmm, gcc, cmd_db;
 static uint32_t probe_level;
 static bool leaving;                    /* on a panic's way out: nothing sleeps, nothing is said but to the loader */
@@ -689,6 +701,9 @@ faulty(struct amplifier *a, uint16_t *status)
 bool
 hakios_speaker_prepare(const uint8_t *acf, uint64_t size)
 {
+	if (hakios_tas2562_here()) {
+		return hakios_tas2562_prepare();        /* (miatoll's TAS2562 takes no configuration file) */
+	}
 	if (!hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261) || hakios_board()->pins.tlmm == 0) {
 		say("speaker: not on this board: its board.dts lists no \"speaker-aw88261\", or its SoC file has no pins { }\n");
 		return false;
@@ -787,6 +802,9 @@ hakios_speaker_prepare(const uint8_t *acf, uint64_t size)
 bool
 hakios_speaker_start(void)
 {
+	if (hakios_tas2562_here()) {
+		return hakios_tas2562_start();
+	}
 	/*
 	 * Both prepared, before either is started. A preparing that stopped at the second (another chip there, its fuses
 	 * not read) leaves the first prepared and not broken: asked to start, the first would be powered up and unmuted,
@@ -869,6 +887,9 @@ hakios_speaker_volume(uint32_t below, uint32_t step_ms)
 {
 	uint16_t status;
 
+	if (hakios_tas2562_here()) {
+		return hakios_tas2562_volume(below, step_ms);
+	}
 	for (unsigned i = 0; i < 2; i++) {
 		struct amplifier *a = &amplifiers[i];
 		uint32_t target = below > VOLUME_LOWEST ? VOLUME_LOWEST : a->volume_at + below;
@@ -922,6 +943,9 @@ hakios_speaker_volume(uint32_t below, uint32_t step_ms)
 bool
 hakios_speaker_healthy(void)
 {
+	if (hakios_tas2562_here()) {
+		return hakios_tas2562_healthy();
+	}
 	for (unsigned i = 0; i < 2; i++) {
 		struct amplifier *a = &amplifiers[i];
 		uint16_t status;
@@ -968,6 +992,9 @@ hakios_speaker_monitor(bool tell)
 {
 	uint32_t wanted = 0;
 
+	if (hakios_tas2562_here()) {
+		return 0;                               /* (the TAS2562's sense is off: nothing to hold back for) */
+	}
 	for (unsigned i = 0; i < 2; i++) {
 		struct amplifier *a = &amplifiers[i];
 		uint16_t vbat = 0, temp = 0, pvdd = 0, isn = 0, vsn = 0;
@@ -1012,6 +1039,10 @@ hakios_speaker_monitor(bool tell)
 void
 hakios_speaker_stop(void)
 {
+	if (hakios_tas2562_here()) {
+		hakios_tas2562_stop();
+		return;
+	}
 	if (broken) {
 		power_down_again();     /* (already powered down, but for one that was not read back so) */
 		return;
@@ -1051,6 +1082,10 @@ hakios_speaker_quiesce(void)
 	bool any = false, interrupted;
 	struct i2c_gpio as_found;
 
+	if (hakios_tas2562_here()) {
+		hakios_tas2562_quiesce();
+		return;
+	}
 	for (unsigned i = 0; i < 2; i++) {
 		any |= amplifiers[i].started || amplifiers[i].down_pending;
 	}

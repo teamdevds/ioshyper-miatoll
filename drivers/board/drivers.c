@@ -26,6 +26,11 @@
 #include "log.h"
 
 extern void hakios_bt_uart_init(void);
+extern void hakios_ftm5_init(void);                /* bsd/dev/board/ftm5.c */
+extern void hakios_ft8756_init(void);              /* bsd/dev/board/ft8756.c */
+extern void hakios_pm6150_battery_init(void);     /* bsd/dev/board/pm6150_battery.c */
+extern void hakios_miatoll_battery_init(void);    /* bsd/dev/board/miatoll_battery.c */
+extern void hakios_bt_wcn6750_init(void);
 extern void hakios_scmi_perf_init(void);
 extern void hakios_prof_start(void);            /* osfmk/arm64/prof.c */
 extern void hakios_rear_init(void);             /* bsd/dev/board/rear.c */
@@ -61,6 +66,18 @@ touch_controller_init(void)
 		} else {
 			hakios_say("touch: this board's FocalTech FT5x06-family touch screen has no driver in this kernel (CONFIG_TOUCH_FT5X06)\n");
 		}
+	} else if (hakios_board_has(HAKIOS_HAS_TOUCH_FTM5)) {
+		if (CONFIG_TOUCH_FTM5) {
+			hakios_ftm5_init();
+		} else {
+			hakios_say("touch: this board's ST FTM5 touch screen has no driver in this kernel (CONFIG_TOUCH_FTM5)\n");
+		}
+	} else if (hakios_board_has(HAKIOS_HAS_TOUCH_FT8756)) {
+		if (CONFIG_TOUCH_FT8756) {
+			hakios_ft8756_init();
+		} else {
+			hakios_say("touch: this board's FocalTech FT8756 has no driver in this kernel (CONFIG_TOUCH_FT8756)\n");
+		}
 	} else if (hakios_board_has(HAKIOS_HAS_TOUCH_GOODIX)) {
 		if (CONFIG_TOUCH_GOODIX) {
 			hakios_goodix_init();
@@ -82,6 +99,9 @@ hakios_drivers_init(void)
 	}
 	/* what everything else reads */
 	hakios_input_init();           /* /dev/hakios-touch: the queue every source of touches and keys feeds */
+	if (CONFIG_IOKIT_HID_RESOURCE) {
+		hakios_hid_init();     /* /dev/hakios-hid: the HID devices programs make (board/hid.c, MiniIOHIDResource.cpp) */
+	}
 	hakios_board_init();            /* which board this is and what it has, in the log (board/board.c) */
 
 	/* the processor */
@@ -111,6 +131,12 @@ hakios_drivers_init(void)
 	}
 	if (CONFIG_BATTERY_FROM_LOADER) {
 		hakios_battery_init();  /* boot-arg battery=1: the charger's state, from the loader */
+	}
+	if (CONFIG_BATTERY_PM6150 && hakios_board_has(HAKIOS_HAS_BATTERY_PM6150)) {
+		hakios_pm6150_battery_init();  /* boot-arg pm6150_battery=1: the battery off a PM6150's BMS */
+	}
+	if (CONFIG_BATTERY_MIATOLL && hakios_board_has(HAKIOS_HAS_BATTERY_MIATOLL)) {
+		hakios_miatoll_battery_init();  /* boot-arg qg=1: miatoll's battery off the PM6150's fuel gauge */
 	}
 	if (CONFIG_QCOM_UFS) {
 		hakios_ufs_init();  /* the phone's storage, read only */
@@ -179,6 +205,9 @@ hakios_drivers_init(void)
 	}
 	if (CONFIG_BT_WCN_UART) {
 		hakios_bt_uart_init();  /* boot-arg bt=1: Bluetooth UART identification, after RPMh/SPMI users */
+	}
+	if (CONFIG_BT_WCN6750) {
+		hakios_bt_wcn6750_init();  /* boot-arg bt=N: a WCN6750 wired as redwood's, for bluetoothd */
 	}
 
 	/* storage that is not the phone's own */

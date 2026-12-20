@@ -23,7 +23,9 @@ ext_venv "$EXT/mesa-venv"
 # the core is always built again: its compiled-stage cache key (Makefile: IOS_CACHE_BUILD) is a hash of the Mesa archives,
 # passed as a define, and make does not rebuild compiler.o when only those archives changed
 rm -rf "$M/out/ios"
-make -s -C "$M" ios MESA=1 IOS_ARCH=$IOS_ARCH XNUDEPS="$XNUDEPS" -j"$(nproc)"
+# (miatoll port: HAKIOS_METAL_CHIP=618, as our metal.sh: the plug-in with the Adreno 618's tables -- without it the
+# A635's, which refuse this GPU: "the GPU's chip ID is 0x6010800 ... another's would hang it")
+make -s -C "$M" ios MESA=1 CHIP="${HAKIOS_METAL_CHIP:-}" IOS_ARCH=$IOS_ARCH XNUDEPS="$XNUDEPS" -j"$(nproc)"
 MESA_LIBS=$(make -s -C "$M" -f /dev/stdin IOS_ARCH=$IOS_ARCH XNUDEPS="$XNUDEPS" print <<'MK'
 include tools/compiler.mk
 print:
