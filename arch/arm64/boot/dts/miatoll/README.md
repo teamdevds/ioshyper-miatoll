@@ -25,6 +25,5 @@ measured on the phone. The comment beside each value in `board.dts` and `soc.dts
 ## What a boot needs besides these files
 
 Mu-Silicium's UEFI for the phone, and firmware taken from your own phone: touch, audio, vibration, Wi-Fi and
-Bluetooth. None of it is in this repository. The recovery image is made with
-[tools/miatoll](../../../../../tools/miatoll/README.md). The scripts around these steps are not published, so this
-package and the repository alone do not yet reproduce the whole boot.
+Bluetooth. None of it is in this repository. [tools/miatoll](../../../../../tools/miatoll/README.md) says how the images are
+made and started. There is no script for making the partition or for the firmware container Wi-Fi needs.

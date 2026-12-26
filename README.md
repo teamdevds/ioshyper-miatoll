@@ -12,9 +12,9 @@ particular to the Note 9S was changed. [Credits](#credits) are below.
 your own computer, from Apple's IPSW and from files copied off your own phone.
 
 > **This is not ready to install.** It is one developer's port, tested on one phone. It needs an unlocked boot loader
-> and a new partition, and making that partition **erases Android's data**. The scripts that start and install it are not
-> published yet, so what is here is the source, to read, build and take from. You can lose your data or your phone's
-> system: anything you do with it is at your own risk.
+> and a new partition, and making that partition **erases Android's data**. The scripts that build the images and start iOS
+> are here; the step that makes the partition and writes iOS to it is not, because a wrong number there can leave a phone
+> that does not start. You can lose your data or your phone's system: anything you do with it is at your own risk.
 
 ## What works
 
@@ -82,7 +82,7 @@ The code is in [components/metal/plugin](components/metal/plugin/README.md), its
 | Directory | What |
 | --- | --- |
 | `arch/arm64/boot/dts/miatoll/` | This phone's board files: [what they hold and what to change](arch/arm64/boot/dts/miatoll/README.md) |
-| `tools/miatoll/` | [Making the recovery image](tools/miatoll/README.md) that starts iOS without a computer |
+| `tools/miatoll/` | [Building the images and starting iOS](tools/miatoll/README.md), from a computer or from the recovery partition |
 | `arch/arm64/` | The machine: `boot/` (the loader), `boot/dts/` (the boards), `kernel/`, `include/`, `configs/` |
 | `drivers/` | The drivers (`board/`) and the IOKit stand-ins (`iokit/`) |
 | `fs/` | Our APFS, read and written, and the file system in memory |
@@ -104,6 +104,9 @@ firmware.
 1. The kernel: `kernel/build.sh`.
 2. The loader: `arch/arm64/boot/build.sh`.
 3. The system image: `darwin/userland/inj26.sh`, then `darwin/userland/root26-darwin.sh`.
+
+For this phone, `tools/miatoll/build-image.sh` does the third step with its settings, and
+[tools/miatoll](tools/miatoll/README.md) goes on from there to starting it.
 
 [building.md](Documentation/building.md) says what each one needs, [boot-args.md](Documentation/boot-args.md) what the boot
 arguments do, and [porting.md](Documentation/porting.md) how to begin with another phone.
