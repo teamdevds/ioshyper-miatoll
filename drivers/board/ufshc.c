@@ -1194,6 +1194,90 @@ ufshc_write(uint8_t lun, uint64_t offset, const uint8_t *src, uint64_t len)
 	return error;
 }
 
+/*
+ * The same for blocks from here and there (a commit's): one command for each run of neighbours, up to ufs_wdepth of
+ * them (default 8) in flight, so that reads always find slots free. Back when every one rung is done.
+ */
+int
+ufshc_write_many(uint8_t lun, uint64_t base, const uint64_t (*v)[2], uint32_t n)
+{
+	static TUNABLE(uint32_t, depth, "ufs_wdepth", 8);
+	const uint32_t most = MIN(MAX(depth, 1), SLOTS - 8), per = hc_slot_buffer / BLOCK;
+	struct hc_slot *q[SLOTS];
+	uint32_t qlba[SLOTS], qblocks[SLOTS];
+	uint32_t head = 0, tail = 0, i = 0;
+	uint64_t started = mach_absolute_time();
+	int error = 0;
+
+	if (!ufshc_can_write()) {
+		return ENXIO;
+	}
+	while ((i < n && error == 0) || head != tail) {
+		while (i < n && error == 0 && tail - head < most) {
+			const uint64_t first = base + v[i][0];
+			struct hc_slot *s = hc_take(head == tail);
+			uint32_t blocks = 0;
+			struct hc_cmd c;
+			int e;
+
+			if (s == NULL) {
+				if (head == tail) {
+					error = ENXIO;
+				}
+				break;
+			}
+			if (first > 0xffffffffULL - per) {
+				hc_give(s);
+				error = EINVAL;
+				break;
+			}
+			do {
+				memcpy((uint8_t *)s->data + (size_t)blocks * BLOCK, (const void *)(uintptr_t)v[i + blocks][1], BLOCK);
+				blocks++;
+			} while (blocks < per && i + blocks < n && v[i + blocks][0] == v[i][0] + blocks);
+			FlushPoC_DcacheRegion((vm_offset_t)s->data, (size_t)blocks * BLOCK);
+			hc_make_write(&c, lun, (uint8_t)s->number, (uint32_t)first, blocks);
+			e = hc_place(s, &c, blocks * BLOCK);
+			if (e == 0) {
+				e = hc_ring(s);
+			}
+			if (e != 0) {
+				hc_give(s);
+				error = e;
+				break;
+			}
+			q[tail % SLOTS] = s;
+			qlba[tail % SLOTS] = (uint32_t)first;
+			qblocks[tail % SLOTS] = blocks;
+			tail++;
+			i += blocks;
+		}
+		if (head != tail) {
+			char what[56];
+			int r;
+
+			snprintf(what, sizeof(what), "a write of LUN %u, blocks %u..%u", lun, qlba[head % SLOTS],
+			    qlba[head % SLOTS] + qblocks[head % SLOTS] - 1);
+			r = hc_complete_spin(q[head % SLOTS], what, false, 200);
+			if (r == 0) {
+				os_atomic_inc(&hc_writes, relaxed);
+				os_atomic_add(&hc_write_bytes, (uint64_t)qblocks[head % SLOTS] * BLOCK, relaxed);
+			} else if (error == 0 || error == ENXIO) {
+				error = r;
+			}
+			if (r != ETIMEDOUT) {
+				hc_give(q[head % SLOTS]);
+			}
+			head++;
+		}
+	}
+	if (error != 0) {
+		os_atomic_inc(&hc_write_errors, relaxed);
+	}
+	os_atomic_add(&hc_write_wait_us, hc_us_since(started), relaxed);
+	return error;
+}
+
 /* The unit's write cache to the flash (SYNCHRONIZE CACHE(10)): what was written before it is stored when it is done */
 int
 ufshc_flush(uint8_t lun)

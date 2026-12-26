@@ -32,6 +32,9 @@ struct apfs_wblk {
 	struct apfs_wblk *next;         /* in its hash bucket */
 	struct apfs_wblk *lru_prev;     /* in the list of all of them, the one used last first */
 	struct apfs_wblk *lru_next;
+	struct apfs_wblk *chg_prev;     /* in the list of those the transaction changed or made (dirty or fresh) */
+	struct apfs_wblk *chg_next;
+	bool              chg;          /* in that list */
 	uint64_t          addr;
 	bool              dirty;
 	bool              fresh;        /* allocated in this transaction */
@@ -102,6 +105,7 @@ struct apfs_w {
 	void            (*cache_lock)(void *ctx);
 	void            (*cache_unlock)(void *ctx);
 	void             *cache_ctx;
+	struct apfs_wblk *changed, *changed_tail; /* what a commit has to look at, the first changed first */
 	uint64_t          nblocks, ndirty;      /* blocks held, and of them to be written at the commit */
 	uint64_t          hint;                 /* where the last allocation ended: the next looks from there */
 	/*
@@ -167,6 +171,7 @@ int apfs_w_commit(struct apfs_w *w);
 /* Deferred commits on or off; a deferred commit's writes taken (NULL: none), written, and said to be done */
 void apfs_w_set_deferred(struct apfs_w *w, bool on);
 struct apfs_wiolist *apfs_w_take_io(struct apfs_w *w);
+void apfs_w_io_sort(struct apfs_wiolist *l);     /* those before the superblock, by address */
 int apfs_w_io_write(const struct apfs_dev *dev, uint32_t bs, const struct apfs_wiolist *l);
 void apfs_w_io_done(struct apfs_w *w, struct apfs_wiolist *l, int err);
 

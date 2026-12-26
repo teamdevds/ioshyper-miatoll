@@ -796,7 +796,11 @@ uint64_t hakios_metal_sampler_resource_id(hakios_metal_sampler* s) { return s->s
 
 void hakios_metal_texture_free(hakios_metal_texture* t) { delete t; }
 void hakios_metal_texture_set_gpu_only(hakios_metal_texture* t, int on) { t->texture->buffer()->setGpuOnly(on != 0); }
-void* hakios_metal_texture_contents(hakios_metal_texture* t) { return t->texture->contents(); }
+void* hakios_metal_texture_contents(hakios_metal_texture* t) {
+    t->texture->buffer()->wrote(nullptr);   // (the caller may write there)
+    t->texture->buffer()->setHanded();
+    return t->texture->contents();
+}
 uint64_t hakios_metal_texture_bytes_per_row(hakios_metal_texture* t) { return t->texture->bytesPerRow(); }
 uint64_t hakios_metal_texture_gpu_address(hakios_metal_texture* t) { return t->texture->gpuAddress(); }
 unsigned hakios_metal_texture_width(hakios_metal_texture* t) { return t->texture->width(); }
@@ -1052,6 +1056,94 @@ void hakios_metal_cb_set_gmem_off(hakios_metal_cb* cb, unsigned bits) {
 void hakios_metal_cb_set_statics_exclude(hakios_metal_cb* cb, uint32_t blocks) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, blocks] { cb->cb->setStaticsExclude(blocks); });
     cb->cb->setStaticsExclude(blocks);
+}
+
+void hakios_metal_cb_set_crop(hakios_metal_cb* cb, int on) {
+    if (cb == nullptr || cb->cb == nullptr) return;
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setCrop(on != 0); });
+    cb->cb->setCrop(on != 0);
+}
+
+void hakios_metal_cb_next_reach(hakios_metal_cb* cb, unsigned rows) {
+    if (cb == nullptr || cb->cb == nullptr) return;
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, rows] { cb->cb->setReach(rows); });
+    cb->cb->setReach(rows);
+}
+
+void hakios_metal_cb_set_keep(hakios_metal_cb* cb, int on) {
+    if (cb == nullptr || cb->cb == nullptr) return;
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setKeep(on != 0); });
+    cb->cb->setKeep(on != 0);
+}
+
+void hakios_metal_cb_keep_counts(hakios_metal_cb* cb, unsigned out[6]) {
+    CommandBuffer::KeepCounts k;
+    if (cb != nullptr && cb->cb != nullptr) k = cb->cb->keepCounts();
+    out[0] = k.made, out[1] = k.used, out[2] = k.whole, out[3] = k.tiles, out[4] = k.draws, out[5] = k.why;
+}
+
+void hakios_metal_cb_set_fence(hakios_metal_cb* cb, int on) {
+    if (cb == nullptr || cb->cb == nullptr) return;
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setFence(on != 0); });
+    cb->cb->setFence(on != 0);
+}
+
+void hakios_metal_cb_next_box(hakios_metal_cb* cb, const int box[4]) {
+    if (cb == nullptr || cb->cb == nullptr) return;
+    const int a = box[0], b = box[1], c = box[2], d = box[3];
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, a, b, c, d] { cb->cb->setBox(a, b, c, d); });
+    cb->cb->setBox(a, b, c, d);
+}
+
+void hakios_metal_cb_fence_counts(hakios_metal_cb* cb, unsigned out[3]) {
+    CommandBuffer::FenceCounts f;
+    if (cb != nullptr && cb->cb != nullptr) f = cb->cb->fenceCounts();
+    out[0] = f.made, out[1] = f.left, out[2] = f.unknown;
+}
+
+void hakios_metal_texture_set_mark(hakios_metal_texture* t, unsigned long long mark) {
+    if (t != nullptr) t->texture->buffer()->bo().setMark(mark);
+}
+
+void hakios_metal_set_surface_written(void (*written)(uint32_t surface)) { gSurfaceWritten.store(written); }
+
+unsigned long long hakios_metal_cb_cropped_rows(hakios_metal_cb* cb) { return cb != nullptr && cb->cb != nullptr ? cb->cb->croppedRows() : 0; }
+
+void hakios_metal_cb_next_covers(hakios_metal_cb* cb) {
+    if (cb == nullptr || cb->cb == nullptr) return;
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb] { cb->cb->setCovers(true); });
+    cb->cb->setCovers(true);
+}
+
+unsigned hakios_metal_cb_hidden_draws(hakios_metal_cb* cb) { return cb != nullptr && cb->cb != nullptr ? cb->cb->hiddenDraws() : 0; }
+
+int hakios_metal_program_flat_quads(hakios_metal_program* p) {
+    if (p == nullptr) return 0;
+    const auto& q = p->program->program;
+    const auto& a = q.vertexDescriptor.attributes[0];
+    const auto& l = q.vertexDescriptor.layouts[1];
+    return render::solid(q) && a.format == VertexFormat::kFloat4 && a.offset == 0 && a.bufferIndex == 1 && l.stride == 48 && l.step == VertexStep::kPerVertex;
+}
+
+int hakios_metal_program_corners_first(hakios_metal_program* p) {
+    if (p == nullptr) return 0;
+    const auto& q = p->program->program;
+    const auto& a = q.vertexDescriptor.attributes[0];
+    const auto& l = q.vertexDescriptor.layouts[1];
+    return a.format == VertexFormat::kFloat4 && a.offset == 0 && a.bufferIndex == 1 && l.stride == 48 && l.step == VertexStep::kPerVertex;
+}
+
+void hakios_metal_cb_set_early(hakios_metal_cb* cb, int on) {
+    if (cb == nullptr || cb->cb == nullptr) return;
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setEarly(on != 0); });
+    cb->cb->setEarly(on != 0);
+}
+
+unsigned hakios_metal_cb_early_parts(hakios_metal_cb* cb) { return cb != nullptr && cb->cb != nullptr ? cb->cb->earlyPartsHanded() : 0; }
+
+void hakios_metal_queue_early_stats(hakios_metal_queue* q, uint64_t out[6]) {
+    const CommandQueue::EarlyStats s = q->queue->earlyStats();
+    out[0] = s.buffers, out[1] = s.parts, out[2] = s.blocked, out[3] = s.crossed, out[4] = s.dropped, out[5] = uint64_t(s.ns);
 }
 
 void hakios_metal_cb_set_gmem_tuned(hakios_metal_cb* cb, int on) {
@@ -1493,6 +1585,24 @@ hakios_metal_program* hakios_metal_program_new(hakios_metal_library* vsLibrary, 
 
 void hakios_metal_program_free(hakios_metal_program* p) { delete p; }
 const char* hakios_metal_program_name(hakios_metal_program* p) { return p->program->name.c_str(); }
+/* (a diagnostic, the plug-in's pass recorder) what decides which pixels a draw of PROGRAM changes, in one line */
+int hakios_metal_program_describe(hakios_metal_program* p, char* out, unsigned size) {
+    if (p == nullptr || out == nullptr || size == 0) return -1;
+    const auto& q = p->program->program;
+    const auto& b = q.blend;
+    size_t at = size_t(snprintf(out, size, "blend%d:%u,%u,%u,%u,%u,%u mask%x kill%u z%d fb%u outs%u tex", b.enabled ? 1 : 0, b.rgbOp, b.alphaOp, b.srcRgb, b.dstRgb,
+                                b.srcAlpha, b.dstAlpha, b.writeMask, q.fs.hasKill, q.fs.writesPos ? 1 : 0, q.fs.fbRead, q.fs.numColorOutputs));
+    for (uint32_t i = 0; i < q.fs.k.numTextureSlots && at + 24 < size; i++) {
+        if (q.fs.k.textures[i].kind == kTexSampled && q.fs.k.textures[i].fbTarget == 0 && !q.fs.k.textures[i].isNull) at += size_t(snprintf(out + at, size - at, ",%u", i));
+    }
+    for (uint32_t i = 0; i < kMaxVertexAttributes && at + 40 < size; i++) {
+        const auto& a = q.vertexDescriptor.attributes[i];
+        if (a.format == VertexFormat::kInvalid) continue;
+        at += size_t(snprintf(out + at, size - at, " a%u:f%u+%u@%u/%u", i, unsigned(a.format), a.offset, a.bufferIndex, q.vertexDescriptor.layouts[a.bufferIndex].stride));
+    }
+    return 0;
+}
+
 
 // STAGE 0 is the vertex stage, 1 the fragment stage; another number has no resources
 static const CompiledStage* stageOf(hakios_metal_program* p, unsigned stage) {

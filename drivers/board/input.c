@@ -49,11 +49,41 @@ extern void loader_log_line(const char *line);
  */
 void hakios_tl(const char *format, ...) __printflike(1, 2);
 
+/*
+ * Boot-args tl_from, tl_to, tl_again (seconds after the start): the "tl:" lines only from tl_from to tl_to and from
+ * tl_again on, so that the log has room for a phone that has settled (its store is full after some 270 s of them).
+ */
+static TUNABLE(uint32_t, tl_from, "tl_from", 0);
+static TUNABLE(uint32_t, tl_to, "tl_to", 0);
+static TUNABLE(uint32_t, tl_again, "tl_again", 0);
+static TUNABLE(uint32_t, tl_less, "tl_less", 0);        /* 1: only the frames ("tl: v", "tl: M") and the touches ("tl: i") */
+
+static bool
+tl_shut(const char *format)
+{
+	uint64_t ns;
+	uint32_t at;
+
+	if (tl_from == 0 || strncmp(format, "tl:", 3) != 0) {
+		return false;
+	}
+	if (tl_less != 0 && strncmp(format, "tl: v", 5) != 0 && strncmp(format, "tl: M", 5) != 0 && strncmp(format, "tl: i", 5) != 0) {
+		return true;
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	at = (uint32_t)(ns / NSEC_PER_SEC);
+	return at < tl_from || (tl_to != 0 && at >= tl_to && (tl_again == 0 || at < tl_again));
+}
+
 void
 hakios_tl(const char *format, ...)
 {
 	char line[192];
 	va_list list;
+
+	if (tl_shut(format)) {
+		return;
+	}
 
 	va_start(list, format);
 	vsnprintf(line, sizeof(line), format, list);

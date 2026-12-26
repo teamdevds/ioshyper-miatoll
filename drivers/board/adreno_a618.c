@@ -3556,20 +3556,36 @@ a618_gpu_ib_words(uint64_t address)
  * Asked the way step 17 asks (OOB_DCVS), every 2 s at most, never while the GPU is being given back (a618_gpu_stop).
  */
 extern uint32_t hakios_thermal_step(uint32_t *of);
+extern bool hakios_low_power(void);
 static uint32_t th_gpu_speed;
+/*
+ * (miatoll, 2026-12-20) And while iOS's Low Power Mode is on (board/thermal.c, kern.hakios.low_power): speed
+ * low_power_gpu at most (default 5, 565 MHz; boot-arg low_power_gpu=0: not held), asked for by the same follower.
+ */
+#define LOW_POWER_GPU           5
+static uint32_t low_power_gpu = LOW_POWER_GPU;
 static thread_call_t th_gpu_call;
 static volatile uint32_t th_gpu_busy;
 
 static void
 gpu_speed_follow(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 {
-	uint32_t of = 0, held = hakios_thermal_step(&of), want = gpu_speed;
+	uint32_t of = 0, held = 0, want = gpu_speed;
 	uint64_t deadline;
+	bool low_power = low_power_gpu != 0 && hakios_low_power();
 
-	if (of != 0 && held >= of) {
-		want = th_gpu_speed;
-	} else if (held <= of / 2) {
+	if (th_gpu_speed != 0) {
+		held = hakios_thermal_step(&of);
+		if (of != 0 && held >= of) {
+			want = th_gpu_speed;
+		} else if (held <= of / 2) {
+			want = gpu_full;
+		}
+	} else {
 		want = gpu_full;
+	}
+	if (low_power) {
+		want = MIN(want, low_power_gpu);
 	}
 	__atomic_store_n(&th_gpu_busy, 1, __ATOMIC_SEQ_CST);
 	if (gpu_kept && core_is_on && gmu_talks && want != gpu_speed) {
@@ -3583,8 +3599,9 @@ gpu_speed_follow(__unused thread_call_param_t p0, __unused thread_call_param_t p
 			oob_clear(OOB_DCVS);
 			gpu_speed = want;
 		}
-		hakios_say("adreno: thermal: the processors held back %u of %u: the 3D core asked for %u MHz: %s, measured %u Hz\n",
-		    held, of, gpu_speeds[want].khz / 1000, ok ? "done" : "NO ANSWER", measure_quietly(GPUCC_DEBUG_GX_GFX3D));
+		hakios_say("adreno: thermal: the processors held back %u of %u%s: the 3D core asked for %u MHz: %s, measured %u Hz\n",
+		    held, of, low_power ? ", Low Power Mode on" : "", gpu_speeds[want].khz / 1000, ok ? "done" : "NO ANSWER",
+		    measure_quietly(GPUCC_DEBUG_GX_GFX3D));
 	}
 	__atomic_store_n(&th_gpu_busy, 0, __ATOMIC_SEQ_CST);
 	if (gpu_kept) {
@@ -3611,10 +3628,17 @@ gpu_keep(void)
 	gpu_kept = true;
 	hakios_say("adreno: THE GPU STAYS ON for the system to draw with: the service HakiosGPU\n");
 	HakiosGPUStart();
-	if (PE_parse_boot_argn("th_gpu", &th_gpu_speed, sizeof(th_gpu_speed)) && th_gpu_speed >= 1 &&
-	    th_gpu_speed < gpu_full && (th_gpu_call = thread_call_allocate(gpu_speed_follow, NULL)) != NULL) {
-		hakios_say("adreno: thermal: the 3D core follows the thermal governor: %u MHz while it holds back all the way (th_gpu)\n",
-		    gpu_speeds[th_gpu_speed].khz / 1000);
+	if (!PE_parse_boot_argn("th_gpu", &th_gpu_speed, sizeof(th_gpu_speed)) || th_gpu_speed < 1 || th_gpu_speed >= gpu_full) {
+		th_gpu_speed = 0;
+	}
+	PE_parse_boot_argn("low_power_gpu", &low_power_gpu, sizeof(low_power_gpu));
+	if (low_power_gpu >= gpu_full) {
+		low_power_gpu = 0;
+	}
+	if ((th_gpu_speed != 0 || low_power_gpu != 0) && (th_gpu_call = thread_call_allocate(gpu_speed_follow, NULL)) != NULL) {
+		hakios_say("adreno: the 3D core follows the thermal governor (%u MHz while it holds back all the way, th_gpu) and Low Power "
+		    "Mode (%u MHz, low_power_gpu)\n", th_gpu_speed ? gpu_speeds[th_gpu_speed].khz / 1000 : 0,
+		    low_power_gpu ? gpu_speeds[low_power_gpu].khz / 1000 : 0);
 		thread_call_enter(th_gpu_call);
 	}
 	return true;

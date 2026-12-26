@@ -1,2 +1,4 @@
 # Experiment: hand process 1 over to the real Darwin launchd.
+# the saved Wi-Fi networks put back if the last run lost them (4 s at most)
+/hakios/bin/wifi_keep boot
 exec /sbin/launchd.darwin

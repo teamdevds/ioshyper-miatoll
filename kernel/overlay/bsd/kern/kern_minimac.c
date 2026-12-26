@@ -372,6 +372,95 @@ minisandbox_container_path(user_addr_t arg)
 static TUNABLE(uint32_t, minisandbox_blastdoor, "sandbox_blastdoor", 1);
 #define SANDBOX_CHECK_BY_TOKEN          0x40000000ull
 
+/*
+ * (miatoll 12-24) A program's entitlements, kept parsed. miniamfi_entitlements.cpp read, hashed and parsed the whole
+ * property list again for every question, and minisandbox_check() asks up to four: half of SpringBoard's kernel time in
+ * a start (run H1: 54% of 8.8 s in 30 s below sandbox_check()). They are the signature's, the same for as long as a
+ * process runs one program: kept by the process, its version (new with every exec) and its text's vnode and offset, the
+ * latest program in each slot. No "none" is kept. Boot-arg ents_cache=0 leaves it out; ents_log=1 tells the counts.
+ */
+#define ENTS_SLOTS 128
+struct ents_slot {
+	uint64_t        who;            /* pid and version */
+	uint64_t        text;           /* p_textvp */
+	uint64_t        offset;         /* p_textoff */
+	void            *list;          /* OSDictionary, one reference ours */
+};
+static struct ents_slot ents_slots[ENTS_SLOTS];
+static LCK_GRP_DECLARE(ents_group, "hakios entitlements");
+static LCK_MTX_DECLARE(ents_lock, &ents_group);
+static TUNABLE(uint32_t, ents_cache, "ents_cache", 1);
+static TUNABLE(uint32_t, ents_log, "ents_log", 0);
+static uint64_t ents_hits, ents_parses;
+extern void osobject_retain(void *object);
+extern void osobject_release(void *object);
+void *miniamfi_kept_list(struct proc *p);
+void miniamfi_keep_list(struct proc *p, void *list);
+
+static struct ents_slot
+ents_key(struct proc *p)
+{
+	return (struct ents_slot){
+		       .who = ((uint64_t)(uint32_t)proc_getpid(p) << 32) | (uint32_t)proc_pidversion(p),
+		       .text = (uint64_t)(uintptr_t)p->p_textvp,
+		       .offset = (uint64_t)p->p_textoff,
+	};
+}
+
+/* the list kept for P, with a reference for the caller, or NULL */
+void *
+miniamfi_kept_list(struct proc *p)
+{
+	struct ents_slot key, *slot;
+	void *list = NULL;
+	uint64_t hits, parses;
+
+	if (!ents_cache || p == PROC_NULL) {
+		return NULL;
+	}
+	key = ents_key(p);
+	slot = &ents_slots[(uint32_t)proc_getpid(p) % ENTS_SLOTS];
+	lck_mtx_lock(&ents_lock);
+	if (slot->list != NULL && slot->who == key.who && slot->text == key.text && slot->offset == key.offset) {
+		list = slot->list;
+		osobject_retain(list);
+		ents_hits++;
+	}
+	hits = ents_hits;
+	parses = ents_parses;
+	lck_mtx_unlock(&ents_lock);
+	if (ents_log && list != NULL && hits % 20000 == 0) {
+		printf("ents: %llu answered from the kept lists, %llu parsed\n", hits, parses);
+	}
+	return list;
+}
+
+void
+miniamfi_keep_list(struct proc *p, void *list)
+{
+	struct ents_slot key, *slot;
+	void *old;
+
+	if (!ents_cache || p == PROC_NULL || list == NULL) {
+		return;
+	}
+	key = ents_key(p);
+	if (key.text == 0) {
+		return;
+	}
+	key.list = list;
+	osobject_retain(list);
+	slot = &ents_slots[(uint32_t)proc_getpid(p) % ENTS_SLOTS];
+	lck_mtx_lock(&ents_lock);
+	old = slot->list;
+	*slot = key;
+	ents_parses++;
+	lck_mtx_unlock(&ents_lock);
+	if (old != NULL) {
+		osobject_release(old);
+	}
+}
+
 extern kern_return_t miniamfi_entitlement_present(struct proc *proc, const char *name);
 extern kern_return_t miniamfi_entitlement_boolean(struct proc *proc, const char *name);
 

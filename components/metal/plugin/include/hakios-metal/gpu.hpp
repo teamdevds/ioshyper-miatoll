@@ -99,6 +99,7 @@ enum : uint32_t {
     kBoWriteCombined = 0x00020000,
     kSubmitBoRead = 0x1,
     kSubmitBoWrite = 0x2,
+    kSubmitBoTrack = 0x8000,   // hakios's own (GPU_SUBMIT_BO_TRACK): an IOSurface not pushed out of the cache at this submission
     kSubmitCmdBuf = 1,
 };
 
@@ -140,7 +141,25 @@ public:
     // 0.1 ms (tl: N, run ios27-015105). An IOSurface's buffer is mapped at once, as before.
     void* cpu() const;
 
+    // Whether what this memory holds may have changed (CommandBuffer::setKeep): a number no other Bo has, and a count that
+    // goes up with every write recorded, again as the command buffer with it is handed to the GPU -- one signed for in
+    // between runs before it --, and with every write of this processor's the driver is told of. An IOSurface is written by
+    // other processes as well: MARK is what the caller knows of those (IOSurfaceGetSeed), 0 when it said nothing.
+    uint64_t uid() const { return uid_; }
+    void changed() const { changes_.fetch_add(1, std::memory_order_relaxed); }
+    uint64_t changes() const { return changes_.load(std::memory_order_relaxed); }
+    uint32_t surfaceId() const { return surfaceId_; }
+    void setMark(uint64_t m) const { mark_.store(m, std::memory_order_relaxed); }
+    uint64_t mark() const { return mark_.load(std::memory_order_relaxed); }
+
 private:
+    static uint64_t nextUid() {
+        static std::atomic<uint64_t> n{0};
+        return ++n;
+    }
+    const uint64_t uid_ = nextUid();
+    mutable std::atomic<uint64_t> changes_{0}, mark_{0};
+    uint32_t surfaceId_ = 0;
     friend class Gpu;
     Bo(Gpu& gpu, uint32_t handle, uint64_t size, uint64_t iova, void* cpu, bool lazy = false, uint32_t flags = 0)
         : gpu_(gpu), handle_(handle), size_(size), iova_(iova), cpu_(cpu), lazy_(lazy), flags_(flags) {}
@@ -153,12 +172,20 @@ private:
     bool owned_ = true;   // false: another Bo owns the handle (Gpu::disown)
     bool counted_ = false;   // in Gpu::allocatedBytes: memory this driver asked for (not an IOSurface's)
     uint32_t flags_ = 0;     // GEM_NEW's flags (a pooled buffer is given again only for the same ones)
+    bool surface_ = false;   // an IOSurface's memory (surfaceBo)
     bool poolable_ = false;  // made by newBo: may go to the pool when let go (Gpu::release), if it is mapped by then
 };
+
+// called, when set, with the id of an IOSurface a command buffer writes, once the kernel has that command buffer: from then
+// on whoever draws from the surface draws after it. The caller tells the surface's other users (its seed).
+extern std::atomic<void (*)(uint32_t surfaceId)> gSurfaceWritten;
 
 struct BoUse {
     const Bo* bo;
     bool write;
+    // named already by an earlier part of the same command buffer (CommandBuffer::handOver): an IOSurface was pushed out of
+    // the processor's cache then -- some 12 MB and 0.6 ms a submission of the window server's --, and is not again
+    bool named = false;
 };
 
 // the surface buffers command.cpp's surfaceBuffer keeps past their last user for GPU, let go (before GPU itself goes)

@@ -9,6 +9,7 @@
 #include "hakios-metal/gpu.hpp"
 #include "hakios-metal/pm4.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 
@@ -158,6 +159,8 @@ std::unique_ptr<Bo> Gpu::newBo(uint64_t size, uint32_t flags, int* error, bool z
     return bo;
 }
 
+std::atomic<void (*)(uint32_t)> gSurfaceWritten{nullptr};
+
 std::unique_ptr<Bo> Gpu::surfaceBo(uint32_t surfaceId, SurfaceInfo* out, int* error) {
     HakiosSurface s{};
     s.surface = surfaceId;
@@ -173,7 +176,10 @@ std::unique_ptr<Bo> Gpu::surfaceBo(uint32_t surfaceId, SurfaceInfo* out, int* er
         return nullptr;
     }
     *out = SurfaceInfo{s.size, s.offset, s.rowBytes, s.width, s.height, s.pixelFormat, s.planes};
-    return std::unique_ptr<Bo>(new Bo(*this, s.handle, s.size, info.value, t_->map(s.handle, s.size)));
+    std::unique_ptr<Bo> bo(new Bo(*this, s.handle, s.size, info.value, t_->map(s.handle, s.size)));
+    bo->surface_ = true;
+    bo->surfaceId_ = surfaceId;
+    return bo;
 }
 
 void* Bo::cpu() const {
@@ -321,6 +327,7 @@ int Gpu::submit(uint32_t queue, const Bo& commands, const std::vector<std::pair<
         }
     }
     // the command buffer is the first of the buffers; the others follow it once each, read or written
+    bool tracked = false;
     std::vector<MsmSubmitBo> bos;
     bos.reserve(uses.size() + 1);
     bos.push_back(MsmSubmitBo{kSubmitBoRead, commands.handle(), commands.gpuAddress()});
@@ -328,17 +335,24 @@ int Gpu::submit(uint32_t queue, const Bo& commands, const std::vector<std::pair<
         if (u.bo == &commands) {
             continue;
         }
+        const uint32_t track = u.named && u.bo->surface_ ? uint32_t(kSubmitBoTrack) : 0u;
+        tracked |= track != 0;
         bool seen = false;
         for (MsmSubmitBo& b : bos) {
             if (b.handle == u.bo->handle()) {
-                b.flags |= u.write ? kSubmitBoWrite : kSubmitBoRead;
+                b.flags |= track | (u.write ? kSubmitBoWrite : kSubmitBoRead);
                 seen = true;
                 break;
             }
         }
         if (!seen) {
-            bos.push_back(MsmSubmitBo{u.write ? kSubmitBoWrite : kSubmitBoRead, u.bo->handle(), u.bo->gpuAddress()});
+            bos.push_back(MsmSubmitBo{track | (u.write ? kSubmitBoWrite : kSubmitBoRead), u.bo->handle(), u.bo->gpuAddress()});
         }
+    }
+    if (tracked) {
+        // (one only read is left out: named so, the kernel would take it as drawn into. Its memory is the command
+        // buffer's to keep, until all of it has run)
+        bos.erase(std::remove_if(bos.begin() + 1, bos.end(), [](const MsmSubmitBo& b) { return b.flags == (kSubmitBoTrack | kSubmitBoRead); }), bos.end());
     }
     std::vector<MsmSubmitCmd> cmds(runs.size());
     for (size_t i = 0; i < runs.size(); i++) {

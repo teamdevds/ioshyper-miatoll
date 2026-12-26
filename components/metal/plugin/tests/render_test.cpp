@@ -7214,3 +7214,993 @@ TEST(a_load_of_what_a_pass_in_tiles_left_undefined_loads_nothing) {
         CHECK_EQ(r.fake->stats().faults, 0u);
     }
 }
+
+namespace {
+struct LateRig {   // (Rig, with a GPU that may run behind)
+    explicit LateRig(bool async = false, uint32_t delayUs = 0) {
+        auto f = std::make_unique<FakeGpu>(async, delayUs, true);
+        fake = f.get();
+        gpu = std::make_unique<Gpu>(std::move(f));
+        std::string why;
+        queue = CommandQueue::make(*gpu, &why);
+    }
+    ~LateRig() { queue.reset(); }
+    FakeGpu* fake;
+    std::unique_ptr<Gpu> gpu;
+    std::shared_ptr<CommandQueue> queue;
+};
+std::shared_ptr<Texture> lateTarget(LateRig& r) {
+    TextureDesc d;
+    d.width = d.height = 64;
+    d.format = PixelFormat::kRGBA8Unorm;
+    d.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+    std::string why;
+    auto t = Texture::make(*r.gpu, d, &why);
+    CHECK(t != nullptr);
+    return t;
+}
+}  // namespace
+
+// setEarly: the passes ended so far reach the GPU before the commit; what is drawn, and its order, stay the same
+TEST(ended_passes_reach_the_gpu_before_the_commit) {
+    for (const bool async : {false, true}) {
+        LateRig r(async);
+        auto t = lateTarget(r), u = lateTarget(r);
+        RenderPass a, b;
+        a.color0 = t.get();
+        b.color0 = u.get();
+        auto cb = r.queue->commandBuffer();
+        cb->setEarly(true);
+        const uint64_t before = r.fake->stats().submits;
+        for (int i = 0; i < 12; i++) CHECK(cb->draw(flatProgram(), i % 2 ? b : a, wholeDraw(), Bindings{}, Bindings{}));
+        CHECK(cb->earlyParts() >= 1);
+        CHECK(cb->earlyParts() <= CommandBuffer::kMaxParts);
+        if (!async) CHECK_EQ(r.fake->stats().submits - before, uint64_t(cb->earlyParts()));
+        if (!async) CHECK(r.fake->stats().draws >= 4u);   // (drawn already, nothing committed)
+        const uint32_t parts = cb->earlyParts();
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().submits - before, uint64_t(parts) + 1);
+        CHECK_EQ(r.fake->stats().draws, 12u);             // each once
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        const CommandQueue::EarlyStats s = r.queue->earlyStats();
+        CHECK_EQ(s.buffers, 1ull);
+        CHECK_EQ(s.parts, uint64_t(parts));
+        CHECK_EQ(s.crossed + s.dropped, 0ull);
+    }
+}
+
+TEST(no_pass_goes_early_past_another_open_command_buffer) {
+    LateRig r;
+    auto t = lateTarget(r), u = lateTarget(r);
+    RenderPass a, b;
+    a.color0 = t.get();
+    b.color0 = u.get();
+    auto first = r.queue->commandBuffer(), second = r.queue->commandBuffer();
+    first->setEarly(true);
+    second->setEarly(true);
+    auto record = [&](CommandBuffer& cb) { for (int i = 0; i < 12; i++) CHECK(cb.draw(flatProgram(), i % 2 ? b : a, wholeDraw(), Bindings{}, Bindings{})); };
+    record(*second);
+    CHECK_EQ(second->earlyParts(), 0u);
+    // one stopped (an event the rest of it waits for) still counts as open: nothing goes past it
+    first->setEarly(false);
+    record(*second);
+    CHECK_EQ(second->earlyParts(), 0u);
+    record(*first);
+    CHECK_EQ(first->earlyParts(), 0u);
+    first->commit();
+    record(*second);          // alone now
+    CHECK(second->earlyParts() >= 1);
+    second->commit();
+    second->waitUntilCompleted();
+    CHECK(first->status() == CommandBuffer::kCompleted && second->status() == CommandBuffer::kCompleted);
+    CHECK_EQ(r.fake->stats().draws, 48u);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+}
+
+TEST(a_begun_command_buffer_dropped_or_refused_waits_for_its_parts) {
+    for (const bool dropped : {true, false}) {
+        LateRig r(true, 2000);
+        auto t = lateTarget(r), u = lateTarget(r);
+        RenderPass a, b;
+        a.color0 = t.get();
+        b.color0 = u.get();
+        auto cb = r.queue->commandBuffer();
+        cb->setEarly(true);
+        for (int i = 0; i < 12; i++) CHECK(cb->draw(flatProgram(), i % 2 ? b : a, wholeDraw(), Bindings{}, Bindings{}));
+        CHECK(cb->earlyParts() >= 1);
+        if (!dropped) {
+            cb->refuse("a test's");
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kError);
+        }
+        cb.reset();
+        CHECK_EQ(r.queue->earlyStats().dropped, dropped ? 1ull : 0ull);
+        // the queue goes on, early again
+        auto next = r.queue->commandBuffer();
+        next->setEarly(true);
+        for (int i = 0; i < 12; i++) CHECK(next->draw(flatProgram(), i % 2 ? b : a, wholeDraw(), Bindings{}, Bindings{}));
+        CHECK(next->earlyParts() >= 1);
+        next->commit();
+        next->waitUntilCompleted();
+        CHECK(next->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+    }
+}
+
+TEST(a_command_buffer_whose_part_was_given_up_by_a_reset_is_an_error) {
+    LateRig r(true);
+    auto t = lateTarget(r), u = lateTarget(r);
+    RenderPass a, b;
+    a.color0 = t.get();
+    b.color0 = u.get();
+    r.fake->pause();
+    int e = 0;
+    auto bad = r.gpu->newBo(4096, 0, &e);
+    static_cast<uint32_t*>(bad->cpu())[0] = pm4::type7(0x7f, 0) ^ (1u << 15);
+    uint32_t fence = 0;
+    CHECK_EQ(r.gpu->submit(0, *bad, 0, 1, {}, &fence), 0);
+    auto cb = r.queue->commandBuffer();
+    cb->setEarly(true);
+    for (int i = 0; i < 12; i++) CHECK(cb->draw(flatProgram(), i % 2 ? b : a, wholeDraw(), Bindings{}, Bindings{}));
+    CHECK(cb->earlyParts() >= 1);
+    r.fake->resume();
+    CHECK_EQ(r.gpu->wait(0, fence, 1000000000), ETIMEDOUT);   // reset before the commit
+    CHECK_EQ(r.gpu->faults(), 1ull);
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kError);             // a part of it never ran
+}
+
+TEST(an_iosurface_is_pushed_out_of_the_cache_once_a_command_buffer) {
+    for (const bool early : {false, true}) {
+        LateRig r;
+        auto t = lateTarget(r), u = lateTarget(r);
+        RenderPass a, b;
+        a.color0 = t.get();
+        b.color0 = u.get();
+        r.fake->addSurface(7, 64, 64, 256, 0x42475241);
+        r.fake->addSurface(8, 64, 64, 256, 0x42475241);
+        SurfaceInfo info{};
+        std::string why;
+        auto in = surfaceBuffer(*r.gpu, 7, &info, &why), out = surfaceBuffer(*r.gpu, 8, &info, &why);
+        CHECK(in != nullptr && out != nullptr);
+        if (in == nullptr || out == nullptr) return;
+        auto cb = r.queue->commandBuffer();
+        cb->setEarly(early);
+        const uint32_t before = r.fake->stats().surfacePushes;
+        CHECK(cb->copy(*in, 0, *out, 0, 1024));                     // one read, one written
+        for (int i = 0; i < 12; i++) CHECK(cb->draw(flatProgram(), i % 2 ? b : a, wholeDraw(), Bindings{}, Bindings{}));
+        CHECK(cb->copy(*out, 0, *in, 0, 1024));                     // ...and the other way about, in the last part
+        const uint32_t parts = cb->earlyParts();
+        CHECK(early ? parts >= 1 : parts == 0);
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().surfacePushes - before, 2u);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+    }
+}
+
+// setCovers: the draws a solid full-screen one covers are blanked, whichever way the pass is recorded, and only those
+TEST(draws_under_a_covering_one_are_not_drawn) {
+    LateRig r;
+    auto t = lateTarget(r);
+    RenderPass a;
+    a.color0 = t.get();
+    struct Case { int before; bool said; bool blend; uint32_t mask; bool scissor; int after; uint32_t hidden; };
+    for (const Case& c : {Case{4, true, false, 0xf, false, 3, 4}, Case{4, false, false, 0xf, false, 3, 0}, Case{4, true, true, 0xf, false, 3, 0},
+                          Case{4, true, false, 0x7, false, 3, 0}, Case{4, true, false, 0xf, true, 3, 0}, Case{0, true, false, 0xf, false, 2, 0}}) {
+        for (const bool gmem : {false, true}) {
+            Program over = flatProgram();
+            over.blend.enabled = c.blend;
+            over.blend.dstRgb = over.blend.dstAlpha = 5;
+            over.blend.writeMask = c.mask;
+            Draw d = wholeDraw();
+            if (c.scissor) d.scissor = Scissor{0, 0, 32, 64};
+            render::Options o;
+            o.gmem = gmem;
+            auto cb = r.queue->commandBuffer();
+            const uint64_t draws = r.fake->stats().draws, faults = r.fake->stats().faults;
+            for (int i = 0; i < c.before; i++) CHECK(cb->draw(flatProgram(), a, wholeDraw(), Bindings{}, Bindings{}, o));
+            cb->setCovers(c.said);
+            CHECK(cb->draw(over, a, d, Bindings{}, Bindings{}, o));
+            for (int i = 0; i < c.after; i++) CHECK(cb->draw(flatProgram(), a, wholeDraw(), Bindings{}, Bindings{}, o));   // (the word was for one draw)
+            CHECK_EQ(cb->hiddenDraws(), c.hidden);
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+            CHECK_EQ(r.fake->stats().faults, faults);
+            if (!gmem) CHECK_EQ(r.fake->stats().draws - draws, uint64_t(c.before + 1 + c.after) - c.hidden);
+        }
+    }
+}
+
+// ...twice in a pass: the second hides the first and what is between, and another pass's draws are not its own
+TEST(a_covering_draw_hides_its_own_pass_alone) {
+    LateRig r;
+    auto t = lateTarget(r), u = lateTarget(r);
+    RenderPass a, b;
+    a.color0 = t.get();
+    b.color0 = u.get();
+    auto cb = r.queue->commandBuffer();
+    auto draw = [&](const RenderPass& p, bool covers) { cb->setCovers(covers); CHECK(cb->draw(flatProgram(), p, wholeDraw(), Bindings{}, Bindings{})); };
+    draw(a, false);
+    draw(a, false);
+    draw(b, true);                 // another pass: A's stay
+    CHECK_EQ(cb->hiddenDraws(), 0u);
+    draw(b, false);
+    draw(b, true);                 // hides two of B's
+    CHECK_EQ(cb->hiddenDraws(), 2u);
+    draw(b, false);
+    draw(b, true);                 // ...and these two
+    CHECK_EQ(cb->hiddenDraws(), 4u);
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    CHECK_EQ(r.fake->stats().draws, 3u);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+}
+
+// ...in the phone's own way: many tiles, binned, the draws' state in groups. Every draw left has, in every tile, the
+// registers it has with the hidden ones drawn (but an untextured draw's texture registers, which a hidden draw set).
+TEST(draws_after_hidden_ones_keep_their_registers) {
+    using namespace a6xx;
+    const Program fp = flatProgram(), tp = texProgram(), ap = attrProgram();
+    Program fpb = fp, tpb = tp, apb = ap;
+    for (Program* p : {&fpb, &tpb, &apb}) p->blend.enabled = true, p->blend.dstRgb = p->blend.dstAlpha = 7;
+    const Program* programs[6] = {&fp, &tp, &fpb, &tpb, &ap, &apb};
+    std::map<uint32_t, uint32_t> differ;
+    size_t compared = 0, tiles = 0;
+    for (uint32_t seed = 1; seed <= 12; seed++) {
+        std::vector<FakeGpu::DrawSeen> seen[2];
+        bool texturedDraw[40] = {};
+        const uint32_t cover = 1 + seed * 5 % 23;
+        for (int mode = 0; mode < 2; mode++) {
+            uint32_t rng = seed * 2654435761u;
+            auto next = [&]() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
+            Rig r;
+            auto t = target(r, 828, 1792, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+            auto tex = target(r, 64, 64, kTextureUsageRead);
+            Sampler smp = nearestClamp();
+            std::string why;
+            auto vb = newBuffer(*r.gpu, 64 * 12, &why);
+            RenderPass a;
+            a.color0 = t.get();
+            Bindings fsb, vsb;
+            fsb.textures = {tex.get()};
+            fsb.samplers = {&smp};
+            vsb.buffers = {Binding{vb.get(), 0}};
+            render::Options o;
+            o.gmemBinning = seed % 2 != 0;
+            r.fake->setVscVisible(~0u);
+            auto cb = r.queue->commandBuffer();
+            if (seed % 3 == 0) cb->setGmemMinDraws(10);   // (recorded both ways)
+            for (uint32_t i = 0; i < 40; i++) {
+                const Program& pr = i == cover ? fp : *programs[next() % 6];
+                const bool textured = &pr == &tp || &pr == &tpb, attr = &pr == &ap || &pr == &apb;
+                texturedDraw[i] = textured;
+                Draw d = wholeDraw(6, 828, 1792);
+                if (i != cover && next() % 5 == 0) d.viewport = Viewport{0, double(next() % 900), 828, 400, 0, 1};
+                cb->setCovers(mode == 1 && i == cover);
+                CHECK(cb->draw(pr, a, d, attr ? vsb : Bindings{}, textured ? fsb : Bindings{}, o));
+            }
+            CHECK_EQ(cb->hiddenDraws(), mode == 1 ? cover : 0u);
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+            CHECK_EQ(r.fake->stats().faults, 0u);
+            seen[mode] = r.fake->drawsSeen();
+        }
+        std::map<uint32_t, uint32_t> perTile[2];
+        for (int m = 0; m < 2; m++) for (const auto& x : seen[m]) perTile[m][x.tile]++;
+        CHECK_EQ(perTile[0].size(), perTile[1].size());
+        tiles += perTile[0].size();
+        for (const auto& [tile, n] : perTile[0]) CHECK_EQ(perTile[1][tile] + cover, n);
+        std::map<std::pair<uint32_t, uint32_t>, const FakeGpu::DrawSeen*> with;
+        uint32_t firstDraw = ~0u;
+        for (const auto& x : seen[0]) firstDraw = std::min(firstDraw, x.draw), with[{x.tile, x.draw}] = &x;
+        for (const auto& b : seen[1]) {
+            const uint32_t was = b.draw + cover;
+            auto it = with.find({b.tile, was});
+            CHECK(it != with.end());
+            if (it == with.end()) break;
+            compared++;
+            const bool textured = was - firstDraw < 40 && texturedDraw[was - firstDraw];
+            for (const auto& [reg, v] : it->second->regs) {
+                if (!textured && reg >= REG_A6XX_SP_FS_TEX_SAMP && reg < REG_A6XX_SP_FS_TEX_CONST + 2) continue;
+                // (a prefetch command past the draw's own count is read by nothing: what a draw before left there)
+                if (reg >= REG_A6XX_SP_FS_PREFETCH_CMD && reg < REG_A6XX_SP_FS_PREFETCH_CMD + 4) {
+                    auto n = b.regs.find(REG_A6XX_SP_FS_PREFETCH_CNTL);
+                    if (n != b.regs.end() && reg - REG_A6XX_SP_FS_PREFETCH_CMD >= (n->second & 7)) continue;
+                }
+                auto f = b.regs.find(reg);
+                if (f == b.regs.end() || f->second != v) differ[reg]++;
+            }
+        }
+    }
+    std::printf("       %zu draws compared over %zu tiles; registers that differed:", compared, tiles);
+    for (const auto& [reg, n] : differ) std::printf(" %#x:%u", reg, n);
+    std::printf("\n");
+    CHECK(compared > 1000);
+    CHECK_EQ(differ.size(), size_t(0));
+}
+
+// setCrop, setReach: a layer cleared and drawn over in part, copied and halved down, frame after frame, in random order with
+// everything else that may write it -- against the same commands without them. The GPU model carries out the fills, the tiles'
+// clears and stores and the copies; what a draw would have drawn is written here, into both alike, once it has run.
+TEST(a_cropped_layer_holds_the_same_bytes) {
+    uint32_t seed = 12345;
+    auto rnd = [&](uint32_t n) { seed = seed * 1103515245u + 12345u; return (seed >> 8) % n; };
+    uint64_t cropped = 0, plainStored = 0;
+    for (uint32_t round = 0; round < 24; round++) {
+        LateRig r;
+        struct Set { std::shared_ptr<Texture> layer, copy, noise; } s[2];
+        const uint32_t W = 32, H = 128;
+        for (Set& x : s) {
+            TextureDesc d;
+            d.width = W, d.height = H;
+            d.format = PixelFormat::kBGRA8Unorm;
+            d.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+            std::string why;
+            d.compressed = round % 2 != 0;     // (as the phone's card layer is; masked by place in this model, the same in both)
+            x.layer = Texture::make(*r.gpu, d, &why);
+#ifdef HAKIOS_METAL_MESA
+            CHECK(x.layer != nullptr && x.layer->compressed() == (round % 2 != 0));
+#endif
+            d.compressed = false;
+            if (x.layer == nullptr) x.layer = Texture::make(*r.gpu, d, &why);     // (no Mesa in this build, no compressed layer)
+            x.noise = Texture::make(*r.gpu, d, &why);
+            d.mipLevels = 5;
+            x.copy = Texture::make(*r.gpu, d, &why);
+            CHECK(x.layer != nullptr && x.copy != nullptr && x.noise != nullptr);
+            x.layer->buffer()->setGpuOnly(true);
+            x.copy->buffer()->setGpuOnly(true);
+        }
+        std::vector<uint32_t> junk(W * H);
+        for (uint32_t& j : junk) j = rnd(1u << 24) * 257u;
+        std::string why;
+        for (Set& x : s) CHECK(x.noise->replace(0, 0, W, H, junk.data(), 4 * W, &why) && x.copy->replace(0, 0, W, H, junk.data(), 4 * W, &why));
+        for (Set& x : s) {
+            auto cb = r.queue->commandBuffer();
+            CHECK(cb->blit(*x.noise, 0, render::BlitRect{0, 0, W, H}, *x.layer, 0, render::BlitRect{0, 0, W, H}, false));
+            cb->commit();
+            cb->waitUntilCompleted();
+        }
+        // a pixel of the layer's memory, unmasked (FakeGpu::ubwcCode)
+        auto mask = [](const Texture& t, uint32_t x, uint32_t y) {
+            uint32_t m = 0;
+            for (uint32_t i = 0; t.compressed() && i < 4; i++) {
+                const uint64_t o = uint64_t(y) * t.level(0).pitch + 4 * x + i;
+                m |= uint32_t(uint8_t(0xa5u ^ (o * 37u) ^ (o >> 7) ^ (o >> 15))) << (8 * i);
+            }
+            return m;
+        };
+        Sampler smp = nearestClamp();
+        auto mem = [](const std::shared_ptr<Texture>& t) { return static_cast<uint8_t*>(t->buffer()->contents()) + (t->gpuAddress() - t->buffer()->gpuAddress()); };
+        auto same = [&](const char* what) {
+            for (const auto& [a, b] : {std::pair{s[0].layer, s[1].layer}, std::pair{s[0].copy, s[1].copy}}) {
+                for (uint32_t l = 0; l < a->levels(); l++) {
+                    const TextureLevel L = a->level(l);
+                    for (uint32_t y = 0; y < L.height; y++) {
+                        if (std::memcmp(mem(a) + L.offset + y * L.pitch, mem(b) + L.offset + y * L.pitch, 4 * L.width) == 0) continue;
+                        fprintf(stderr, "round %u, after %s: %s level %u row %u\n", round, what, a == s[0].layer ? "the layer" : "the copy", l, y);
+                        return false;
+                    }
+                }
+            }
+            return true;
+        };
+        std::shared_ptr<CommandBuffer> late[2];
+        for (uint32_t frame = 0; frame < 40; frame++) {
+            const uint32_t act = rnd(12), draws = 1 + rnd(3), rows = 1 + rnd(H), tint = rnd(5) == 0 ? 1 : 0;
+            const bool gmem = rnd(2) != 0, load = rnd(8) == 0, crop = rnd(10) != 0;
+            uint32_t tops[3], heights[3];
+            for (uint32_t i = 0; i < 3; i++) tops[i] = rnd(rows), heights[i] = 1 + rnd(rows - tops[i]);
+            const char* what = "a frame";
+            uint32_t reach = 0;
+            for (uint32_t i = 0; i < draws; i++) reach = std::max(reach, tops[i] + heights[i]);
+            const bool copying = act < 8, halving = act < 6;
+            const uint32_t fresh = rnd(1u << 24) | 1u;
+            // the layer's own pass, handed over or left (never committed)
+            for (uint32_t k = 0; k < 2; k++) {
+                auto cb = r.queue->commandBuffer();
+                cb->setCrop(k == 0 && crop);
+                RenderPass p;
+                p.color0 = s[k].layer.get();
+                p.load = load ? LoadAction::kLoad : LoadAction::kClear;
+                for (double& c : p.clearColor) c = tint ? 1.0 : 0.0;
+                render::Options o;
+                o.gmem = gmem;
+                for (uint32_t i = 0; i < draws; i++) {
+                    Draw d = wholeDraw();
+                    d.viewport = Viewport{0, 0, double(W), double(H), 0, 1};
+                    d.scissor = Scissor{0, tops[i], W, heights[i]};
+                    CHECK(cb->draw(flatProgram(), p, d, Bindings{}, Bindings{}, o));
+                    p.load = LoadAction::kLoad;
+                }
+                if (act == 11) continue;
+                cb->commit();
+                cb->waitUntilCompleted();
+                CHECK(cb->status() == CommandBuffer::kCompleted);
+                cropped += cb->croppedRows();
+            }
+            if (act == 11) what = "a pass never committed";
+            if (!same(what)) { CHECK(false); return; }
+            if (act == 11) continue;
+            for (uint32_t k = 0; k < 2; k++)
+                for (uint32_t i = 0; i < draws; i++)
+                    for (uint32_t y = tops[i]; y < tops[i] + heights[i]; y++)
+                        for (uint32_t x = 0; x < W; x++) reinterpret_cast<uint32_t*>(mem(s[k].layer) + s[k].layer->level(0).offset + y * s[k].layer->level(0).pitch)[x] = (fresh * (y * W + x + 1)) ^ mask(*s[k].layer, x, y);
+            const uint32_t ends = rnd(4) == 0 ? H : 1 + rnd(H);     // (the copy's corners: as far down as it draws)
+            if (copying) {
+                for (uint32_t k = 0; k < 2; k++) {
+                    auto cb = r.queue->commandBuffer();
+                    cb->setCrop(k == 0 && crop);
+                    RenderPass p;
+                    p.color0 = s[k].copy.get();
+                    p.load = LoadAction::kClear;
+                    for (double& c : p.clearColor) c = 0;
+                    Bindings fsb;
+                    fsb.textures = {s[k].layer.get()};
+                    fsb.samplers = {&smp};
+                    render::Options o;
+                    o.gmem = rnd(2) != 0;
+                    Draw d = wholeDraw();
+                    d.viewport = Viewport{0, 0, double(W), double(H), 0, 1};
+                    cb->setReach(ends);
+                    CHECK(cb->draw(texProgram(), p, d, Bindings{}, fsb, o));
+                    cb->commit();
+                    cb->waitUntilCompleted();
+                    CHECK(cb->status() == CommandBuffer::kCompleted);
+                    cropped += cb->croppedRows();
+                }
+                if (!same("a copy")) { CHECK(false); return; }
+                for (uint32_t k = 0; k < 2; k++)
+                    for (uint32_t y = 0; y < ends; y++)
+                        for (uint32_t x = 0; x < W; x++)
+                            reinterpret_cast<uint32_t*>(mem(s[k].copy) + s[k].copy->level(0).offset + y * s[k].copy->level(0).pitch)[x] =
+                                reinterpret_cast<uint32_t*>(mem(s[k].layer) + s[k].layer->level(0).offset + y * s[k].layer->level(0).pitch)[x] ^ mask(*s[k].layer, x, y);
+            }
+            if (halving) {
+                for (uint32_t k = 0; k < 2; k++) {
+                    auto cb = r.queue->commandBuffer();
+                    cb->setCrop(k == 0 && crop);
+                    CHECK(cb->generateMipmaps(*s[k].copy));
+                    cb->commit();
+                    cb->waitUntilCompleted();
+                    CHECK(cb->status() == CommandBuffer::kCompleted);
+                    cropped += cb->croppedRows();
+                }
+                if (!same("its levels")) { CHECK(false); return; }
+            }
+            const uint32_t to = rnd(2), level = to ? rnd(3) : 0;
+            if (act == 8 || act == 9) {   // a copy into the middle; or one recorded now and handed over a few frames later
+                for (uint32_t k = 0; k < 2; k++) {
+                    if (act == 9 && late[k] != nullptr) {
+                        late[k]->commit();
+                        late[k]->waitUntilCompleted();
+                        late[k].reset();
+                        continue;
+                    }
+                    const auto& t = to ? s[k].copy : s[k].layer;
+                    auto cb = r.queue->commandBuffer();
+                    cb->setCrop(k == 0);
+                    const uint32_t w = W >> level, h = (H >> level) / 4;
+                    CHECK(cb->blit(*s[k].noise, 0, render::BlitRect{0, 0, w, h}, *t, level, render::BlitRect{0, 2 * h, w, h}, false));
+                    if (act == 9) { late[k] = cb; continue; }
+                    cb->commit();
+                    cb->waitUntilCompleted();
+                }
+            } else if (act == 10) {       // the processor
+                for (uint32_t k = 0; k < 2; k++) CHECK((to || round % 2 ? s[k].copy : s[k].layer)->replace(0, 0, H / 2, W, H / 4, junk.data(), 4 * W, &why));
+            }
+            if (!same("another write")) { CHECK(false); return; }
+        }
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        plainStored++;
+    }
+    CHECK(cropped > 5000);
+    fprintf(stderr, "cropped rows %llu in %llu rounds\n", (unsigned long long)cropped, (unsigned long long)plainStored);
+}
+
+// ...and that it is worth it: the same frame again stores and fills the drawn rows alone; a first one, a tinted source, a source
+// written since, and a buffer without setCrop, all of them
+TEST(a_cropped_frame_is_smaller_only_where_it_may_be) {
+    for (const bool gmem : {false, true}) {
+        LateRig r;
+        TextureDesc d;
+        d.width = 64, d.height = 256;
+        d.format = PixelFormat::kBGRA8Unorm;
+        d.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+        std::string why;
+        auto t = Texture::make(*r.gpu, d, &why);
+        t->buffer()->setGpuOnly(true);
+        auto frame = [&](bool crop, double tint, uint32_t rows) {
+            auto cb = r.queue->commandBuffer();
+            cb->setCrop(crop);
+            RenderPass p;
+            p.color0 = t.get();
+            p.load = LoadAction::kClear;
+            for (double& c : p.clearColor) c = tint;
+            render::Options o;
+            o.gmem = gmem;
+            Draw x = wholeDraw();
+            x.viewport = Viewport{0, 0, 64, 256, 0, 1};
+            x.scissor = Scissor{0, 0, 64, rows};
+            CHECK(cb->draw(flatProgram(), p, x, Bindings{}, Bindings{}, o));
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+            return cb->croppedRows();
+        };
+        CHECK_EQ(frame(true, 0, 100), 0u);     // nothing known yet
+        CHECK_EQ(frame(true, 0, 100), 156u);
+        CHECK_EQ(frame(true, 0, 60), 156u);    // (the 100 rows of the one before are cleared)
+        CHECK_EQ(frame(true, 0, 60), 196u);
+        CHECK_EQ(frame(true, 0, 120), 136u);
+        CHECK_EQ(frame(true, 1, 60), 0u);      // another colour
+        CHECK_EQ(frame(true, 1, 60), 196u);
+        CHECK_EQ(frame(false, 1, 60), 0u);
+        CHECK_EQ(frame(true, 1, 60), 0u);      // (one without it in between: nothing known)
+        CHECK_EQ(r.fake->stats().faults, 0u);
+    }
+}
+
+// the same with a compressed layer: cut at its macrotiles' rows, 16 at a time
+TEST(a_cropped_compressed_layer_is_cut_at_its_blocks) {
+    for (const bool gmem : {false, true}) {
+        LateRig r;
+        TextureDesc d;
+        d.width = 64, d.height = 256;
+        d.format = PixelFormat::kBGRA8Unorm;
+        d.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+        d.compressed = true;
+        std::string why;
+        auto t = Texture::make(*r.gpu, d, &why);
+#ifndef HAKIOS_METAL_MESA
+        if (t == nullptr) {
+            std::printf("       (no Mesa in this build: %s; the compressed crop did not run)\n", why.c_str());
+            return;
+        }
+#endif
+        CHECK(t != nullptr && t->compressed());
+        t->buffer()->setGpuOnly(true);
+        uint64_t left[4];
+        const uint32_t rows[4] = {100, 100, 33, 33};
+        for (int i = 0; i < 4; i++) {
+            auto cb = r.queue->commandBuffer();
+            cb->setCrop(true);
+            RenderPass p;
+            p.color0 = t.get();
+            p.load = LoadAction::kClear;
+            for (double& c : p.clearColor) c = 0;
+            render::Options o;
+            o.gmem = gmem;
+            Draw x = wholeDraw();
+            x.viewport = Viewport{0, 0, 64, 256, 0, 1};
+            x.scissor = Scissor{0, 0, 64, rows[i]};
+            CHECK(cb->draw(flatProgram(), p, x, Bindings{}, Bindings{}, o));
+            cb->commit();
+            cb->waitUntilCompleted();
+            left[i] = cb->croppedRows();
+        }
+        CHECK_EQ(left[0], 0u);
+        CHECK_EQ(left[1], 256u - 112u);
+        CHECK_EQ(left[2], 256u - 112u);
+        CHECK_EQ(left[3], 256u - 48u);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+    }
+}
+
+// setKeep: frames that begin alike begin with the picture kept from before -- against the same commands without it. The GPU
+// model says what every tile loads, clears, draws and stores; from that each target's picture is written down here as the list
+// of the draws in it, each with what it read as the GPU ran it: both ways must give the same list, tile by tile, frame by frame,
+// whatever changes in between.
+TEST(a_kept_beginning_gives_the_same_picture) {
+    using namespace a6xx;
+    uint64_t used = 0, made = 0, whole = 0, frames = 0, left = 0, tileCount = 0;
+    uint32_t whys = 0;
+    std::map<std::string, uint32_t> changes;
+    for (uint32_t round = 0; round < 9; round++) {
+        uint32_t seed = (77 + round) * 2654435761u;
+        auto rnd = [&](uint32_t n) { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed % n; };
+        const uint32_t W = 512, H = 640, N = 30;
+        enum Kind { kFlat, kConst, kTex, kAttr, kWrites1, kReads1, kKinds };
+        struct Slot { Kind kind; bool blend, there; float vx; uint32_t sx, sy, sw, sh; float colour; uint32_t firstIndex; };
+        std::vector<Slot> slots(N);
+        const uint32_t prefix = 6 + rnd(8);
+        for (uint32_t i = 0; i < N; i++) {
+            Slot& s = slots[i];
+            s.kind = Kind(rnd(kKinds));
+            if (s.kind == kReads1 && i >= prefix && round % 3 != 0) s.kind = kTex;     // (else each frame has tiles drawn whole)
+            if (round % 4 == 3 && (s.kind == kReads1 || s.kind == kWrites1)) s.kind = kFlat;           // (one target alone: a cover hides all before it)
+            s.blend = rnd(2) != 0;
+            s.there = true;
+            s.vx = 0;
+            s.sx = s.sy = 0, s.sw = W, s.sh = H;
+            if (s.kind == kReads1 && i >= prefix) s.sx = rnd(W - 60), s.sy = rnd(H - 60), s.sw = 1 + rnd(60), s.sh = 1 + rnd(60);
+            s.colour = 0;
+            s.firstIndex = 0;
+        }
+        const uint32_t coverAt = round % 2 ? rnd(prefix) : ~0u;
+        struct Side {
+            Rig r;
+            std::vector<std::shared_ptr<Texture>> targets, tex;
+            std::shared_ptr<Texture> one, noise, spare;
+            std::shared_ptr<Buffer> vertices, indices, consts;
+            std::map<uint64_t, std::map<uint64_t, std::string>> memory;     // by address, by tile's corner
+            size_t draws = 0, blits = 0;
+        };
+        Side sides[2];
+        std::string why;
+        const Program flat = flatProgram(), tex = texProgram(), attr = attrProgram();
+        const Program cflat{kernels::tri_flat_vs_air, kernels::tri_cflat_fs_air, Linkage{}, "tri_cflat"};
+        const Program writes1{kernels::tri_flat_vs_air, kernels::tri_mrt1_fs_air, Linkage{}, "tri_mrt1"};
+        Program reads1{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "tri_fb1"};
+        for (KernelTexture& t : reads1.fs.k.textures) if (t.fbTarget != 0) t.fbTarget = 2;
+        std::vector<Program> programs;
+        for (const Program& p : {flat, cflat, tex, attr, writes1, reads1}) {
+            for (int b = 0; b < 2; b++) {
+                programs.push_back(p);
+                programs.back().uid = programs.size();
+                for (ColorBlend* c : {&programs.back().blend, &programs.back().moreBlend[0]}) c->enabled = b != 0, c->dstRgb = c->dstAlpha = b ? 7 : 0;
+            }
+        }
+        Sampler smp = nearestClamp();
+        const uint32_t surface = 7;
+        std::vector<uint32_t> junk(64 * 64);
+        for (Side& s : sides) {
+            s.r.fake->setVscVisible(~0u);
+            for (int i = 0; i < 3; i++) s.targets.push_back(target(s.r, W, H, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm));
+            s.one = target(s.r, W, H, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kRGBA16Float);
+            s.r.fake->addSurface(surface, 64, 64, 256, 0x42475241, 0);
+            for (uint32_t i = 0; i < N; i++) {
+                if (i % 4 == 0) {
+                    TextureDesc d;
+                    d.width = d.height = 64;
+                    d.format = PixelFormat::kBGRA8Unorm;
+                    s.tex.push_back(Texture::wrapSurface(*s.r.gpu, surface, d, &why));
+                    CHECK(s.tex.back() != nullptr);
+                    s.tex.back()->buffer()->bo().setMark(1);
+                } else {
+                    s.tex.push_back(target(s.r, 64, 64, kTextureUsageRead | kTextureUsageRenderTarget));
+                    CHECK(s.tex.back()->replace(0, 0, 64, 64, junk.data(), 256, &why));
+                }
+            }
+            s.noise = target(s.r, 64, 64);
+            s.spare = target(s.r, 64, 64);
+            s.vertices = newBuffer(*s.r.gpu, 12 * 6 * N, &why);
+            s.indices = newBuffer(*s.r.gpu, 2 * 64 * N, &why);
+            s.consts = newBuffer(*s.r.gpu, 256 * N, &why);
+            memset(s.vertices->contents(), 0, 12 * 6 * N);
+            memset(s.consts->contents(), 0, 256 * N);
+            for (uint32_t i = 0; i < 64 * N; i++) static_cast<uint16_t*>(s.indices->contents())[i] = uint16_t((i + i / 6) % 6);
+        }
+        std::vector<uint32_t> mark(2, 1);
+        // what a draw of slot I reads now, and how it is drawn
+        auto token = [&](Side& s, uint32_t i, const std::string& one) {
+            const Slot& x = slots[i];
+            uint64_t h = 1469598103934665603ull;
+            auto mix = [&](const void* p, size_t n) { for (size_t k = 0; k < n; k++) h = (h ^ static_cast<const uint8_t*>(p)[k]) * 1099511628211ull; };
+            mix(&x.vx, 4), mix(&x.sx, 16), mix(&x.colour, 4), mix(&x.blend, 1);
+            if (x.kind == kConst) mix(static_cast<uint8_t*>(s.consts->contents()) + 256 * i, 16);
+            if (x.kind == kAttr) {
+                for (uint32_t k = 0; k < 6; k++) {
+                    const uint16_t v = static_cast<uint16_t*>(s.indices->contents())[64 * i + x.firstIndex + k];
+                    mix(static_cast<uint8_t*>(s.vertices->contents()) + 12 * (6 * i + v), 12);
+                }
+            }
+            if (x.kind == kTex) mix(static_cast<uint8_t*>(s.tex[i]->buffer()->contents()) + (s.tex[i]->gpuAddress() - s.tex[i]->buffer()->gpuAddress()), 4);
+            char b[64];
+            snprintf(b, sizeof b, " %u:%llx", i, (unsigned long long)h);
+            return std::string(b) + (x.kind == kReads1 ? "{" + one + "}" : "");
+        };
+        // the tiles the GPU ran since: their pictures
+        auto follow = [&](Side& s) {
+            const std::vector<FakeGpu::DrawSeen> seen = s.r.fake->drawsSeen();
+            const std::vector<FakeGpu::TileBlit> blits = s.r.fake->tileBlits();
+            std::string zero, one;
+            uint32_t tile = ~0u;
+            auto at = [&](uint32_t t) { if (t != tile) tile = t, zero = "?", one = "?"; };
+            auto run = [&](size_t to) {
+                for (; s.draws < to; s.draws++) {
+                    const FakeGpu::DrawSeen& d = seen[s.draws];
+                    at(d.tile);
+                    float f;
+                    const uint32_t v = d.regs.count(REG_A6XX_RB_BLEND_RED_F32) ? d.regs.at(REG_A6XX_RB_BLEND_RED_F32) : 0;
+                    std::memcpy(&f, &v, 4);
+                    const uint32_t i = uint32_t(f + 0.5f);
+                    CHECK(i < N);
+                    // (a draw reaches a tile its scissor meets; the trace has it in every tile)
+                    const uint32_t tl = d.regs.at(REG_A6XX_GRAS_SC_WINDOW_SCISSOR_TL), br = d.regs.at(REG_A6XX_GRAS_SC_WINDOW_SCISSOR_TL + 1);
+                    const Slot& x = slots[i];
+                    if (x.sx > (br & 0xffff) || x.sy > br >> 16 || x.sx + x.sw <= (tl & 0xffff) || x.sy + x.sh <= tl >> 16) continue;
+                    (x.kind == kWrites1 ? one : zero) += token(s, i, one);
+                }
+            };
+            for (; s.blits < blits.size(); s.blits++) {
+                const FakeGpu::TileBlit& b = blits[s.blits];
+                run(b.draws);
+                at(b.tile);
+                const uint64_t corner = uint64_t(b.x) << 32 | b.y;
+                if (b.kind == 1) s.memory[b.address][corner] = zero;
+                else if (b.kind == 0) zero = s.memory[b.address][corner];
+                else if (b.gmem == 0) zero = "clear";
+                else one = "clear";
+            }
+            run(seen.size());
+            s.r.fake->forgetSeen();
+            s.draws = s.blits = 0;
+        };
+        auto record = [&](Side& s, uint32_t frame, bool on, uint32_t cover2) {
+            auto cb = s.r.queue->commandBuffer();
+            cb->setGmemMinDraws(10);
+            cb->setKeep(on, 1000);
+            RenderPass a;
+            a.color0 = s.targets[frame % 3].get();
+            a.load = LoadAction::kClear;
+            a.more[0].texture = s.one.get();
+            a.more[0].load = LoadAction::kDontCare;
+            a.more[0].store = StoreAction::kDontCare;
+            render::Options o;
+            o.gmemBinning = round % 3 != 1;
+            for (uint32_t i = 0; i < N; i++) {
+                const Slot& x = slots[i];
+                if (!x.there) continue;
+                Draw d = wholeDraw(6, W, H);
+                d.viewport = Viewport{double(x.vx), 0, double(W), double(H), 0, 1};
+                d.scissor = Scissor{x.sx, x.sy, x.sw, x.sh};
+                d.blendColor[0] = float(i);
+                d.blendColor[1] = x.colour;
+                Bindings vsb, fsb;
+                if (x.kind == kConst) fsb.buffers = {Binding{s.consts.get(), 256ull * i}};
+                if (x.kind == kTex) fsb.textures = {s.tex[i].get()}, fsb.samplers = {&smp};
+                if (x.kind == kAttr) {
+                    vsb.buffers = {Binding{s.vertices.get(), 72ull * i}};
+                    d.indexBuffer = s.indices.get();
+                    d.indexOffset = 2 * (64 * i + x.firstIndex);
+                }
+                cb->setCovers((i == coverAt || i == cover2) && x.kind == kFlat && !x.blend);
+                CHECK(cb->draw(programs[2 * x.kind + x.blend], a, d, vsb, fsb, o));
+                a.load = LoadAction::kLoad;
+            }
+            // (something after it: the pass closes here, not only at the commit)
+            CHECK(cb->blit(*s.noise, 0, render::BlitRect{0, 0, 4, 4}, *s.spare, 0, render::BlitRect{0, 0, 4, 4}, false));
+            return cb;
+        };
+        auto finish = [&](Side& s, const std::shared_ptr<CommandBuffer>& cb) {
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+            follow(s);
+        };
+        std::shared_ptr<CommandBuffer> late[2], other[2];     // (recorded, not committed yet: a write of a texture; a whole frame)
+        uint32_t lateSlot = ~0u;
+        std::vector<Slot> otherSlots;
+        for (uint32_t frame = 0; frame < 90; frame++) {
+            // mostly what comes after the beginning changes; now and then something in it
+            std::string what = "nothing";
+            const uint32_t many = rnd(3);
+            for (uint32_t c = 0; c <= many; c++) {
+                const uint32_t i = rnd(other[0] != nullptr ? 2 : 6) == 0 ? rnd(N) : prefix + rnd(N - prefix), value = 1 + rnd(1u << 20), way = other[0] != nullptr ? rnd(5) : rnd(10);
+                Slot& x = slots[i];
+                if (way == 0) x.vx = float(rnd(5)), what = "viewport";
+                else if (way == 1 && x.kind != kReads1) x.sw = W - rnd(3), what = "scissor";
+                else if (way == 2) x.colour = float(rnd(4)), what = "blend colour";
+                else if (way == 3) x.there = !x.there, what = "a draw more or less";
+                else if (way == 4) x.blend = !x.blend, what = "program";
+                else if (x.kind == kAttr && way < 7) x.firstIndex = 6 * rnd(3), what = "indices";
+                else for (int k = 0; k < 2; k++) {
+                    Side& s = sides[k];
+                    if (x.kind == kConst) static_cast<uint32_t*>(s.consts->contents())[64 * i + rnd(1)] = value, what = "constants";
+                    if (x.kind == kAttr) static_cast<uint32_t*>(s.vertices->contents())[18 * i + value % 18] = value, what = "vertices";
+                    if (x.kind != kTex) continue;
+                    if (i % 4 == 0) {      // (another process's write: the memory, then the mark)
+                        *static_cast<uint32_t*>(s.tex[i]->buffer()->contents()) = value;
+                        s.tex[i]->buffer()->bo().setMark(++mark[size_t(k)] + 1);
+                        what = "surface";
+                    } else if (way < 8 || late[0] != nullptr) {
+                        CHECK(s.tex[i]->replace(0, 0, 1, 1, &value, 4, &why));
+                        what = "texture by the processor";
+                    } else {               // (by the GPU: before the frame, or recorded before it and run after it)
+                        CHECK(s.noise->replace(0, 0, 1, 1, &value, 4, &why));
+                        auto cb = s.r.queue->commandBuffer();
+                        CHECK(cb->blit(*s.noise, 0, render::BlitRect{0, 0, 64, 64}, *s.tex[i], 0, render::BlitRect{0, 0, 64, 64}, false));
+                        if (true) finish(s, cb), what = "texture by the GPU";
+                    }
+                }
+                changes[what]++;
+            }
+            if (late[0] == nullptr && other[0] == nullptr && rnd(6) == 0) {      // (of a texture the beginning reads)
+                const uint32_t value = 1 + rnd(1u << 20);
+                for (uint32_t i = 0; i < prefix; i++) {
+                    if (slots[i].kind != kTex || i % 4 == 0 || (lateSlot != ~0u && rnd(2))) continue;
+                    lateSlot = i;
+                }
+                for (int k = 0; k < 2 && lateSlot != ~0u; k++) {
+                    CHECK(sides[k].noise->replace(0, 0, 1, 1, &value, 4, &why));
+                    late[k] = sides[k].r.queue->commandBuffer();
+                    CHECK(late[k]->blit(*sides[k].noise, 0, render::BlitRect{0, 0, 64, 64}, *sides[k].tex[lateSlot], 0, render::BlitRect{0, 0, 64, 64}, false));
+                    changes["texture by the GPU, late"] += k;
+                }
+            }
+            const uint32_t act = rnd(8);
+            uint32_t cover2 = ~0u;
+            if (rnd(8) == 0) for (uint32_t i = prefix; i < N; i++) if (slots[i].kind == kFlat && !slots[i].blend) cover2 = i;
+            const bool on = act != 0, hold = act == 2 && other[0] == nullptr && late[0] == nullptr, lets = rnd(4) == 0;
+            auto count = [&](const std::shared_ptr<CommandBuffer>& x) {
+                const CommandBuffer::KeepCounts& c = x->keepCounts();
+                used += c.used, made += c.made, whole += c.whole, left += c.draws, tileCount += c.tiles, whys |= c.why, frames++;
+            };
+            if (hold) otherSlots = slots;
+            for (int k = 0; k < 2; k++) {
+                Side& s = sides[k];
+                std::shared_ptr<CommandBuffer> dropped = act == 1 ? record(s, frame, k == 0, cover2) : nullptr;   // (never committed)
+                if (hold) other[k] = record(s, frame + 1, k == 0, cover2);
+                auto cb = record(s, frame, on && k == 0, cover2);
+                finish(s, cb);
+                if (k == 0) count(cb);
+                else CHECK_EQ(cb->keepCounts().used, 0u);
+                if (other[k] != nullptr && lets) {        // (as it was recorded, whatever changed since)
+                    std::swap(slots, otherSlots);
+                    finish(s, other[k]);
+                    std::swap(slots, otherSlots);
+                    if (k == 0) count(other[k]);
+                    other[k] = nullptr;
+                }
+                if (late[k] != nullptr && lets) finish(s, late[k]), late[k] = nullptr;
+            }
+            if (late[0] == nullptr) lateSlot = ~0u;
+            CHECK_EQ(sides[0].r.fake->stats().faults, 0u);
+            for (int t = 0; t < 3; t++) {
+                const auto &a = sides[0].memory[sides[0].targets[size_t(t)]->gpuAddress()], &b = sides[1].memory[sides[1].targets[size_t(t)]->gpuAddress()];
+                if (a == b) continue;
+                fprintf(stderr, "round %u frame %u after %s, act %u: target %d differs, %zu and %zu tiles\n", round, frame, what.c_str(), act, t, a.size(), b.size());
+                for (const auto& [corner, list] : b) {
+                    auto f = a.find(corner);
+                    if (f != a.end() && f->second == list) continue;
+                    const std::string mine = f != a.end() ? f->second : "none";
+                    size_t from = 0;
+                    while (from < mine.size() && from < list.size() && mine[from] == list[from]) from++;
+                    from = from > 60 ? from - 60 : 0;
+                    fprintf(stderr, " tile %x,%x, from %zu of %zu and %zu, beginning %u\n  kept:%.300s\n  full:%.300s\n", uint32_t(corner >> 32), uint32_t(corner), from, mine.size(),
+                            list.size(), prefix, mine.substr(from).c_str(), list.substr(from).c_str());
+                    break;
+                }
+                CHECK(false);
+                return;
+            }
+        }
+        CHECK(sides[1].memory[sides[1].targets[0]->gpuAddress()].size() >= 3u);
+    }
+    printf("       %llu frames, %llu begun with a kept picture, %llu pictures made, %llu draws left out, %llu of %llu tiles whole, why not %#x\n",
+           (unsigned long long)frames, (unsigned long long)used, (unsigned long long)made, (unsigned long long)left, (unsigned long long)whole,
+           (unsigned long long)tileCount, whys);
+    for (const auto& [w, n] : changes) printf("       changed %u times: %s\n", n, w.c_str());
+    CHECK(used > frames / 4);
+    CHECK(whole > 0);
+}
+
+// setFence: a tile steps over the stops it has no need of. Judged from what the GPU model ran, by the pixels alone: in each tile
+// a fetching draw may read no pixel that a draw before it wrote since the tile's last stop -- but one of the fetching draws
+// right before it, which the rasterizer orders. And the tiles' draws are the same as without it, state and all.
+TEST(a_tile_steps_over_the_stops_it_does_not_need) {
+    using namespace a6xx;
+    uint64_t made = 0, left = 0, used = 0, whole = 0, reads = 0, unknown = 0;
+    for (uint32_t round = 0; round < 16; round++) {
+        uint32_t seed = (191 + round) * 2654435761u;
+        auto rnd = [&](uint32_t n) { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed % n; };
+        const uint32_t W = 512, H = 640, N = 36, prefix = 6;
+        struct Slot { uint32_t kind; bool boxed; uint32_t x, y, w, h; };   // 0 writes; 1 reads the first attachment; 2 writes the second; 3 reads it
+        struct Side { Rig r; std::shared_ptr<Texture> zero, one, noise, spare; };
+        Side sides[2];
+        std::vector<Program> programs;
+        const Program writes0 = flatProgram(), reads0{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "tri_fb"};
+        const Program writes1{kernels::tri_flat_vs_air, kernels::tri_mrt1_fs_air, Linkage{}, "tri_mrt1"};
+        Program reads1{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "tri_fb1"};
+        for (KernelTexture& t : reads1.fs.k.textures) if (t.fbTarget != 0) t.fbTarget = 2;
+        for (const Program& p : {writes0, reads0, writes1, reads1}) programs.push_back(p), programs.back().uid = programs.size();
+        for (Side& s : sides) {
+            s.r.fake->setVscVisible(~0u);
+            s.zero = target(s.r, W, H, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+            s.one = target(s.r, W, H, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kRGBA16Float);
+            s.noise = target(s.r, 64, 64), s.spare = target(s.r, 64, 64);
+        }
+        std::vector<Slot> slots(N);
+        for (uint32_t frame = 0; frame < 24; frame++) {
+            for (uint32_t i = frame == 0 ? 0 : prefix; i < N; i++) {
+                Slot& s = slots[i];
+                const uint32_t k = rnd(12), small = 1 + rnd(120);
+                s.kind = k < 5 ? 0 : k < 9 || round % 4 == 0 ? 1 : k < 11 ? 2 : i < prefix || (round % 4 != 2 && rnd(12) != 0) ? 0 : 3;
+                s.boxed = rnd(3) != 0;
+                s.w = i < prefix ? W : 1 + rnd(small), s.h = i < prefix ? H : 1 + rnd(small);
+                s.x = rnd(W - s.w + 1), s.y = rnd(H - s.h + 1);
+                // (now and then right beside the one before, or on its last pixel)
+                if (i > prefix && rnd(3) == 0) {
+                    const Slot& b = slots[i - 1];
+                    s.x = std::min(b.x + b.w - rnd(2), W - s.w), s.y = std::min(b.y + rnd(b.h), H - s.h);
+                }
+            }
+            std::vector<std::pair<uint32_t, uint64_t>> drawn[2];
+            for (int k = 0; k < 2; k++) {
+                Side& s = sides[k];
+                auto cb = s.r.queue->commandBuffer();
+                cb->setGmemMinDraws(10);
+                cb->setKeep(round % 2 != 0, 1000);
+                cb->setFence(k == 0);
+                RenderPass a;
+                a.color0 = s.zero.get();
+                a.load = LoadAction::kClear;
+                a.more[0].texture = s.one.get();
+                a.more[0].load = LoadAction::kDontCare;
+                a.more[0].store = StoreAction::kDontCare;
+                render::Options o;
+                o.gmemBinning = round % 3 != 1;
+                for (uint32_t i = 0; i < N; i++) {
+                    const Slot& x = slots[i];
+                    Draw d = wholeDraw(6, W, H);
+                    // (its area said by the scissor, or by the caller over a scissor of everything)
+                    d.scissor = x.boxed ? Scissor{0, 0, W, H} : Scissor{x.x, x.y, x.w, x.h};
+                    d.blendColor[0] = float(i);
+                    if (x.boxed) cb->setBox(int32_t(x.x), int32_t(x.y), int32_t(x.x + x.w) - 1, int32_t(x.y + x.h) - 1);
+                    CHECK(cb->draw(programs[x.kind], a, d, Bindings{}, Bindings{}, o));
+                    a.load = LoadAction::kLoad;
+                }
+                CHECK(cb->blit(*s.noise, 0, render::BlitRect{0, 0, 4, 4}, *s.spare, 0, render::BlitRect{0, 0, 4, 4}, false));
+                cb->commit();
+                cb->waitUntilCompleted();
+                CHECK(cb->status() == CommandBuffer::kCompleted);
+                if (k == 0) made += cb->fenceCounts().made, left += cb->fenceCounts().left, unknown += cb->fenceCounts().unknown;
+                if (k == 0) used += cb->keepCounts().used, whole += cb->keepCounts().whole;
+                const std::vector<FakeGpu::DrawSeen> seen = s.r.fake->drawsSeen();
+                const std::vector<FakeGpu::TileStop> stops = s.r.fake->tileStops();
+                CHECK(!stops.empty());
+                size_t stop = 0;
+                uint32_t tile = ~0u;
+                struct Wrote { uint32_t i; int32_t x0, y0, x1, y1; };
+                std::vector<Wrote> since;
+                for (size_t n = 0; n < seen.size(); n++) {
+                    const FakeGpu::DrawSeen& d = seen[n];
+                    if (d.tile != tile) tile = d.tile, since.assign(1, Wrote{~0u, 0, 0, int32_t(W), int32_t(H)});    // (its load or Clear)
+                    for (; stop < stops.size() && stops[stop].draws <= n; stop++) if (stops[stop].tile == tile) since.clear();
+                    float f;
+                    const uint32_t v = d.regs.count(REG_A6XX_RB_BLEND_RED_F32) ? d.regs.at(REG_A6XX_RB_BLEND_RED_F32) : 0;
+                    std::memcpy(&f, &v, 4);
+                    const uint32_t i = uint32_t(f + 0.5f);
+                    CHECK(i < N);
+                    drawn[k].emplace_back(i, d.state);
+                    const Slot& x = slots[i];
+                    const uint32_t tl = d.regs.at(REG_A6XX_GRAS_SC_WINDOW_SCISSOR_TL), br = d.regs.at(REG_A6XX_GRAS_SC_WINDOW_SCISSOR_TL + 1);
+                    const Wrote w{i, int32_t(std::max(x.x, tl & 0xffff)), int32_t(std::max(x.y, tl >> 16)), int32_t(std::min(x.x + x.w - 1, br & 0xffff)),
+                                  int32_t(std::min(x.y + x.h - 1, br >> 16))};
+                    if (w.x0 > w.x1 || w.y0 > w.y1) continue;
+                    if (x.kind & 1) {
+                        reads++;
+                        uint32_t run = i;       // the first of the fetching draws it comes right after
+                        while (run > 0 && (slots[run - 1].kind & 1)) run--;
+                        for (const Wrote& b : since) {
+                            const bool meet = b.x0 <= w.x1 && b.x1 >= w.x0 && b.y0 <= w.y1 && b.y1 >= w.y0;
+                            if (!meet || (b.i != ~0u && b.i >= run)) continue;
+                            printf("round %u frame %u side %d tile %u: draw %u reads what draw %d wrote, no stop between\n", round, frame, k, tile, i, int(b.i));
+                            CHECK(false);
+                            return;
+                        }
+                    }
+                    since.push_back(w);
+                }
+                s.r.fake->forgetSeen();
+            }
+            CHECK(drawn[0] == drawn[1]);
+        }
+    }
+    printf("       stops made %llu, stepped over %llu; passes begun with a kept picture %llu, tiles whole in them %llu; %llu reads judged\n",
+           (unsigned long long)made, (unsigned long long)left, (unsigned long long)used, (unsigned long long)whole, (unsigned long long)reads);
+    CHECK(left > made);
+    CHECK(made > 1000);
+    CHECK(used > 100);
+    CHECK(whole > 0);
+    CHECK(unknown == 0);
+}

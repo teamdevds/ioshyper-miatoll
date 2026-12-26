@@ -84,6 +84,8 @@ public:
 
     const std::vector<uint32_t>& words() const { return words_; }
     size_t size() const { return words_.size(); }
+    // the packet whose header is word AT made a CP_NOP of as many words: whatever it did it does not, and nothing moves
+    void blank(size_t at);
     size_t capacity() const { return words_.capacity(); }
     void clear() { words_.clear(); }   // (the memory stays: a stream used again grows no more)
     void reserve(size_t words) { words_.reserve(words); }

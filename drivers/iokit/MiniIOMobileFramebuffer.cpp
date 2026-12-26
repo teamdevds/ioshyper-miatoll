@@ -65,6 +65,7 @@ enum {
 	kFBMethodGetDotPitch            = 28,
 	kFBMethodGetDisplayArea         = 29,
 	kFBMethodSwapCancel             = 52,
+	kFBMethodSetMatrix              = 55,
 	kFBMethodGetColorRemapMode      = 57,
 	kFBMethodNotifications          = 72,
 	kFBMethodChangeFrameInfo        = 73,
@@ -216,6 +217,7 @@ static TUNABLE(uint32_t, gThreads, "fb_threads", 4);
 static TUNABLE(uint32_t, gDirect, "fb_direct", 1);      /* (default since kernel.dd2-1207, owner OK'd 12-07) */
 extern "C" bool hakios_dd_show(const void * pixels, uint32_t width, uint32_t height, uint32_t stride);
 extern "C" void hakios_dd_off(void);
+extern "C" bool hakios_display_colour(const int64_t matrix[9]);
 /*
  * Boot-arg fb_neon=0: a pixel at a time, as before (popsicle, 2026-11-25). fb_one=0: with fb_double=1, the copy to the panel's
  * memory after the whole frame is drawn, as before; by default, when one layer covers the panel and no readout is waited
@@ -407,7 +409,8 @@ extern "C" void loader_screen_shown_frame(uint64_t phys, uint32_t width, uint32_
 extern "C" void hakios_mmio_watch(const char * name, uint32_t phys);
 extern "C" void hakios_cpufreq_hint(void);   /* board/adreno.c: "THE BUS HUNG" */
 #define CTL_INTF_FLUSH          0x110
-#define CTL_FLUSH_INTF          (1u << 31)              /* (dpu_hw_ctl.c: INTF_IDX, with CTL_INTF_FLUSH's bit for the interface) */
+#define CTL_FLUSH_INTF          (1u << 31)
+#define CTL_FLUSH_COLOUR        (1u << 13)              /* (miatoll 12-20: DSPP_0, Night Shift's, board/backlight.c; kept while pending) */              /* (dpu_hw_ctl.c: INTF_IDX, with CTL_INTF_FLUSH's bit for the interface) */
 class IOMobileFramebuffer;
 static IOMobileFramebuffer * gFlipping;         /* the one that flips, for hakios_display_quiesce() */
 
@@ -1726,7 +1729,7 @@ IOMobileFramebuffer::flipSettle(void)
 			pipeUnscaled();
 			fPipeRegs[SSPP_SRC0_ADDR / 4] = (uint32_t) fFlipPhys[0];
 			fCtlRegs[CTL_INTF_FLUSH / 4] = 1u << fIntfIndex;
-			fCtlRegs[CTL_FLUSH / 4] = (1u << fFlipBit) | CTL_FLUSH_INTF;
+			fCtlRegs[CTL_FLUSH / 4] = (1u << fFlipBit) | CTL_FLUSH_INTF | (fCtlRegs[CTL_FLUSH / 4] & CTL_FLUSH_COLOUR);
 			fBase = fFlipVirt[0];
 			fFlipCount = 0;
 			loader_screen_shown(0);
@@ -1762,7 +1765,7 @@ flushAddress(volatile uint32_t * pipe, volatile uint32_t * ctl, uint32_t pipePhy
 	hakios_mmio_watch("ctl0 CTL_INTF_FLUSH", ctlPhys + CTL_INTF_FLUSH);
 	ctl[CTL_INTF_FLUSH / 4] = 1u << intf;
 	hakios_mmio_watch("ctl0 CTL_FLUSH", ctlPhys + CTL_FLUSH);
-	ctl[CTL_FLUSH / 4] = (1u << bit) | CTL_FLUSH_INTF;
+	ctl[CTL_FLUSH / 4] = (1u << bit) | CTL_FLUSH_INTF | (ctl[CTL_FLUSH / 4] & CTL_FLUSH_COLOUR);
 	__builtin_arm_dsb(0xf);
 	hakios_mmio_watch(NULL, 0);
 }
@@ -4489,6 +4492,16 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 			uint32_t ids[2] = { kFBColorID, kFBTimingID };
 
 			memcpy((uint8_t *) args->structureOutput + 4, ids, sizeof(ids));
+		}
+		return kIOReturnSuccess;
+
+	case kFBMethodSetMatrix:                        /* in: 9; the nine numbers (Night Shift, True Tone: board/colour_core.h) */
+		if (args->scalarInputCount >= 1 && in[0] == 9 && args->structureInput != NULL &&
+		    args->structureInputSize == 9 * sizeof(int64_t)) {
+			int64_t matrix[9];
+
+			memcpy(matrix, args->structureInput, sizeof(matrix));
+			(void) hakios_display_colour(matrix);
 		}
 		return kIOReturnSuccess;
 

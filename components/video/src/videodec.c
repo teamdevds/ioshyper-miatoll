@@ -83,16 +83,13 @@ extern void *CMBaseObjectGetDerivedStorage(CMBaseObjectRef);
 static int console = -1;
 static const char *me = "?";
 
-static void __attribute__((format(printf, 1, 2)))
-say(const char *format, ...)
+static void
+vsay(const char *format, va_list ap)
 {
 	char line[400];
-	va_list ap;
 	int n = snprintf(line, sizeof(line), "hakios: video: %s[%d]: ", me, getpid());
 
-	va_start(ap, format);
 	n += vsnprintf(line + n, sizeof(line) - (size_t)n, format, ap);
-	va_end(ap);
 	if (n > (int)sizeof(line) - 2) {
 		n = sizeof(line) - 2;
 	}
@@ -100,6 +97,30 @@ say(const char *format, ...)
 	if (console >= 0) {
 		(void)write(console, line, (size_t)n);
 	}
+}
+
+static void __attribute__((format(printf, 1, 2)))
+say(const char *format, ...)
+{
+	va_list ap;
+
+	va_start(ap, format);
+	vsay(format, ap);
+	va_end(ap);
+}
+
+/* (vtparavirt.c: VideoToolbox's paravirtualized decoders, answered here by FFmpeg too) */
+void vtpv_start(void);
+void vtpv_say(const char *format, ...) __attribute__((format(printf, 1, 2)));
+
+void
+vtpv_say(const char *format, ...)
+{
+	va_list ap;
+
+	va_start(ap, format);
+	vsay(format, ap);
+	va_end(ap);
 }
 
 static const char *
@@ -659,6 +680,8 @@ start(void)
 		return;
 	}
 	av_log_set_callback(ffmpeg_log);
+	/* (first: VideoToolbox asks for the paravirtual host once, and registering a decoder can be what makes it ask) */
+	vtpv_start();
 	OSStatus h264 = VTRegisterVideoDecoder(kCMVideoCodecType_H264, create);
 	OSStatus hevc = VTRegisterVideoDecoder(kCMVideoCodecType_HEVC, create);
 

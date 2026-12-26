@@ -67,6 +67,9 @@ pac_strip "$OBJ/mcdump"
 # trail: the kernel's messages saved to the data volume every minute (a trail for freezes)
 $DYN -o "$OBJ/trail" "$US/src/trail.c"
 pac_strip "$OBJ/trail"
+# wifi_keep: the saved Wi-Fi networks kept over a restart that loses them (etc/rc: boot; etc/rc.jobs: watch)
+$DYN -O2 -o "$OBJ/wifi_keep" "$US/src/wifi_keep.c"
+pac_strip "$OBJ/wifi_keep"
 # the Pixel 4a's sensors (boot-args fastrpc=1 sns=2): the DSP's sensors process attached and its files served
 # (src/fastrpc: Yofuness/ios-sunfish's fastrpc.c, MIT), and its samples read and handed to the kernel's hw.sensors
 # (src/sensors: Yofuness/ios-sunfish's phone/sensors, MIT)
@@ -188,6 +191,7 @@ done
 cp "$OBJ/rwtouch" "$T/bin/rwtouch"
 cp "$OBJ/mcdump" "$T/bin/mcdump"
 cp "$OBJ/trail" "$T/bin/trail"
+cp "$OBJ/wifi_keep" "$T/bin/wifi_keep"
 cp "$OBJ/hakios-fastrpc" "$OBJ/hakios-sensors" "$T/bin/"
 cp "$OBJ/apfsrw_test" "$T/bin/apfsrw_test"
 "$LDID" -S "$T/bin/apfsrw_test"
@@ -799,6 +803,9 @@ echo "/hakios/lib/libhakios-poster.dylib PosterBoard" >> $T/etc/inject.conf
 # (2026-11-28) poster snapshots as PNG, not ATX, in every process that writes or reads them (src:
 # components/wallpaper/inject_snapformat.c; boot-arg poster_atx=1: Apple's ATX)
 echo "/hakios/lib/libhakios-snapformat.dylib PosterBoard Preferences SpringBoard CollectionsPoster EmojiPosterExtension GradientPosterExtension MercuryPosterExtension PhotosPosterProvider AegirPoster ClockPosterExtension InfographPoster AmbientPhotoFramePosterProvider AvatarPosterExtension" >> $T/etc/inject.conf
+# (2026-12-17) a wallpaper made from a photo is saved: its HEIC images written as PNG, there being no HEVC encoder (src:
+# components/wallpaper/inject_heicpng.c)
+echo "/hakios/lib/libhakios-heicpng.dylib PosterBoard PhotosPosterProvider" >> $T/etc/inject.conf
 [ "${POSTERHOST:-1}" = 0 ] || echo "/hakios/lib/libhakios-posterhost.dylib Preferences SpringBoard PosterBoard" >> $T/etc/inject.conf
 # CollectionsPoster, the WallpaperKit extension that draws the collections poster (src: components/wallpaper/inject_wallpaper.m)
 echo "/hakios/lib/libhakios-wallpaper.dylib CollectionsPoster" >> $T/etc/inject.conf
@@ -812,6 +819,9 @@ echo "/hakios/lib/libhakios-backlight.dylib SpringBoard" >> $T/etc/inject.conf
 # hw.backlight; backboardd for CoreBrightness's own side (src: components/brightness/inject_brightness.c). It does
 # nothing where the kernel has no backlight (boot-arg backlight=0).
 echo "/hakios/lib/libhakios-brightness.dylib SpringBoard backboardd Preferences" >> $T/etc/inject.conf
+# Settings > General > iPhone Storage: what its daemon asks APFS for, answered from the file system (src:
+# components/storage/storage_sizes.c)
+echo "/hakios/lib/libhakios-storage.dylib spaceattributiond" >> $T/etc/inject.conf
 # cameracaptured, iOS 27's camera daemon: the flashlight's server given the kernel's flashlight (src:
 # components/camera/src/inject_capture.c). It does nothing where the kernel has none (boot-arg torch=3).
 echo "/hakios/lib/libhakios-capture.dylib cameracaptured" >> $T/etc/inject.conf
@@ -931,6 +941,8 @@ cat >> "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-assistantd.dylib assistantd
 /hakios/lib/libhakios-calls.dylib callservicesd InCallService
 /hakios/lib/libhakios-spotlight.dylib spotlightknowledged spotlightknowledged.updater spotlightknowledged.graph
+/hakios/lib/libhakios-qumodel.dylib Spotlight
+/hakios/lib/libhakios-kbfast.dylib Spotlight
 /hakios/lib/libhakios-audiotune.dylib audiomxd
 CONF
 # (libhakios-oslog in wifid: without its own log wifid dropped the network after 60 s, 12-08; libstdc++.6: the old GNU

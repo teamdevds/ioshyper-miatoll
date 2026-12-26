@@ -79,6 +79,9 @@
 extern void hakios_run_self_stop(const char *why);
 /* (boot-arg apfs_test_break=SECS, 0 = off: the safe stop's test -- see rw_commit) */
 static TUNABLE(uint32_t, apfs_rw_test_break, "apfs_test_break", 0);
+/* (boot-args, 1 = on: a commit serves every fsync that was waiting when it closed; its blocks go out by address) */
+static TUNABLE(uint32_t, apfs_rw_group, "apfs_group", 1);
+static TUNABLE(uint32_t, apfs_rw_sorted, "apfs_sort", 1);
 
 #define APFS_RW_HASH            4096u           /* chains of the node table, a power of two */
 #define APFS_RW_COMMIT_AGE_MS   1000            /* a transaction with changes is committed once this old */
@@ -121,6 +124,9 @@ struct apfs_rwmount {
 	bool                 rm_committer_on;
 	struct apfs_rwnode **rm_hash;
 	uint32_t             rm_mount_time, rm_last_mtime;
+	uint64_t             rm_closed;         /* transactions closed (under rm_lock, exclusive) */
+	uint64_t             rm_out;            /* the newest of them whose writes are out (rm_cmtx) */
+	uint64_t             rm_joined;         /* fsyncs another's commit served */
 	uint64_t             rm_commits, rm_commit_us, rm_commit_us_max, rm_ops, rm_fsyncs, rm_purged;
 	/* where the time goes (microseconds, counts): kern.apfs_rw */
 	uint64_t             rm_t_dread, rm_n_dread, rm_t_dwrite, rm_n_dwrite, rm_t_flush, rm_n_flush;
@@ -252,6 +258,24 @@ rw_dev_write(void *ctx, uint64_t off, const void *buf, size_t len)
 	rm->rm_t_dwrite += rw_us(t0);
 	rm->rm_n_dwrite++;
 	rm->rm_b_dwrite += len;
+	return error;
+}
+
+extern int hakios_ufs_var_write_many(dev_t dev, const uint64_t (*v)[2], uint32_t n);
+static TUNABLE(uint32_t, apfs_rw_many, "apfs_many", 0);
+
+static int
+rw_dev_write_many(void *ctx, uint32_t bs, const uint64_t (*v)[2], uint32_t n)
+{
+	struct apfs_rwmount *rm = ctx;
+	uint64_t t0 = mach_absolute_time();
+	int error = apfs_rw_many != 0 && bs == 4096 ? hakios_ufs_var_write_many(vnode_specrdev(rm->rm_devvp), v, n) : ENXIO;
+
+	if (error == 0) {
+		rm->rm_t_dwrite += rw_us(t0);
+		rm->rm_n_dwrite++;
+		rm->rm_b_dwrite += (uint64_t)n * bs;
+	}
 	return error;
 }
 
@@ -455,8 +479,29 @@ rw_may_change(struct apfs_rwmount *rm, uint64_t blocks)
  * transaction freed are used again only after its writes are out (apfs_w's DURABLE). PUSH: every file's dirty pages
  * to the device first, for the extents committed to say what is there.
  */
+static int rw_commit_after(struct apfs_rwmount *rm, bool push, uint64_t seen);
+
 static int
 rw_commit(struct apfs_rwmount *rm, bool push)
+{
+	return rw_commit_after(rm, push, UINT64_MAX);
+}
+
+/*
+ * fsync(2) and its kin: what the caller has done so far, on the medium. Any transaction closed from here on has it (its
+ * changes were made under rm_lock, which closing takes exclusive; its data was pushed before this), so when one that closed
+ * while this waited for its turn is out, that was this one's commit too. Without it each of the 2900 fsyncs of a start's
+ * first three minutes made its own, one after another: 138 s of commits in 190 s (24 December 2026).
+ */
+static int
+rw_commit_sync(struct apfs_rwmount *rm)
+{
+	return rw_commit_after(rm, false, apfs_rw_group ? os_atomic_load(&rm->rm_closed, seq_cst) : UINT64_MAX);
+}
+
+/* SEEN: the transactions closed when the caller came; UINT64_MAX: a commit of its own, whatever came before */
+static int
+rw_commit_after(struct apfs_rwmount *rm, bool push, uint64_t seen)
 {
 	struct apfs_wiolist *l;
 	uint64_t t0, ns;
@@ -466,6 +511,11 @@ rw_commit(struct apfs_rwmount *rm, bool push)
 		(void)vnode_iterate(rm->rm_mp, 0, rw_push_cb, NULL);
 	}
 	lck_mtx_lock(&rm->rm_cmtx);
+	if (seen != UINT64_MAX && rm->rm_out > seen && !rm->rm_broken) {
+		rm->rm_joined++;
+		lck_mtx_unlock(&rm->rm_cmtx);
+		return 0;
+	}
 	rw_lock(rm);
 	if (apfs_rw_test_break != 0 && !rm->rm_broken && rm->rm_dirty) {
 		struct timespec tn;
@@ -514,7 +564,11 @@ rw_commit(struct apfs_rwmount *rm, bool push)
 		return error;
 	}
 	l = apfs_w_take_io(&rm->rm_w);
+	os_atomic_inc(&rm->rm_closed, seq_cst);
 	rw_unlock(rm);
+	if (l != NULL && apfs_rw_sorted) {
+		apfs_w_io_sort(l);
+	}
 	/* the writes, without the lock */
 	error = l != NULL ? apfs_w_io_write(&rm->rm_dev, rm->rm_w.bs, l) : 0;
 	rw_lock_at(rm, "rw_commit (after the writes)");
@@ -528,6 +582,7 @@ rw_commit(struct apfs_rwmount *rm, bool push)
 	} else {
 		apfs_w_trim(&rm->rm_w, APFS_RW_KEEP_BLOCKS);
 		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+		rm->rm_out = rm->rm_closed;     /* (none closed since: rm_cmtx) */
 		rm->rm_commits++;
 		rm->rm_commit_us += ns / 1000;
 		if (ns / 1000 > rm->rm_commit_us_max) {
@@ -1859,7 +1914,7 @@ apfs_rw_fsync(struct vnop_fsync_args *ap)
 	 */
 	if (ap->a_waitfor == MNT_WAIT && !vnode_isrecycled(vp) && !NODE(vp)->n_gone) {
 		rm->rm_fsyncs++;
-		return rw_commit(rm, false);
+		return rw_commit_sync(rm);
 	}
 	return 0;
 }
@@ -2046,7 +2101,7 @@ apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 			(void)cluster_push(ap->a_vp, IO_SYNC);
 		}
 		rm->rm_fsyncs++;
-		return rw_commit(rm, false);
+		return rw_commit_sync(rm);
 	case RAMFSIOC_GET_DOCID:
 	case RAMFSIOC_GET_GENCOUNT:
 		rw_lock_shared(rm);
@@ -2543,6 +2598,7 @@ apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, int volume, vfs_conte
 	rm->rm_dev.read_data = rw_dev_read;
 	rm->rm_dev.write = rw_dev_write;
 	rm->rm_dev.flush = rw_dev_flush;
+	rm->rm_dev.write_many = rw_dev_write_many;
 	nanotime(&now);
 	rm->rm_mount_time = rm->rm_last_mtime = (uint32_t)now.tv_sec;
 
@@ -2840,12 +2896,12 @@ apfs_rw_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused i
 	lck_mtx_lock(&apfs_rw_list_lock);
 	for (struct apfs_rwmount *rm = apfs_rw_mounts; rm != NULL && used < 4000; rm = rm->rm_next) {
 		used += (size_t)snprintf(buf + used, 8192 - used,
-		    "%s: xid %llu, %llu free of %llu, %llu commits (%llu ms, longest %llu ms), %llu ops, %llu fsyncs, %llu purged, "
+		    "%s: xid %llu, %llu free of %llu, %llu commits (%llu ms, longest %llu ms), %llu ops, %llu fsyncs (%llu joined), %llu purged, "
 		    "%llu blocks held (%llu dirty)%s%s%s\n", vfs_statfs(rm->rm_mp)->f_mntonname, (unsigned long long)rm->rm_w.xid,
 		    (unsigned long long)apfs_w_space(&rm->rm_w), (unsigned long long)rm->rm_w.block_count,
 		    (unsigned long long)rm->rm_commits, (unsigned long long)rm->rm_commit_us / 1000,
 		    (unsigned long long)rm->rm_commit_us_max / 1000, (unsigned long long)rm->rm_ops,
-		    (unsigned long long)rm->rm_fsyncs, (unsigned long long)rm->rm_purged, (unsigned long long)rm->rm_w.nblocks,
+		    (unsigned long long)rm->rm_fsyncs, (unsigned long long)rm->rm_joined, (unsigned long long)rm->rm_purged, (unsigned long long)rm->rm_w.nblocks,
 		    (unsigned long long)rm->rm_w.ndirty, rm->rm_broken ? ", BROKEN at " : "",
 		    rm->rm_broken ? rm->rm_broken_why : "", rm->rm_dirty ? ", changes not committed yet" : "");
 		used += (size_t)snprintf(buf + used, 8192 - used,

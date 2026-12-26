@@ -384,6 +384,8 @@ unsigned hakios_metal_program_stage_words(hakios_metal_program *program, unsigne
 void hakios_metal_program_free(hakios_metal_program *program);
 /* the buffers made from the kernel and those taken again from a queue's pool since the last call, and the bytes made */
 void hakios_metal_buffer_counts(unsigned *made, unsigned *reused, unsigned long long *bytes);
+/* (diagnostic) what decides which pixels a draw of PROGRAM changes: blending, outputs, textures read, attributes; 0, or -1 */
+int hakios_metal_program_describe(hakios_metal_program *program, char *out, unsigned size);
 const char *hakios_metal_program_name(hakios_metal_program *program);   /* "vs+fs" */
 /* STAGE 0 = vertex, 1 = fragment: the resources that stage binds, as hakios_metal_kernel_resource reports a kernel's */
 unsigned hakios_metal_program_resource_count(hakios_metal_program *program, unsigned stage);
@@ -546,6 +548,38 @@ void hakios_metal_queue_free(hakios_metal_queue *queue);
  * there (stderr) and fails its command buffer, as hakios_metal_cb_refuse would; the call itself returns 0. Copies,
  * fills, blits, dispatches and anything asked back wait for what was told before them. Set it with no command buffer
  * of the queue being recorded. */
+/* the next draw covers its whole target (command.hpp: CommandBuffer::setCovers): said before the draw, for it alone */
+void hakios_metal_cb_next_covers(hakios_metal_cb *cb);
+/* the rows of a cleared target known blank already are left as they are (command.hpp: CommandBuffer::setCrop); and the next draw
+ * touches no row of its target from ROWS on (setReach), for it alone */
+void hakios_metal_cb_set_crop(hakios_metal_cb *cb, int on);
+void hakios_metal_cb_next_reach(hakios_metal_cb *cb, unsigned rows);
+unsigned long long hakios_metal_cb_cropped_rows(hakios_metal_cb *cb);
+unsigned hakios_metal_cb_hidden_draws(hakios_metal_cb *cb);   /* draws blanked for one that covers them */
+/* whether PROGRAM's draws replace what they touch and its vertices are CoreAnimation's: a float4 position first of 48 bytes, buffer 1 */
+/* a pass that begins as the same pass of the frame before did begins with the picture kept from it (command.hpp:
+ * CommandBuffer::setKeep); what came of it: pictures made, passes begun with one, tiles drawn whole all the same, all tiles,
+ * draws left out, and why not (render.cpp: KeepWhy), a bit each */
+void hakios_metal_cb_set_keep(hakios_metal_cb *cb, int on);
+void hakios_metal_cb_keep_counts(hakios_metal_cb *cb, unsigned out[6]);
+/* a tile makes only the stops before fetching draws it needs (command.hpp: CommandBuffer::setFence); the next draw touches no
+ * pixel outside BOX, x0 y0 x1 y1 inclusive (setBox), for it alone; stops made, stepped over, passes not followed */
+void hakios_metal_cb_set_fence(hakios_metal_cb *cb, int on);
+void hakios_metal_cb_next_box(hakios_metal_cb *cb, const int box[4]);
+void hakios_metal_cb_fence_counts(hakios_metal_cb *cb, unsigned out[3]);
+/* what the caller knows of a surface's contents (IOSurfaceGetSeed, plus one): another number, other contents; 0 is unknown */
+void hakios_metal_texture_set_mark(hakios_metal_texture *texture, unsigned long long mark);
+/* called with the id of each IOSurface a command buffer writes, once the kernel has the command buffer */
+void hakios_metal_set_surface_written(void (*written)(uint32_t surface));
+int hakios_metal_program_flat_quads(hakios_metal_program *program);
+/* whether its vertices are so, whatever its draws do */
+int hakios_metal_program_corners_first(hakios_metal_program *program);
+/* the passes ended so far handed to the GPU before the commit (command.hpp: CommandBuffer::setEarly); off by default */
+void hakios_metal_cb_set_early(hakios_metal_cb *cb, int on);
+unsigned hakios_metal_cb_early_parts(hakios_metal_cb *cb);   /* handed over before its commit */
+/* buffers begun early, parts, times it had to wait for another open buffer, buffers committed past a begun one, buffers
+ * begun and dropped, nanoseconds spent handing over on the recording thread */
+void hakios_metal_queue_early_stats(hakios_metal_queue *queue, uint64_t out[6]);
 void hakios_metal_queue_set_deferred(hakios_metal_queue *queue, int on);
 
 hakios_metal_cb *hakios_metal_cb_new(hakios_metal_queue *queue);

@@ -44,7 +44,35 @@ diff --git a/libkern/c++/OSKext.cpp b/libkern/c++/OSKext.cpp
  #if XNU_TARGET_OS_XR || XNU_TARGET_OS_BRIDGE
  	int notused;
  	if (PE_parse_boot_argn("-restore", &notused, sizeof(notused))) {
-@@ -15715,7 +15725,11 @@ OSKext::foreachKextInBacktrace(
+@@ -10400,7 +10410,14 @@ OSKext::handleRequest(
+ 	    predicate->isEqualTo(kKextRequestPredicateAuxKCBundleAvailable) ||
+ 	    predicate->isEqualTo(kKextRequestPredicateDaemonReady)) {
+ 		if (!iokitDaemonAvailable()) {
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++			/* hakios: driverkitd may still be started on demand: refused, not a reason to stop the machine */
++			printf("hakios: driverkitd asked for '%s': refused, there is none here\n", predicate->getCStringNoCopy());
++			result = kOSKextReturnUnsupported;
++			goto finish;
++#else
+ 			panic("Received unexpected request in environment where " kIOKitDaemonName " is unavailable");
++#endif
+ 		}
+ 		if (hostPriv == HOST_PRIV_NULL) {
+ 			OSKextLog(/* kext */ NULL,
+@@ -12933,7 +12950,12 @@ OSKext::requestDaemonLaunch(
+ 		return kOSKextReturnInvalidArgument;
+ 	}
+ 	if (!iokitDaemonAvailable()) {
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++		/* hakios: driverkitd may still be started on demand: refused, not a reason to stop the machine */
++		return kOSKextReturnUnsupported;
++#else
+ 		panic("Received unexpected request in environment where " kIOKitDaemonName " is unavailable");
++#endif
+ 	}
+ 
+ 	if (serverDUI != NULL) {
+@@ -15715,7 +15737,11 @@ OSKext::foreachKextInBacktrace(
  		IOLockLock(sKextSummariesLock);
  	}
  
@@ -368,7 +396,15 @@ diff --git a/osfmk/kern/sched.h b/osfmk/kern/sched.h
 diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
 --- a/osfmk/kern/sched_clutch.c
 +++ b/osfmk/kern/sched_clutch.c
-@@ -1384,6 +1384,37 @@ sched_clutch_bucket_init(
+@@ -146,6 +146,7 @@ static uint32_t sched_clutch_run_bucket_decr(sched_clutch_t, sched_bucket_t);
+ 
+ /* Clutch membership management */
+ static boolean_t sched_clutch_thread_insert(sched_clutch_root_t, thread_t, integer_t);
++static void sched_clutch_thread_remove_internal(sched_clutch_root_t, thread_t, uint64_t, sched_clutch_bucket_options_t, bool);
+ static void sched_clutch_thread_remove(sched_clutch_root_t, thread_t, uint64_t, sched_clutch_bucket_options_t);
+ static thread_t sched_clutch_hierarchy_thread_highest(sched_clutch_root_t, processor_t, thread_t, sched_clutch_traverse_mode_t);
+ 
+@@ -1384,6 +1385,37 @@ sched_clutch_bucket_init(
   *
   * Initializer for clutch bucket groups.
   */
@@ -406,7 +442,7 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
  static void
  sched_clutch_bucket_group_init(
  	sched_clutch_bucket_group_t clutch_bucket_group,
-@@ -1401,7 +1432,7 @@ sched_clutch_bucket_group_init(
+@@ -1401,7 +1433,7 @@ sched_clutch_bucket_group_init(
  
  	os_atomic_store(&clutch_bucket_group->scbg_timeshare_tick, 0, relaxed);
  	os_atomic_store(&clutch_bucket_group->scbg_pri_shift, INT8_MAX, relaxed);
@@ -415,10 +451,384 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
  	/*
  	 * All thread groups should be initialized to be interactive; this allows the newly launched
  	 * thread groups to fairly compete with already running thread groups.
+@@ -1963,27 +1995,131 @@ sched_clutch_bucket_group_cpu_usage_update(
+ 	os_atomic_add(&(clutch_bucket_group->scbg_cpu_data.cpu_data.scbcd_cpu_used), (clutch_cpu_data_t)delta, relaxed);
+ }
+ 
+-/*
+- * sched_clutch_bucket_group_cpu_pending_adjust()
+- *
+- * Routine to calculate the adjusted CPU usage value based on the pending intervals. The calculation is done
+- * such that one "pending interval" provides one point improvement in interactivity score.
+- */
++static inline uint8_t
++sched_clutch_ui_critical_interactivity_floor(
++	uint32_t tg_flags,
++	sched_bucket_t bucket,
++	uint8_t score)
++{
++	if ((tg_flags & THREAD_GROUP_FLAGS_CRITICAL) == 0u || bucket > TH_BUCKET_SHARE_DF) {
++		return score;
++	}
++	uint8_t floor = score;
++	if (bucket == TH_BUCKET_SHARE_FG || bucket == TH_BUCKET_SHARE_IN) {
++		const uint32_t max_score = (uint32_t)sched_clutch_bucket_group_interactive_pri * 2u;
++		floor = max_score > UINT8_MAX ? UINT8_MAX : (uint8_t)max_score;
++	} else if (bucket == TH_BUCKET_SHARE_DF) {
++		floor = sched_clutch_bucket_group_interactive_pri;
++	}
++	return score < floor ? floor : score;
++}
++
+ static inline uint64_t
+-sched_clutch_bucket_group_cpu_pending_adjust(
+-	uint64_t cpu_used,
+-	uint64_t cpu_blocked,
+-	uint8_t pending_intervals)
++sched_clutch_bounded_interactivity_delta(
++	uint64_t pending_delta,
++	uint64_t thread_quantum,
++	int bucket_load,
++	int cpu_count)
++{
++	if (bucket_load <= 0) {
++		return pending_delta;
++	}
++	const int max_load = cpu_count > 0 ? cpu_count * 2 : 2;
++	const int effective_load = bucket_load > max_load ? max_load : bucket_load;
++	return pending_delta + ((uint64_t)effective_load * thread_quantum);
++}
++
++static inline uint8_t
++sched_clutch_pending_intervals_clamped(uint64_t pending_delta, uint64_t interactivity_delta)
+ {
+-	uint64_t cpu_used_adjusted = 0;
+-	if (cpu_blocked < cpu_used) {
+-		cpu_used_adjusted = (sched_clutch_bucket_group_interactive_pri * cpu_blocked * cpu_used);
+-		cpu_used_adjusted = cpu_used_adjusted / ((sched_clutch_bucket_group_interactive_pri * cpu_blocked) + (cpu_used * pending_intervals));
++	if (interactivity_delta == 0 || pending_delta < interactivity_delta) {
++		return 0;
++	}
++	uint64_t intervals = pending_delta / interactivity_delta;
++	return intervals > UINT8_MAX ? UINT8_MAX : (uint8_t)intervals;
++}
++
++static inline uint8_t
++sched_clutch_score_from_pair(uint64_t cpu_used, uint64_t cpu_blocked, uint8_t interactive_pri, uint8_t fallback_score)
++{
++	if (cpu_blocked == 0 && cpu_used == 0) {
++		return fallback_score;
++	}
++	if (interactive_pri == 0) {
++		return 0;
++	}
++	uint64_t limit = UINT64_MAX / interactive_pri;
++	while (cpu_used > limit || cpu_blocked > limit) {
++		cpu_used >>= 1;
++		cpu_blocked >>= 1;
++	}
++	if (cpu_blocked > cpu_used) {
++		return (uint8_t)(interactive_pri + (((uint64_t)interactive_pri * (cpu_blocked - cpu_used)) / cpu_blocked));
++	}
++	return (uint8_t)(((uint64_t)interactive_pri * cpu_blocked) / cpu_used);
++}
++
++/*
++ * Shift (cpu_used, cpu_blocked) along their window total so each pending interval raises the
++ * interactivity score by +1 even when cpu_blocked has decayed to 0 (avoiding 0/0 collapse).
++ */
++static inline void
++sched_clutch_bucket_group_cpu_pending_adjust_pair(
++	uint64_t *cpu_used,
++	uint64_t *cpu_blocked,
++	uint8_t pending_intervals,
++	uint8_t interactive_pri,
++	uint8_t fallback_score,
++	uint64_t min_window)
++{
++	if (pending_intervals == 0 || interactive_pri == 0) {
++		return;
++	}
++	uint64_t used = *cpu_used;
++	uint64_t blocked = *cpu_blocked;
++	uint32_t max_score = (uint32_t)interactive_pri * 2u;
++	uint32_t cur = sched_clutch_score_from_pair(used, blocked, interactive_pri, fallback_score);
++	if (cur > max_score) {
++		cur = max_score;
++	}
++	uint32_t target = cur + (uint32_t)pending_intervals;
++	if (target > max_score) {
++		target = max_score;
++	}
++	uint64_t total = used + blocked;
++	if (total < used) {
++		total = UINT64_MAX;
++	}
++	if (total < min_window) {
++		total = min_window;
++	}
++	uint64_t max_total = UINT64_MAX / interactive_pri;
++	if (total > max_total) {
++		total = max_total;
++	}
++	if (total == 0) {
++		return;
++	}
++	uint64_t m = interactive_pri;
++	if (target <= m) {
++		uint64_t denom = m + target;
++		uint64_t q = total / denom;
++		uint64_t r = total % denom;
++		uint64_t new_blocked = q * target + (r * target + denom - 1u) / denom;
++		if (new_blocked > total) {
++			new_blocked = total;
++		}
++		*cpu_blocked = new_blocked;
++		*cpu_used = total - new_blocked;
+ 	} else {
+-		uint64_t adjust_factor = (cpu_blocked * pending_intervals) / sched_clutch_bucket_group_interactive_pri;
+-		cpu_used_adjusted = (adjust_factor > cpu_used) ? 0 : (cpu_used - adjust_factor);
++		uint64_t rem = max_score - target;
++		uint64_t denom = m + rem;
++		uint64_t q = total / denom;
++		uint64_t r = total % denom;
++		uint64_t new_used = q * rem + (r * rem) / denom;
++		*cpu_used = new_used;
++		*cpu_blocked = total - new_used;
+ 	}
+-	return cpu_used_adjusted;
+ }
+ 
+ /*
+@@ -2003,6 +2139,8 @@ sched_clutch_bucket_group_cpu_adjust(
+ {
+ 	sched_clutch_bucket_cpu_data_t old_cpu_data = {};
+ 	sched_clutch_bucket_cpu_data_t new_cpu_data = {};
++	uint8_t old_score = (uint8_t)os_atomic_load(&clutch_bucket_group->scbg_interactivity_data.scct_count, relaxed);
++	uint64_t min_window = sched_clutch_bucket_group_adjust_threshold / SCHED_CLUTCH_BUCKET_GROUP_ADJUST_RATIO;
+ 	os_atomic_rmw_loop(&clutch_bucket_group->scbg_cpu_data.scbcd_cpu_data_packed, old_cpu_data.scbcd_cpu_data_packed, new_cpu_data.scbcd_cpu_data_packed, relaxed, {
+ 		clutch_cpu_data_t cpu_used = old_cpu_data.cpu_data.scbcd_cpu_used;
+ 		clutch_cpu_data_t cpu_blocked = old_cpu_data.cpu_data.scbcd_cpu_blocked;
+@@ -2017,7 +2155,8 @@ sched_clutch_bucket_group_cpu_adjust(
+ 		        cpu_blocked = cpu_blocked / SCHED_CLUTCH_BUCKET_GROUP_ADJUST_RATIO;
+ 		}
+ 		/* Use the shift passed in to ageout the CPU usage */
+-		cpu_used = (clutch_cpu_data_t)sched_clutch_bucket_group_cpu_pending_adjust(cpu_used, cpu_blocked, pending_intervals);
++		sched_clutch_bucket_group_cpu_pending_adjust_pair(&cpu_used, &cpu_blocked, pending_intervals,
++		    sched_clutch_bucket_group_interactive_pri, old_score, min_window);
+ 		new_cpu_data.cpu_data.scbcd_cpu_used = cpu_used;
+ 		new_cpu_data.cpu_data.scbcd_cpu_blocked = cpu_blocked;
+ 	});
+@@ -2508,7 +2647,8 @@ sched_clutch_bucket_group_thr_count_inc(
+ static void
+ sched_clutch_bucket_group_thr_count_dec(
+ 	sched_clutch_bucket_group_t clutch_bucket_group,
+-	uint64_t timestamp)
++	uint64_t timestamp,
++	bool advance_pending_ts)
+ {
+ 	sched_clutch_counter_time_t old_pending_data;
+ 	sched_clutch_counter_time_t new_pending_data;
+@@ -2516,8 +2656,10 @@ sched_clutch_bucket_group_thr_count_dec(
+ 		new_pending_data.scct_count = old_pending_data.scct_count - 1;
+ 		if (new_pending_data.scct_count == 0) {
+ 		        new_pending_data.scct_timestamp = SCHED_CLUTCH_BUCKET_GROUP_PENDING_INVALID;
+-		} else {
++		} else if (advance_pending_ts) {
+ 		        new_pending_data.scct_timestamp = timestamp;
++		} else {
++		        new_pending_data.scct_timestamp = old_pending_data.scct_timestamp;
+ 		}
+ 	});
+ }
+@@ -2549,12 +2691,16 @@ sched_clutch_bucket_group_pending_ageout(
+ 		 * this clutch bucket group's interactivity score, at least when the entire root
+ 		 * bucket is getting a large enough share of CPU.
+ 		 */
+-		uint64_t interactivity_delta = sched_clutch_bucket_group_pending_delta[clutch_bucket_group->scbg_bucket] + (bucket_load * sched_clutch_thread_quantum[clutch_bucket_group->scbg_bucket]);
+-		if (pending_delta < interactivity_delta) {
++		uint64_t interactivity_delta = sched_clutch_bounded_interactivity_delta(
++		    sched_clutch_bucket_group_pending_delta[clutch_bucket_group->scbg_bucket],
++		    sched_clutch_thread_quantum[clutch_bucket_group->scbg_bucket],
++		    bucket_load, (int)processor_avail_count);
++		if (interactivity_delta == 0 || pending_delta < interactivity_delta) {
+ 		        os_atomic_rmw_loop_give_up();
+ 		}
+-		cpu_usage_shift = (pending_delta / interactivity_delta);
+-		new_pending_data.scct_timestamp = old_pending_ts + (cpu_usage_shift * interactivity_delta);
++		uint64_t shifts = pending_delta / interactivity_delta;
++		cpu_usage_shift = sched_clutch_pending_intervals_clamped(pending_delta, interactivity_delta);
++		new_pending_data.scct_timestamp = old_pending_ts + (shifts * interactivity_delta);
+ 		new_pending_data.scct_count = old_pending_data.scct_count;
+ 	});
+ 	return cpu_usage_shift;
+@@ -2603,13 +2749,14 @@ sched_clutch_bucket_group_thr_count_inc(
+ static void
+ sched_clutch_bucket_group_thr_count_dec(
+ 	sched_clutch_bucket_group_t clutch_bucket_group,
+-	uint64_t timestamp)
++	uint64_t timestamp,
++	bool advance_pending_ts)
+ {
+ 	sched_clutch_hierarchy_locked_assert(&sched_boot_pset->pset_clutch_root);
+ 	clutch_bucket_group->scbg_pending_data.scct_count--;
+ 	if (clutch_bucket_group->scbg_pending_data.scct_count == 0) {
+ 		clutch_bucket_group->scbg_pending_data.scct_timestamp = SCHED_CLUTCH_BUCKET_GROUP_PENDING_INVALID;
+-	} else {
++	} else if (advance_pending_ts) {
+ 		clutch_bucket_group->scbg_pending_data.scct_timestamp = timestamp;
+ 	}
+ }
+@@ -2634,12 +2781,16 @@ sched_clutch_bucket_group_pending_ageout(
+ 	 * this clutch bucket group's interactivity score, at least when the entire root
+ 	 * bucket is getting a large enough share of CPU.
+ 	 */
+-	uint64_t interactivity_delta = sched_clutch_bucket_group_pending_delta[clutch_bucket_group->scbg_bucket] + (bucket_load * sched_clutch_thread_quantum[clutch_bucket_group->scbg_bucket]);
+-	if (pending_delta < interactivity_delta) {
++	uint64_t interactivity_delta = sched_clutch_bounded_interactivity_delta(
++	    sched_clutch_bucket_group_pending_delta[clutch_bucket_group->scbg_bucket],
++	    sched_clutch_thread_quantum[clutch_bucket_group->scbg_bucket],
++	    bucket_load, (int)processor_avail_count);
++	if (interactivity_delta == 0 || pending_delta < interactivity_delta) {
+ 		return 0;
+ 	}
+-	uint8_t cpu_usage_shift = (pending_delta / interactivity_delta);
+-	clutch_bucket_group->scbg_pending_data.scct_timestamp = old_pending_ts + (cpu_usage_shift * interactivity_delta);
++	uint64_t shifts = pending_delta / interactivity_delta;
++	uint8_t cpu_usage_shift = sched_clutch_pending_intervals_clamped(pending_delta, interactivity_delta);
++	clutch_bucket_group->scbg_pending_data.scct_timestamp = old_pending_ts + (shifts * interactivity_delta);
+ 	return cpu_usage_shift;
+ }
+ 
+@@ -2663,6 +2814,10 @@ sched_clutch_bucket_group_interactivity_score_calculate(
+ 	/* Adjust CPU stats based on the calculated shift and to make sure only recent behavior is used */
+ 	sched_clutch_bucket_group_cpu_adjust(clutch_bucket_group, pending_intervals);
+ 	uint8_t interactivity_score = sched_clutch_interactivity_from_cpu_data(clutch_bucket_group);
++	struct thread_group *tg = clutch_bucket_group->scbg_clutch != NULL ? clutch_bucket_group->scbg_clutch->sc_tg : NULL;
++	uint32_t tg_flags = tg != NULL ? thread_group_get_flags(tg) : 0;
++	interactivity_score = sched_clutch_ui_critical_interactivity_floor(
++	    tg_flags, clutch_bucket_group->scbg_bucket, interactivity_score);
+ 	/* Write back any interactivity score update */
+ #if CONFIG_SCHED_EDGE
+ 	sched_clutch_counter_time_t old_interactivity_data;
+@@ -2677,14 +2832,16 @@ sched_clutch_bucket_group_interactivity_score_calculate(
+ 		        new_interactivity_data.scct_count = interactivity_score;
+ 		}
+ 	});
+-	return (uint8_t)new_interactivity_data.scct_count;
++	return sched_clutch_ui_critical_interactivity_floor(
++	    tg_flags, clutch_bucket_group->scbg_bucket, (uint8_t)new_interactivity_data.scct_count);
+ #else /* !CONFIG_SCHED_EDGE */
+ 	sched_clutch_hierarchy_locked_assert(&sched_boot_pset->pset_clutch_root);
+ 	if (timestamp > clutch_bucket_group->scbg_interactivity_data.scct_timestamp) {
+ 		clutch_bucket_group->scbg_interactivity_data.scct_count = interactivity_score;
+ 		clutch_bucket_group->scbg_interactivity_data.scct_timestamp = timestamp;
+ 	}
+-	return (uint8_t)clutch_bucket_group->scbg_interactivity_data.scct_count;
++	return sched_clutch_ui_critical_interactivity_floor(
++	    tg_flags, clutch_bucket_group->scbg_bucket, (uint8_t)clutch_bucket_group->scbg_interactivity_data.scct_count);
+ #endif /* !CONFIG_SCHED_EDGE */
+ }
+ 
+@@ -2862,6 +3019,17 @@ sched_clutch_thread_remove(
+ 	thread_t thread,
+ 	uint64_t current_timestamp,
+ 	sched_clutch_bucket_options_t options)
++{
++	sched_clutch_thread_remove_internal(root_clutch, thread, current_timestamp, options, true);
++}
++
++static void
++sched_clutch_thread_remove_internal(
++	sched_clutch_root_t root_clutch,
++	thread_t thread,
++	uint64_t current_timestamp,
++	sched_clutch_bucket_options_t options,
++	bool dispatched)
+ {
+ 	sched_clutch_hierarchy_locked_assert(root_clutch);
+ #if CONFIG_SCHED_EDGE
+@@ -2897,7 +3065,7 @@ sched_clutch_thread_remove(
+ 
+ 	/* Update counts at various levels of the hierarchy */
+ 	os_atomic_dec(&clutch->sc_thr_count, relaxed);
+-	sched_clutch_bucket_group_thr_count_dec(clutch_bucket->scb_group, current_timestamp);
++	sched_clutch_bucket_group_thr_count_dec(clutch_bucket->scb_group, current_timestamp, dispatched);
+ 	sched_clutch_thr_count_dec(&root_clutch->scr_thr_count);
+ 	sched_clutch_thr_count_dec(&clutch_bucket->scb_thr_count);
+ 
+@@ -3543,7 +3711,7 @@ sched_clutch_processor_queue_remove(
+ 		 */
+ 		if (SCHED_CLUTCH_THREAD_ELIGIBLE(thread)) {
+ 			sched_clutch_root_t pset_clutch_root = sched_clutch_processor_root_clutch(processor);
+-			sched_clutch_thread_remove(pset_clutch_root, thread, mach_absolute_time(), SCHED_CLUTCH_BUCKET_OPTIONS_NONE);
++			sched_clutch_thread_remove_internal(pset_clutch_root, thread, mach_absolute_time(), SCHED_CLUTCH_BUCKET_OPTIONS_NONE, false);
+ 		} else {
+ 			run_queue_t rq = sched_clutch_thread_bound_runq(processor, thread);
+ 			run_queue_remove(rq, thread);
+@@ -4925,6 +5093,10 @@ sched_edge_steal_thread(processor_set_t idle_pset, uint64_t candidate_pset_bitma
+  *
+  * The routine is the implementation for steal_thread() for the Edge scheduler.
+  */
++#include <kern/hakios_lat.h>
++uint64_t hakios_idle_out[MAX_CPUS][5];
++static TUNABLE(bool, hakios_idle_steal, "hakios_idle_steal", false);
++
+ static thread_t
+ sched_edge_processor_idle(processor_set_t pset)
+ {
+@@ -4941,6 +5113,7 @@ sched_edge_processor_idle(processor_set_t pset)
+ 	/* Find highest priority runnable thread on all non-native psets */
+ 	thread = sched_edge_foreign_runnable_thread_remove(pset, ctime);
+ 	if (thread != THREAD_NULL) {
++		hakios_idle_out[processor->cpu_id][0]++;
+ 		return thread;
+ 	}
+ 
+@@ -4953,11 +5126,17 @@ sched_edge_processor_idle(processor_set_t pset)
+ 	/* Find foreign running threads to rebalance; the actual rebalance is done in sched_edge_balance() */
+ 	boolean_t rebalance_needed = sched_edge_foreign_running_thread_available(pset);
+ 	if (rebalance_needed) {
+-		return THREAD_NULL;
++		/* hakios: rather than idle until that one arrives, take a waiting one (boot-arg hakios_idle_steal=1) */
++		if (hakios_idle_steal) {
++			thread = sched_edge_steal_thread(pset, pset->native_psets[0] | pset->foreign_psets[0]);
++		}
++		hakios_idle_out[processor->cpu_id][thread != THREAD_NULL ? 4 : 1]++;
++		return thread;
+ 	}
+ 
+ 	/* No foreign-enqueued threads found; find a thread to steal from all psets based on weights/loads etc. */
+ 	thread = sched_edge_steal_thread(pset, pset->native_psets[0] | pset->foreign_psets[0]);
++	hakios_idle_out[processor->cpu_id][thread != THREAD_NULL ? 2 : 3]++;
+ 	return thread;
+ }
+ 
+@@ -6100,7 +6279,7 @@ sched_edge_clutch_bucket_threads_drain(sched_clutch_bucket_t clutch_bucket, sche
+ 	thread_t thread = THREAD_NULL;
+ 	uint64_t current_timestamp = mach_approximate_time();
+ 	qe_foreach_element_safe(thread, &clutch_bucket->scb_thread_timeshare_queue, th_clutch_timeshare_link) {
+-		sched_clutch_thread_remove(root_clutch, thread, current_timestamp, SCHED_CLUTCH_BUCKET_OPTIONS_NONE);
++		sched_clutch_thread_remove_internal(root_clutch, thread, current_timestamp, SCHED_CLUTCH_BUCKET_OPTIONS_NONE, false);
+ 		pulled_thread_queue_enqueue(threadq, thread);
+ 	}
+ }
 diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
 --- a/osfmk/kern/sched_prim.c
 +++ b/osfmk/kern/sched_prim.c
-@@ -2109,6 +2109,7 @@ sched_vm_group_maintenance(void)
+@@ -130,6 +130,11 @@
+ #include <kern/host.h>
+ #include <stdatomic.h>
+ #include <os/atomic_private.h>
++#include <kern/hakios_lat.h>
++struct hakios_lat hakios_lats[MAX_CPUS][TH_BUCKET_SCHED_MAX];
++uint64_t hakios_lat_late;                       /* 16 ms, in mach time */
++struct hakios_lat_who hakios_lat_whos[MAX_CPUS];
++bool hakios_lat_on;
+ #include <os/log.h>
+ 
+ 
+@@ -2109,6 +2114,7 @@ sched_vm_group_maintenance(void)
  #define SCHED_AVOID_CPU0 0
  #endif
  
@@ -426,7 +836,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  int sched_avoid_cpu0 = SCHED_AVOID_CPU0;
  int sched_backup_cpu_timeout_count = 5; /* The maximum number of 10us delays to wait before using a backup cpu */
  int sched_rt_n_backup_processors = SCHED_DEFAULT_BACKUP_PROCESSORS;
-@@ -2150,6 +2151,7 @@ bool
+@@ -2150,6 +2156,7 @@ bool
  sched_SMT_balance(processor_t cprocessor, processor_set_t cpset)
  {
  	processor_t ast_processor = NULL;
@@ -434,7 +844,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  
  #if (DEVELOPMENT || DEBUG)
  	if (__improbable(sched_smt_balance == 0)) {
-@@ -2158,7 +2160,39 @@ sched_SMT_balance(processor_t cprocessor, processor_set_t cpset)
+@@ -2158,7 +2165,39 @@ sched_SMT_balance(processor_t cprocessor, processor_set_t cpset)
  #endif
  
  	assert(cprocessor == current_processor());
@@ -475,7 +885,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  		goto smt_balance_exit;
  	}
  
-@@ -2173,7 +2207,6 @@ sched_SMT_balance(processor_t cprocessor, processor_set_t cpset)
+@@ -2173,7 +2212,6 @@ sched_SMT_balance(processor_t cprocessor, processor_set_t cpset)
  
  	processor_t sprocessor;
  
@@ -483,7 +893,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  	uint64_t running_secondary_map = (cpset->cpu_state_map[PROCESSOR_RUNNING] &
  	    ~cpset->primary_map);
  	for (int cpuid = lsb_first(running_secondary_map); cpuid >= 0; cpuid = lsb_next(running_secondary_map, cpuid)) {
-@@ -2578,6 +2611,10 @@ thread_select(thread_t          thread,
+@@ -2578,6 +2616,10 @@ thread_select(thread_t          thread,
  
  #if CONFIG_SCHED_SMT
  		bool needs_smt_rebalance = !is_yielding && thread->sched_pri < BASEPRI_RTQUEUES && processor->processor_primary != processor;
@@ -494,7 +904,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  #endif /* CONFIG_SCHED_SMT */
  
  		bool affinity_mismatch   = thread->affinity_set != AFFINITY_SET_NULL && thread->affinity_set->aset_pset != pset;
-@@ -2727,7 +2764,7 @@ pick_new_rt_thread:
+@@ -2727,7 +2769,7 @@ pick_new_rt_thread:
  				clear_pending_AST_bits(pset, processor, select_outcome);
  
  #if CONFIG_SCHED_SMT
@@ -503,7 +913,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  					processor_t sprocessor = processor->processor_secondary;
  					if ((sprocessor->state == PROCESSOR_RUNNING) || (sprocessor->state == PROCESSOR_DISPATCHING)) {
  						ipi_type = sched_ipi_action(sprocessor, NULL, SCHED_IPI_EVENT_SMT_REBAL);
-@@ -2800,7 +2837,8 @@ send_followup_ipi_before_idle:
+@@ -2800,7 +2842,8 @@ send_followup_ipi_before_idle:
  			}
  
  #if CONFIG_SCHED_SMT
@@ -513,7 +923,41 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  				/* secondary can only run realtime thread */
  				if (select_outcome == IDLE_NONE) {
  					select_outcome = IDLE_SMT_PAIR_REALTIME;
-@@ -5097,6 +5135,61 @@ choose_processor_smt(
+@@ -3785,6 +3828,33 @@ thread_dispatch(
+ 		latency = processor->last_dispatch - self->last_made_runnable_time;
+ 		assert(latency >= self->same_pri_latency);
+ 
++		/* hakios: how long it waited for a core, by QoS bucket, each core its own numbers (board/bench.c, tl: lat) */
++		if (os_atomic_load(&hakios_lat_on, relaxed) && self->th_sched_bucket < TH_BUCKET_SCHED_MAX) {
++			struct hakios_lat *l = &hakios_lats[processor->cpu_id][self->th_sched_bucket];
++
++			l->n++;
++			l->sum += latency;
++			l->most = MAX(l->most, latency);
++			l->late += latency > hakios_lat_late;
++			if (latency > hakios_lat_late * 60 && latency > hakios_lat_whos[processor->cpu_id].us) {
++				struct hakios_lat_who *w = &hakios_lat_whos[processor->cpu_id];
++				task_t of = get_threadtask_early(self);
++
++				w->us = latency;        /* (mach time: turned into us where it is told) */
++				w->tid = self->thread_id;
++				w->since = self->last_made_runnable_time;
++				w->pid = of != TASK_NULL ? task_pid(of) : -1;
++				w->pri = self->sched_pri;
++				w->base = self->base_pri;
++				w->bucket = self->th_sched_bucket;
++				w->bound = self->bound_processor != PROCESSOR_NULL ? self->bound_processor->cpu_id : -1;
++				w->flags = (int)self->sched_flags;
++				w->name[0] = 0;
++				/* (of it, at the priority it has now: a thread raised while it waited is not one passed over) */
++				w->same = processor->last_dispatch - self->last_basepri_change_time;
++			}
++		}
++
+ 		urgency = thread_get_urgency(self, &arg1, &arg2);
+ 
+ 		thread_tell_urgency(urgency, arg1, arg2, latency, self);
+@@ -5097,6 +5167,61 @@ choose_processor_smt(
   *	The thread must be locked.  The pset must be locked,
   *	and the resulting pset is locked on return.
   */
@@ -575,7 +1019,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  processor_t
  choose_processor(
  	processor_set_t         starting_pset,
-@@ -5109,6 +5202,49 @@ choose_processor(
+@@ -5109,6 +5234,49 @@ choose_processor(
  
  	assert3u(thread->sched_pri, <=, MAXPRI);
  
@@ -751,6 +1195,58 @@ diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
  uint64_t
  thread_last_run_time(thread_t th)
  {
+diff --git a/osfmk/kern/thread_group.c b/osfmk/kern/thread_group.c
+--- a/osfmk/kern/thread_group.c
++++ b/osfmk/kern/thread_group.c
+@@ -337,10 +337,37 @@ thread_group_set_name(__unused struct thread_group *tg, __unused const char *nam
+ 		    *(uint32_t*)(void*)&tg->tg_name[sizeof(uint32_t) * 2]
+ 		    );
+ #endif /* defined(__LP64__) */
++		if (strcmp(name, "WindowServer") == 0 || strcmp(name, "com.apple.WindowServer") == 0 ||
++		    strcmp(name, "backboardd") == 0 || strcmp(name, "com.apple.backboardd") == 0 ||
++		    strcmp(name, "SpringBoard") == 0 || strcmp(name, "com.apple.SpringBoard") == 0) {
++			thread_group_mark_ui_critical(tg);
++		}
+ 	}
+ 	thread_group_release(tg);
+ }
+ 
++void
++thread_group_mark_ui_critical(struct thread_group *tg)
++{
++	if (tg == NULL || tg == tg_system) {
++		return;
++	}
++	thread_group_flags_update_lock();
++	uint32_t add = THREAD_GROUP_FLAGS_STRICT_TIMERS;
++	if ((tg->tg_flags & THREAD_GROUP_EXCLUSIVE_FLAGS_MASK) == THREAD_GROUP_FLAGS_DEFAULT) {
++		add |= THREAD_GROUP_FLAGS_CRITICAL;
++	}
++	if ((tg->tg_flags & add) != add) {
++		__kdebug_only uint64_t old_flags = tg->tg_flags;
++		tg->tg_flags |= add;
++		assert(thread_group_valid_flags(tg->tg_flags));
++		machine_thread_group_flags_update(tg, tg->tg_flags);
++		KDBG(MACHDBG_CODE(DBG_MACH_THREAD_GROUP, MACH_THREAD_GROUP_FLAGS),
++		    tg->tg_id, tg->tg_flags, old_flags);
++	}
++	thread_group_flags_update_unlock();
++}
++
+ void
+ thread_group_set_flags(struct thread_group *tg, uint32_t flags)
+ {
+diff --git a/osfmk/kern/thread_group.h b/osfmk/kern/thread_group.h
+--- a/osfmk/kern/thread_group.h
++++ b/osfmk/kern/thread_group.h
+@@ -123,6 +123,7 @@ void            thread_group_resync(boolean_t create);
+ struct thread_group *thread_group_create_and_retain(uint32_t flags);
+ void            thread_group_init_thread(thread_t t, task_t task);
+ void            thread_group_set_name(struct thread_group *tg, const char *name);
++void            thread_group_mark_ui_critical(struct thread_group *tg);
+ void            thread_group_flags_update_lock(void);
+ void            thread_group_flags_update_unlock(void);
+ void            thread_group_set_flags(struct thread_group *tg, uint32_t flags);
 diff --git a/osfmk/kern/thread_policy.c b/osfmk/kern/thread_policy.c
 --- a/osfmk/kern/thread_policy.c
 +++ b/osfmk/kern/thread_policy.c
@@ -841,6 +1337,46 @@ diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
  kern_return_t
  kern_work_interval_get_policy(struct work_interval *work_interval,
      integer_t *policy,
+@@ -1198,7 +1210,20 @@ kern_work_interval_create(thread_t thread,
+ 		snprintf(name, sizeof(name), "WI%lld (pid %d)", work_interval_id,
+ 		    work_interval->wi_creator_pid);
+ 
+-		tg = thread_group_create_and_retain(THREAD_GROUP_FLAGS_DEFAULT);
++		uint32_t default_tg_flags = THREAD_GROUP_FLAGS_DEFAULT;
++		const uint32_t wi_type = create_flags & WORK_INTERVAL_TYPE_MASK;
++		if (wi_type == WORK_INTERVAL_TYPE_CA_RENDER_SERVER ||
++		    wi_type == WORK_INTERVAL_TYPE_FRAME_COMPOSITOR) {
++			default_tg_flags = THREAD_GROUP_FLAGS_CRITICAL | THREAD_GROUP_FLAGS_STRICT_TIMERS;
++		} else {
++			struct thread_group *home_group = thread_group_get_home_group(thread);
++			if (home_group != NULL) {
++				default_tg_flags = thread_group_get_flags(home_group) &
++				    (THREAD_GROUP_FLAGS_CRITICAL | THREAD_GROUP_FLAGS_STRICT_TIMERS);
++			}
++		}
++
++		tg = thread_group_create_and_retain(default_tg_flags);
+ 
+ 		thread_group_set_name(tg, name);
+ 
+@@ -1421,7 +1446,16 @@ kern_work_interval_set_workload_id(mach_port_name_t port_name,
+ 		 */
+ #if CONFIG_THREAD_GROUPS
+ 		if (!wc_avail) {
+-			tg_flags = THREAD_GROUP_FLAGS_DEFAULT;
++			const uint32_t wi_type = work_interval->wi_create_flags & WORK_INTERVAL_TYPE_MASK;
++			if (wi_type == WORK_INTERVAL_TYPE_CA_RENDER_SERVER ||
++			    wi_type == WORK_INTERVAL_TYPE_FRAME_COMPOSITOR) {
++				tg_flags = THREAD_GROUP_FLAGS_CRITICAL | THREAD_GROUP_FLAGS_STRICT_TIMERS;
++			} else {
++				struct thread_group *home_group = thread_group_get_home_group(current_thread());
++				tg_flags = home_group != NULL ? (thread_group_get_flags(home_group) &
++				    (THREAD_GROUP_FLAGS_CRITICAL | THREAD_GROUP_FLAGS_STRICT_TIMERS))
++				    : THREAD_GROUP_FLAGS_DEFAULT;
++			}
+ 		} else {
+ 			struct thread_group *home_group =
+ 			    thread_group_get_home_group(current_thread());
 diff --git a/osfmk/kern/work_interval.h b/osfmk/kern/work_interval.h
 --- a/osfmk/kern/work_interval.h
 +++ b/osfmk/kern/work_interval.h

@@ -486,15 +486,88 @@ ufs_log_note(uint32_t op, uint64_t bytes, uint64_t took_us, uint64_t lock_us)
 /* (the wait for the mailbox of the request about to be made, by the thread that took ufs_lock for it) */
 static uint64_t ufs_log_locked_after_us;
 
+/*
+ * First come, first served (boot-arg ufs_fair, default 1; 0: whoever gets the mutex, as before). A mutex is anybody's
+ * when it is let go of: with a hundred threads reading at a start, one request waited 4.7 s for the mailbox while 690
+ * others were answered (23 December 2026) -- and when that one held the data volume's lock (apfs_rw.c, rm_lock), every
+ * open(2) in /private/var waited with it. So the two mutexes every request goes through have a queue before them: a
+ * number taken, and waited for. The mutexes are still taken, inside; what is asked of the flash is the same. A queue
+ * lends nobody its waiters' priority, as a mutex does: whoever has a number runs at the kernel's floor until it is done.
+ */
+#define UFS_TURNS 64
+struct ufs_turns {
+	uint64_t next, now;             /* (ufs_turn_mtx) the number the next one gets; the one being served */
+	char     wait[UFS_TURNS];       /* what number N sleeps on: N % UFS_TURNS */
+};
+static struct ufs_turns ufs_lock_turns, ufs_write_turns;
+static LCK_MTX_DECLARE(ufs_turn_mtx, &ufs_lck_grp);
+
+static bool
+ufs_fair(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		int arg = 0;
+
+		(void)PE_parse_boot_argn("ufs_fair", &arg, sizeof(arg));
+		on = arg != 0;
+	}
+	return on != 0;
+}
+
+static thread_pri_floor_t
+ufs_turn_take(struct ufs_turns *q)
+{
+	thread_pri_floor_t floor = { .thread = THREAD_NULL };
+	uint64_t mine;
+
+	if (!ufs_fair()) {
+		return floor;
+	}
+	floor = thread_priority_floor_start();
+	lck_mtx_lock(&ufs_turn_mtx);
+	mine = q->next++;
+	while (q->now != mine) {
+		(void)msleep(&q->wait[mine % UFS_TURNS], &ufs_turn_mtx, PRIBIO, "ufsturn", NULL);
+	}
+	lck_mtx_unlock(&ufs_turn_mtx);
+	return floor;
+}
+
 static void
+ufs_turn_done(struct ufs_turns *q, thread_pri_floor_t *floor)
+{
+	if (!ufs_fair()) {
+		return;
+	}
+	lck_mtx_lock(&ufs_turn_mtx);
+	q->now++;
+	if (q->now != q->next) {
+		wakeup(&q->wait[q->now % UFS_TURNS]);
+	}
+	lck_mtx_unlock(&ufs_turn_mtx);
+	thread_priority_floor_end(floor);
+}
+
+static thread_pri_floor_t
 ufs_lock_timed(void)
 {
 	const uint64_t t0 = mach_absolute_time();
+	thread_pri_floor_t floor = ufs_turn_take(&ufs_lock_turns);
 	uint64_t ns;
 
 	lck_mtx_lock(&ufs_lock);
 	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
 	ufs_log_locked_after_us = ns / 1000;
+	return floor;
+}
+
+static void
+ufs_unlock_timed(thread_pri_floor_t *floor)
+{
+	lck_mtx_unlock(&ufs_lock);
+	ufs_turn_done(&ufs_lock_turns, floor);
 }
 
 /* boot-args ufs_spin_us (default 100) and ufs_poll_us (default 50): how a request waits for its answer (below) */
@@ -716,6 +789,7 @@ ufs_read_mailbox(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
 {
 	uint64_t nbs = ufs_page->part[part].block_size, per = ufs_buffer_size / nbs;
 	static uint8_t *bounce;
+	thread_pri_floor_t floor;
 	int error = 0;
 
 	if (bounce == NULL) {
@@ -724,14 +798,14 @@ ufs_read_mailbox(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
 			return ENOMEM;
 		}
 	}
-	ufs_lock_timed();
+	floor = ufs_lock_timed();
 	if (ufshc_list_in()) {
 		/* this kernel's own transfer list is in the controller: UEFI's driver must not be asked to ring */
 		if (ufs_mailbox_refused++ < 4) {
 			printf("ufs: %s: not asked of the loader while this kernel's own transfer list is in\n",
 			    ufs_page->part[part].name);
 		}
-		lck_mtx_unlock(&ufs_lock);
+		ufs_unlock_timed(&floor);
 		return EIO;
 	}
 	while (len > 0 && error == 0) {
@@ -757,7 +831,7 @@ ufs_read_mailbox(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
 		dst += take;
 		len -= take;
 	}
-	lck_mtx_unlock(&ufs_lock);
+	ufs_unlock_timed(&floor);
 	return error;
 }
 
@@ -845,6 +919,7 @@ static int
 ufs_write_op(uint32_t part, uint64_t offset, const uint8_t *src, uint64_t len, uint32_t op)
 {
 	uint64_t nbs, per;
+	thread_pri_floor_t floor, wfloor;
 	int error = 0;
 
 	if (!ufs_ready || ufs_write_part < 0 || part != (uint32_t)ufs_write_part) {
@@ -862,6 +937,7 @@ ufs_write_op(uint32_t part, uint64_t offset, const uint8_t *src, uint64_t len, u
 		return EROFS;
 	}
 	per = ufs_buffer_size / nbs;
+	wfloor = ufs_turn_take(&ufs_write_turns);
 	lck_mtx_lock(&ufs_write_mtx);
 	/*
 	 * The list goes out once, at the first write, and comes back when the device is closed: a
@@ -886,14 +962,14 @@ ufs_write_op(uint32_t part, uint64_t offset, const uint8_t *src, uint64_t len, u
 		if (count > per) {
 			count = per;
 		}
-		ufs_lock_timed();
+		floor = ufs_lock_timed();
 		if (ufshc_list_in()) {
 			/* it did not go out after all: UEFI's driver must not be asked to ring */
 			error = EIO;
 		} else {
 			error = ufs_request(op, part, offset / nbs, count, NULL, src);
 		}
-		lck_mtx_unlock(&ufs_lock);
+		ufs_unlock_timed(&floor);
 		offset += count * nbs;
 		if (src != NULL) {
 			src += count * nbs;
@@ -901,6 +977,7 @@ ufs_write_op(uint32_t part, uint64_t offset, const uint8_t *src, uint64_t len, u
 		len -= count * nbs;
 	}
 	lck_mtx_unlock(&ufs_write_mtx);
+	ufs_turn_done(&ufs_write_turns, &wfloor);
 	if (error != 0) {
 		ufs_write_errors++;
 	}
@@ -1204,6 +1281,30 @@ ufs_var_ioctl(u_long cmd, caddr_t data)
 	default:
 		return ENOTTY;
 	}
+}
+
+/* Blocks of the data volume, all at once through this kernel's own driver; ENXIO without it (nothing under way then) */
+int hakios_ufs_var_write_many(dev_t dev, const uint64_t (*v)[2], uint32_t n);
+int
+hakios_ufs_var_write_many(dev_t dev, const uint64_t (*v)[2], uint32_t n)
+{
+	const uint64_t blocks = ufs_is_var(dev) ? ufs_var_bytes() / 4096 : 0;
+	int error;
+
+	if (n == 0 || !ufs_var_native || !ufs_native_on || !ufshc_can_write()) {
+		return ENXIO;
+	}
+	for (uint32_t i = 0; i < n; i++) {
+		if (v[i][0] >= blocks) {
+			return ENXIO;           /* (one by one, the way that says which) */
+		}
+	}
+	error = ufshc_write_many(ufs_var_lun, ufs_var_lba, v, n);
+	if (error == 0) {
+		os_atomic_inc(&ufs_var_writes, relaxed);
+		os_atomic_add(&ufs_var_write_bytes, (uint64_t)n * 4096, relaxed);
+	}
+	return error;
 }
 
 /* A flush of the data volume for the kernel's own callers (bsd/miscfs/apfs, at a commit) */

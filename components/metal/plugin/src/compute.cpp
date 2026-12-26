@@ -733,10 +733,9 @@ bool CommandBuffer::dispatchAny(const Kernel& k, const uint32_t* groups, const B
         i += 1 + h.count;
     }
     stampEnd();
-    for (const Binding& bb : bindings.buffers) {
-        if (bb.buffer != nullptr) {
-            use(*bb.buffer, true);
-        }
+    for (size_t i = 0; i < bindings.buffers.size(); i++) {
+        // (the kernel's device buffers alone may be stored into: the rest are read as constants)
+        if (const Buffer* bb = bindings.buffers[i].buffer) use(*bb, true, i < k.numSsbos && !(i < 32 && ((k.ssboUndeclared >> i) & 1)));
     }
     if (scratch != nullptr) use(*scratch, true);
     if (args != nullptr) use(*args, false);   // the CP reads the counts from it as it runs

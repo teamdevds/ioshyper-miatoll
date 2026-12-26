@@ -1274,6 +1274,10 @@ bool FakeGpu::eventBlit() {
         fault(text("RB_BLIT_INFO %#llx: a load, a store or a clear is what this GPU model runs", info));
         return false;
     }
+    if (inTile_ && !binning_) {
+        tileBlits_.push_back(TileBlit{stats_.tiles, type == BLIT_EVENT_LOAD ? 0u : type == BLIT_EVENT_STORE ? 1u : 2u, uint32_t(reg(REG_A6XX_RB_BLIT_BASE_GMEM)), win[0], win[1],
+                                      uint64_t(reg(REG_A6XX_RB_BLIT_DST)) | uint64_t(reg(REG_A6XX_RB_BLIT_DST + 1)) << 32, seen_.size()});
+    }
     // the bins' samples (RB_BLIT_GMEM_MSAA_CNTL): a pixel in GMEM is that many of the format's pixels side by side
     const uint32_t gmemMsaa = reg(REG_A6XX_RB_BLIT_GMEM_MSAA_CNTL);
     const uint32_t gs = 1u << fieldOf(gmemMsaa, A6XX_RB_BLIT_GMEM_MSAA_CNTL_SAMPLES__MASK, A6XX_RB_BLIT_GMEM_MSAA_CNTL_SAMPLES__SHIFT);
@@ -2184,9 +2188,23 @@ uint64_t FakeGpu::stateHash() const {
     return h;
 }
 
+void FakeGpu::forgetSeen() {
+    std::lock_guard<std::mutex> g(lock_);
+    seen_.clear();
+    tileBlits_.clear();
+    tileStops_.clear();
+}
 std::vector<FakeGpu::DrawSeen> FakeGpu::drawsSeen() {
     std::lock_guard<std::mutex> g(lock_);
     return seen_;
+}
+std::vector<FakeGpu::TileStop> FakeGpu::tileStops() {
+    std::lock_guard<std::mutex> g(lock_);
+    return tileStops_;
+}
+std::vector<FakeGpu::TileBlit> FakeGpu::tileBlits() {
+    std::lock_guard<std::mutex> g(lock_);
+    return tileBlits_;
 }
 
 // the draw-state groups set since they last ran, in the mode the draw is in (the binning pass, a tile, sysmem), run before it
@@ -2251,7 +2269,10 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
                 }
             }
         } else {
-            switch (h.opcode) {
+            const bool invalidated = invalidated_;
+        invalidated_ = h.opcode == CP_EVENT_WRITE && h.count == 1 && fieldOf(p[0], CP_EVENT_WRITE_0_EVENT__MASK, CP_EVENT_WRITE_0_EVENT__SHIFT) == CACHE_INVALIDATE;
+        if (invalidated && h.opcode == CP_WAIT_FOR_IDLE && inTile_ && !binning_) tileStops_.push_back(TileStop{stats_.tiles, seen_.size()});
+        switch (h.opcode) {
             case pm4::kNop:
             case pm4::kWaitForIdle:
             case pm4::kWaitMemWrites:
@@ -2945,6 +2966,8 @@ int FakeGpu::call(uint32_t request, void* data, size_t size) {
         auto* cmds = reinterpret_cast<const MsmSubmitCmd*>(uintptr_t(s->cmds));
         for (uint32_t i = 0; i < s->nr_bos; i++) {
             if (buffers_.count(bos[i].handle) == 0) return ENOENT;   // a buffer the GPU would not know: refused
+            stats_.surfacePushes += bufferSurface_.count(bos[i].handle) != 0 && (bos[i].flags & kSubmitBoTrack) == 0;
+            if ((bos[i].flags & kSubmitBoTrack) != 0 && (bos[i].flags & kSubmitBoWrite) == 0) return EINVAL;   // (a read taken for a drawing)
         }
         Job job{0, {}};
         for (uint32_t i = 0; i < s->nr_cmds; i++) {

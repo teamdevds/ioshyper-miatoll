@@ -32,6 +32,8 @@ int ufshc_read_spin(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len, ui
 int ufshc_set_write_window(uint8_t lun, uint64_t first, uint64_t end);
 bool ufshc_can_write(void);
 int ufshc_write(uint8_t lun, uint64_t offset, const uint8_t *src, uint64_t len);
+/* N blocks, {number, address of its 4096 bytes}, numbers rising, each BASE further on: neighbours in one command */
+int ufshc_write_many(uint8_t lun, uint64_t base, const uint64_t (*v)[2], uint32_t n);
 int ufshc_flush(uint8_t lun);
 void ufshc_report(const char *when);
 void hakios_ufs_quiesce(void);

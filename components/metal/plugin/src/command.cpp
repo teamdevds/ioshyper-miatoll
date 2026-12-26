@@ -350,6 +350,8 @@ std::shared_ptr<Buffer> surfaceBuffer(Gpu& gpu, uint32_t surfaceId, SurfaceInfo*
 
 // --- CommandBuffer ----------------------------------------------------------------------------------------------
 
+std::atomic<uint64_t> gCropErrors{0};
+
 bool CommandBuffer::fail(const std::string& why) {
     if (error_.empty()) {
         error_ = why;
@@ -544,6 +546,88 @@ void CommandBuffer::commit() {
     queue_.submit(shared_from_this());
 }
 
+void CommandBuffer::setEarly(bool on) {
+    if (status_ > kEnqueued) return;
+    if (!on) {
+        // (it stays counted as open: what is recorded after it must not pass it)
+        earlyStopped_ = true;
+        return;
+    }
+    if (early_ || stream_.size() != 0) return;
+    std::lock_guard<std::mutex> g(queue_.lock_);
+    early_ = true;
+    queue_.earlyOpen_++;
+}
+
+bool CommandBuffer::settleParts() {
+    if (parts_.empty() || partFence_ == 0) return true;
+    const int e = queue_.gpu_.wait(queue_.id_, partFence_, kPatienceNs);
+    if (e == ETIMEDOUT && queue_.gpu_.faults() <= faultsAtCommit_) return false;
+    partFence_ = 0;
+    parts_.clear();
+    return true;
+}
+
+// each buffer in uses_ once: a part names everything used so far (a slab is noted once, as it is taken), and the search
+// for repeats in Gpu::submit is a walk over what it has
+void CommandBuffer::uniqueUses() {
+    std::unordered_map<const Bo*, size_t> at;
+    at.reserve(256);
+    size_t n = 0;
+    for (const BoUse& u : uses_) {
+        const auto [it, fresh] = at.emplace(u.bo, n);
+        if (fresh) uses_[n++] = u;
+        else if (u.write) uses_[it->second].write = true;
+    }
+    uses_.resize(n, BoUse{nullptr, false});
+}
+
+void CommandBuffer::handOver() {
+    if (!early_ || earlyStopped_ || open_ != nullptr || status_ > kEnqueued || !error_.empty() || parts_.size() >= kMaxParts || stream_.size() == 0) return;
+    if (partPasses_ < kEarlyPasses && partPixels_ < kEarlyPixels) return;
+    Gpu& gpu = queue_.gpu_;
+    const int64_t began = gpu.transport().nowNs();
+    {
+        std::lock_guard<std::mutex> g(queue_.lock_);
+        if (queue_.earlyOpen_ != 1) {
+            queue_.early_.blocked++;
+            return;
+        }
+    }
+    // (as a command buffer's end: the GPU idle after it)
+    const std::vector<std::pair<uint32_t, uint32_t>> cut = pm4::ibRuns(stream_.words());
+    if (cut.size() + 1 > Gpu::kMaxSubmitCmds) return;
+    stream_.waitMemWrites();
+    stream_.waitForIdle();
+    std::vector<std::pair<uint32_t, uint32_t>> runs = pm4::ibRuns(stream_.words());
+    for (auto& r : runs) r.first *= 4;
+    int error = 0;
+    std::unique_ptr<Bo> bo = queue_.takeCommandBo(4 * stream_.size(), &error);
+    if (bo == nullptr) return;   // (the stream stays whole: the commit takes it, and says so if there is no memory then)
+    memcpy(bo->cpu(), stream_.words().data(), 4 * stream_.size());
+    uniqueUses();
+    std::lock_guard<std::mutex> g(queue_.lock_);
+    if (queue_.earlyOpen_ != 1) {   // (one more opened meanwhile)
+        queue_.early_.blocked++;
+        queue_.idle_.push_back(std::move(bo));
+        return;
+    }
+    const uint64_t faults = gpu.faults();
+    if (gpu.submit(queue_.id_, *bo, runs, uses_, &partFence_) != 0) {
+        queue_.idle_.push_back(std::move(bo));   // (refused: the commit hands it all over, as before)
+        return;
+    }
+    if (parts_.empty()) faultsAtCommit_ = faults, queue_.earlyBegun_++;
+    for (const BoUse& u : uses_) if (u.write) u.bo->changed();   // (Bo::changes: the GPU has them now)
+    parts_.push_back(std::move(bo));
+    handed_++;
+    for (BoUse& u : uses_) u.named = true;
+    stream_.clear();
+    partPasses_ = 0, partPixels_ = 0;
+    queue_.early_.parts++;
+    queue_.early_.ns += gpu.transport().nowNs() - began;
+}
+
 void CommandBuffer::waitUntilCompleted() {
     std::unique_lock<std::mutex> g(lock_);
     // (a buffer never committed is not waited for: Metal would wait forever, which helps nobody)
@@ -574,6 +658,23 @@ void give(void* p, void (*destroy)(void*));
 }  // namespace sparepass
 
 CommandBuffer::~CommandBuffer() {
+    if (int expected = 0; true) fate_->compare_exchange_strong(expected, 2);   // (never handed over)
+    if (early_ && owner_ != nullptr) {   // never committed
+        std::lock_guard<std::mutex> g(queue_.lock_);
+        queue_.earlyOpen_--;
+        if (!parts_.empty()) queue_.earlyBegun_--, queue_.early_.dropped++;
+    }
+    if (!finished_ && !parts_.empty() && !settleParts()) {
+        // the GPU neither finished them nor was reset: it may still read all of it, which therefore is never given back
+        struct Held {
+            std::vector<std::unique_ptr<Bo>> parts;
+            std::vector<std::shared_ptr<const Buffer>> kept;
+            std::vector<std::shared_ptr<const void>> any;
+            std::vector<std::shared_ptr<Buffer>> slabs;
+            std::shared_ptr<Buffer> stamps, drawStamps;
+        };
+        new Held{std::move(parts_), std::move(kept_), std::move(keptAny_), std::move(slabs_), std::move(profileStamps_), std::move(drawStamps_)};
+    }
     // (a buffer never completed may be destroyed with the GPU still on it -- an error -- and its stamps are then not
     // given back; one that completed has had its readers. Nor are a quarantined one's, which has let go of its queue:
     // the GPU may still write them, and the queue may be gone)
@@ -599,6 +700,10 @@ void CommandBuffer::finish(Status s, bool recycle) {
     // holds it too, but a refused commit finishes on the committing thread, a deferred one on the Deferrer's)
     const std::shared_ptr<CommandQueue> queue = owner_;
     status_ = s;
+    if (s == kError) {
+        gCropErrors.fetch_add(1);   // (what it was to leave blank may not be: nothing recorded so far is relied on)
+        fate_->store(2);
+    }
     if (s == kCompleted && counts_.binnedPasses != 0) queue_.checkVsc();
     if (s == kCompleted && tuning_) {
         for (const PassTime& t : passTimes()) {
@@ -748,6 +853,9 @@ std::shared_ptr<CommandBuffer> CommandQueue::commandBuffer() {
             cb->uses_.clear();
         }
     }
+#ifdef HAKIOS_METAL_EARLY_ALWAYS
+    cb->setEarly(true);
+#endif
     std::lock_guard<std::mutex> g(lock_);
     if (!spareStreams_.empty()) {
         cb->stream_.adopt(std::move(spareStreams_.back()));
@@ -817,8 +925,27 @@ std::unique_ptr<Bo> CommandQueue::takeCommandBo(size_t bytes, int* error) {
 
 void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     cb->committedAt_ = gpu_.transport().nowNs();
+    // (a buffer that ends in error here with parts of it on the GPU: those are waited for before its memory goes back)
+    auto refuse = [&] {
+        const bool idle = cb->settleParts();
+        if (!idle) {
+            std::lock_guard<std::mutex> g(lock_);
+            quarantined_.push_back(cb);
+        }
+        cb->finish(CommandBuffer::kError, idle);
+        if (!idle) cb->owner_.reset();
+    };
+    const std::shared_ptr<CommandQueue> self = cb->owner_;
+    if (cb->early_) {
+        std::lock_guard<std::mutex> g(lock_);
+        cb->early_ = false;
+        earlyOpen_--;
+        // (another one open has parts on the GPU already: they ran before this one, which was committed before it)
+        early_.crossed += cb->parts_.empty() && earlyBegun_ != 0;
+        if (!cb->parts_.empty()) earlyBegun_--, early_.buffers++;
+    }
     if (!cb->error_.empty()) {
-        cb->finish(CommandBuffer::kError);   // a blit that was refused: nothing of it reaches the GPU
+        refuse();   // a blit that was refused: nothing of it reaches the GPU
         return;
     }
     cb->closePass();   // the last pass's tail
@@ -833,7 +960,7 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     if (runs.size() > Gpu::kMaxSubmitCmds) {
         cb->error_ = "a command stream of " + std::to_string(w.size()) + " words: more than the " + std::to_string(Gpu::kMaxSubmitCmds) +
                      " indirect buffers of " + std::to_string(pm4::kMaxIbWords) + " words one submission takes";
-        cb->finish(CommandBuffer::kError);
+        refuse();
         return;
     }
     for (auto& r : runs) r.first *= 4;   // (in bytes into the command buffer's memory)
@@ -841,7 +968,7 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     cb->commands_ = takeCommandBo(4 * w.size(), &error);
     if (cb->commands_ == nullptr) {
         cb->error_ = std::string("no memory for the command stream: ") + strerror(error);
-        cb->finish(CommandBuffer::kError);
+        refuse();
         return;
     }
     // the stream is written in order, as write-combined memory wants it, and read back by nobody
@@ -850,18 +977,30 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     // (its words are in the GPU's buffer now: the memory goes to the next command buffer, a few kept at most)
     if (spareStreams_.size() < kSpareStreams) spareStreams_.push_back(cb->stream_.release());
     cb->status_ = CommandBuffer::kCommitted;
-    cb->faultsAtCommit_ = gpu_.faults();
+    if (cb->parts_.empty()) cb->faultsAtCommit_ = gpu_.faults();   // (else as its first part was handed over)
     int e = gpu_.submit(id_, *cb->commands_, runs, cb->uses_, &cb->fence_);
     if (e != 0) {
         cb->error_ = std::string("the driver refused the submission: ") + strerror(e);
         idle_.push_back(std::move(cb->commands_));
         g.unlock();                         // (the handlers may commit more: not under the queue's lock)
-        cb->finish(CommandBuffer::kError);
+        refuse();
         return;
     }
     cb->status_ = CommandBuffer::kScheduled;
+    cb->fate_->store(1);
+    std::vector<uint32_t> surfaces;
+    const auto written = gSurfaceWritten.load(std::memory_order_relaxed);
+    for (const BoUse& u : cb->uses_) {
+        if (!u.write) continue;
+        u.bo->changed();   // (Bo::changes: the GPU has them now)
+        if (written != nullptr && u.bo->surfaceId() != 0 && std::find(surfaces.begin(), surfaces.end(), u.bo->surfaceId()) == surfaces.end()) {
+            surfaces.push_back(u.bo->surfaceId());
+        }
+    }
     inFlight_.push_back(std::move(cb));
     changed_.notify_all();
+    g.unlock();
+    for (uint32_t id : surfaces) written(id);
 }
 
 void CommandQueue::waiter(const std::shared_ptr<bool>& orphaned) {
@@ -917,6 +1056,7 @@ void CommandQueue::waiter(const std::shared_ptr<bool>& orphaned) {
             cb->owner_.reset();           // (self holds the queue to the end of this turn)
         } else if (cb->commands_ != nullptr) {
             idle_.push_back(std::move(cb->commands_));
+            for (auto& p : cb->parts_) idle_.push_back(std::move(p));
         }
         g.unlock();
         // The buffer let go of first (its stamps go back to the queue's pool, which SELF keeps), then the queue: SELF

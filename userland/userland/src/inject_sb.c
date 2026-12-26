@@ -2223,6 +2223,18 @@ is_root_folder_view(id self)
 	return false;
 }
 
+/*
+ * Boot-arg sb_pages_hold=0: as it was. Otherwise the root pages' icon views kept while an application covers the home
+ * screen too. The visible-cells pass then gives each page out of view cell visibility 2 (SpringBoardHome's: 0 every
+ * cell, 1 the cells of the two index sets, 2 none), which -[SBIconListView _updateVisibleIconViewsWithOldCell
+ * Visibility:...] answers with removeAllIconViews; the way home made them anew as the finger let go, 21 and 3 icons in
+ * 114 to 148 ms of the main thread, each time (run RL1, sb_rebuild_log=1). With 1, no cell in view and every cell
+ * prefetched, they stay as they do for a page scrolled away. Their content visibility still goes "hidden" under an
+ * application (set_icon_visibility below), and setPurged: still takes them away.
+ */
+static bool pages_hold;
+static id no_cell;
+
 static void
 set_cell_visibility(id self, SEL selector, long cells, id visible, id prefetched)
 {
@@ -2231,6 +2243,10 @@ set_cell_visibility(id self, SEL selector, long cells, id visible, id prefetched
 	if (location != nil && CFGetTypeID((CFTypeRef)location) == CFStringGetTypeID() &&
 	    CFEqual((CFStringRef)location, CFSTR("SBIconLocationRoot"))) {
 		prefetched = every_cell;
+		if (pages_hold && cells == 2) {
+			cells = 1;
+			visible = no_cell;
+		}
 	}
 	if (rebuild_log && pthread_main_np()) {
 		char loc[64];
@@ -2460,6 +2476,12 @@ home_screen_pages(void)
 	every_cell = ((id (*)(Class, SEL, index_range))objc_msgSend)(index_set, sel_registerName("indexSetWithIndexesInRange:"),
 	    (index_range){ 0, 64 });
 	CFRetain((CFTypeRef)every_cell);
+	no_cell = ((id (*)(Class, SEL))objc_msgSend)(index_set, sel_registerName("indexSet"));
+	if (no_cell != nil && !boot_arg(arguments, "sb_pages_hold=0")) {
+		CFRetain((CFTypeRef)no_cell);
+		pages_hold = true;
+		say("hakios: the home screen's pages keep their icons under an application (sb_pages_hold=0: as it was)\n");
+	}
 	original_set_cell_visibility = (void (*)(id, SEL, long, id, id))method_setImplementation(cells, (IMP)set_cell_visibility);
 	original_idle_until = (void (*)(id, SEL, uint64_t))method_setImplementation(idle, (IMP)idle_until);
 	original_update_visible_cells = (void (*)(id, SEL, BOOL, long, id))method_setImplementation(update, (IMP)update_visible_cells);

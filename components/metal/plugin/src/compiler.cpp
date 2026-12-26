@@ -1,5 +1,6 @@
 #include "hakios-metal/compiler.hpp"
 
+#include <atomic>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -2170,6 +2171,8 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, 
     }
     // --- the link, ours, then held to Mesa's own ir3_link_shaders over the same two tables ---
     auto out = std::make_unique<CompiledProgram>();
+    static std::atomic<uint64_t> programs{0};
+    out->program.uid = ++programs;
     if (!render::link(V, F, &out->program.link, why)) return nullptr;
     {
         // ir3_link_shaders (ir3_shader.h:1311-1361) reads inputs[], inputs_count, outputs[], outputs_count and total_in,

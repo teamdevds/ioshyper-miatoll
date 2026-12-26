@@ -150,6 +150,7 @@ public:
     };
     struct Stats {
         uint32_t submits = 0;
+        uint32_t surfacePushes = 0;   // IOSurfaces a submission has the kernel push out of the cache
         uint32_t packets = 0;
         uint32_t faults = 0;        // submissions that stopped on a bad packet (each one a hang on the phone)
         uint32_t recoveries = 0;    // ... of which the GPU was reset after (what FAULTS answers)
@@ -216,6 +217,14 @@ public:
     void setSkipInTiles(uint32_t mask) { skipInTiles_ = mask; }
     struct DrawSeen { uint32_t tile, draw; uint64_t state; std::map<uint32_t, uint32_t> regs; };
     std::vector<DrawSeen> drawsSeen();
+    // ...and the tiles' event blits, KIND 0 a load, 1 a store, 2 a clear, of the bin at GMEM, from or to ADDRESS, each after
+    // the first DRAWS of drawsSeen()
+    struct TileBlit { uint32_t tile, kind, gmem, x, y; uint64_t address; size_t draws; };
+    std::vector<TileBlit> tileBlits();
+    // ...and the tiles' stops: a CACHE_INVALIDATE and the wait for idle right after it, each after the first DRAWS of drawsSeen()
+    struct TileStop { uint32_t tile; size_t draws; };
+    std::vector<TileStop> tileStops();
+    void forgetSeen();   // (all three lists emptied)
 
     // what the kernel says about this GPU, for the fake to say the same and for a test to check it does
     static constexpr uint64_t kChipId = a6xx::kChipId;   // (0x06030500, or the A618 with CHIP=618) dt qcom,chipid: an A635-family part, "Adreno 7c+ Gen 3" to Mesa
@@ -356,6 +365,9 @@ private:
     bool runGroups(int depth);
     uint32_t skipInTiles_ = 0, tileDraws_ = 0;   // setSkipInTiles; the draws met in this tile so far
     std::vector<DrawSeen> seen_;
+    std::vector<TileBlit> tileBlits_;
+    std::vector<TileStop> tileStops_;
+    bool invalidated_ = false;                  // the last packet was a CACHE_INVALIDATE
     uint64_t stateHash() const;
     bool tileDraw(int depth);   // a draw in a tile: false when it is skipped (setSkipInTiles), with its groups
     uint32_t vscVisible_ = ~0u;   // setVscVisible

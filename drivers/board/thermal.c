@@ -289,12 +289,29 @@ static TUNABLE(uint32_t, guard_on, "th_guard", 1);
 static volatile uint32_t guard;                 /* 0 to TH_GUARD_MOST */
 static bool guard_may_park, guard_parked;
 
+/*
+ * Low Power Mode (2026-12-18): iOS's own switch, told here through sysctl kern.hakios.low_power by SpringBoard
+ * (components/power/sb_lowpower.c). While it is on, everything that asks the guard how far to hold back is told at
+ * least low_power_steps (the processors' and the GPU's governors), and the prime cores are parked.
+ */
+static TUNABLE(uint32_t, low_power_steps, "low_power_steps", 5);
+static volatile uint32_t low_power;
+static bool low_power_was;
+
 /* how far the guard holds back now: 0 (not at all) to 9 */
 uint32_t hakios_thermal_guard(void);
 uint32_t
 hakios_thermal_guard(void)
 {
-	return guard;
+	return low_power ? MAX(guard, MIN(low_power_steps, TH_GUARD_MOST)) : guard;
+}
+
+/* (miatoll, 2026-12-20) the switch itself, for the drivers that do not ask the guard: board/cpufreq.c, adreno_a618.c */
+bool hakios_low_power(void);
+bool
+hakios_low_power(void)
+{
+	return low_power != 0;
 }
 
 /* the prime cores (those the loader does not call small) left out of the scheduler's recommended ones, or given back */
@@ -331,11 +348,30 @@ guard_unpark_when_due(void)
 {
 	uint64_t ns;
 
-	if (!guard_parked) {
+	if (!guard_parked || low_power) {
 		return;
 	}
 	absolutetime_to_nanoseconds(mach_absolute_time() - guard_parked_at, &ns);
 	if (ns >= (uint64_t)TH_GUARD_PARK_S * NSEC_PER_SEC) {
+		guard_park(false);
+	}
+}
+
+/* the switch as it is now, taken up by the thermal thread (the one that parks) */
+static void
+low_power_look(void)
+{
+	bool on = low_power != 0;
+
+	if (on == low_power_was) {
+		return;
+	}
+	low_power_was = on;
+	say("thermal: Low Power Mode %s: the processors and the GPU held back %u steps at least\n", on ? "on" : "off",
+	    on ? MIN(low_power_steps, TH_GUARD_MOST) : 0);
+	if (on) {
+		guard_park(true);
+	} else if (guard == 0) {
 		guard_park(false);
 	}
 }
@@ -345,6 +381,7 @@ guard_look(int32_t t, unsigned silent)
 {
 	uint32_t next;
 
+	low_power_look();
 	if (!guard_on) {
 		return;
 	}
@@ -502,6 +539,30 @@ SYSCTL_PROC(_hw_thermal, OID_AUTO, clear, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOC
     "given back at, tenths of a degree");
 SYSCTL_PROC(_hw_thermal, OID_AUTO, critical, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &policy.critical, 0,
     sysctl_threshold, "I", "all the way at once, tenths of a degree");
+
+/* kern.hakios.low_power: 1 while iOS's Low Power Mode is on; SpringBoard's (not root) to say, and root's */
+SYSCTL_DECL(_kern_hakios);
+static int
+sysctl_low_power SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int32_t value = (int32_t)low_power;
+	int changed = 0;
+	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+
+	if (error != 0 || !changed) {
+		return error;
+	}
+	if (value != 0 && value != 1) {
+		return EINVAL;
+	}
+	low_power = (uint32_t)value;
+	wakeup(&poke);
+	return 0;
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, low_power, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_low_power, "I", "iOS's Low Power Mode");
 
 /* ---- start and end ------------------------------------------------------------------------------- */
 

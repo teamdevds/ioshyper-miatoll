@@ -63,7 +63,9 @@ static void
 compose_logs(const char *klog, uint64_t klog_len)
 {
 	static const char sep[] = "\n== KERNEL LOG ==\n", end[] = "\n== END OF LOG ==\n";
-	uint64_t n = log_len;
+	static const char cut[] = "\n== LOG CUT HERE: the end follows ==\n";
+	const char *tail = NULL;
+	uint64_t n = log_len, tail_len = 0;
 
 	staged_data = out_buf;
 	if (klog == NULL && kernel_part_len != 0 && n + kernel_part_len <= sizeof(out_buf)) {
@@ -84,13 +86,24 @@ compose_logs(const char *klog, uint64_t klog_len)
 		 * compose_logs(NULL) would find no room for the kernel's part and leave it out for good)
 		 */
 		if (klog_len > sizeof(out_buf) - n - (KERNEL_PART_ROOM)) {
-			klog_len = sizeof(out_buf) - n - (KERNEL_PART_ROOM);
+			/* (too long: its start and its end, with a line between -- why a run ended itself is said at the end) */
+			tail = klog + klog_len;
+			klog_len = sizeof(out_buf) - n - (KERNEL_PART_ROOM) - sizeof(cut);
+			tail_len = klog_len / 2;
+			klog_len -= tail_len;
+			tail -= tail_len;
 		}
 		kernel_part_at = n;
 		memcpy(out_buf + n, sep, sizeof(sep) - 1);
 		n += sizeof(sep) - 1;
 		memcpy(out_buf + n, klog, klog_len);
 		n += klog_len;
+		if (tail_len != 0) {
+			memcpy(out_buf + n, cut, sizeof(cut) - 1);
+			n += sizeof(cut) - 1;
+			memcpy(out_buf + n, tail, tail_len);
+			n += tail_len;
+		}
 		memcpy(out_buf + n, end, sizeof(end) - 1);
 		n += sizeof(end) - 1;
 		kernel_part_len = n - kernel_part_at;

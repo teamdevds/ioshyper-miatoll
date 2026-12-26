@@ -22,6 +22,21 @@ diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
  				SHARED_REGION_TRACE_ERROR(
  					("shared_region: %p [%d(%s)] map(%p:'%s'): "
  					"not on process' root volume nor preboot volume\n",
+diff --git a/osfmk/mach/arm/vm_param.h b/osfmk/mach/arm/vm_param.h
+--- a/osfmk/mach/arm/vm_param.h
++++ b/osfmk/mach/arm/vm_param.h
+@@ -357,7 +357,10 @@ extern unsigned long            gVirtBase, gPhysBase, gPhysSize;
+  */
+ #include <stdint.h>
+ extern uint64_t                 gDramBase, gDramSize;
+-#define is_dram_addr(addr)      (((uint64_t)(addr) - gDramBase) < gDramSize)
++/* hakios ram_hole=: a range inside [gPhysBase, avail_end) that is not RAM the kernel owns (osfmk/arm64/arm_vm_init.c) */
++extern uint64_t                 hakios_ram_hole_lo, hakios_ram_hole_hi;
++#define hakios_in_ram_hole(addr) (((uint64_t)(addr) - hakios_ram_hole_lo) < (hakios_ram_hole_hi - hakios_ram_hole_lo))
++#define is_dram_addr(addr)      ((((uint64_t)(addr) - gDramBase) < gDramSize) && !hakios_in_ram_hole(addr))
+ 
+ #endif /* MACH_KERNEL_PRIVATE */
+ 
 diff --git a/osfmk/mach/shared_region.h b/osfmk/mach/shared_region.h
 --- a/osfmk/mach/shared_region.h
 +++ b/osfmk/mach/shared_region.h
@@ -180,6 +195,66 @@ diff --git a/osfmk/vm/vm_kern.c b/osfmk/vm/vm_kern.c
  }
  
  __startup_func
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -15575,7 +15575,7 @@ vm_map_stabilize_object_for_share(
+ 		assert(entry->max_protection == VM_PROT_NONE);
+ 		assert(entry->protection == VM_PROT_NONE);
+ 		assert(entry->use_pmap);
+-		assert(!src_map->mapped_in_other_pmaps);
++		/* hakios: (nor does it matter here that other pmaps map src_map: see vm_map_remap_extract's quick copy) */
+ 		/*
+ 		 * Remap passes VMO_ALLOCATE to the range lock, so object
+ 		 * allocation is usually already handled by now.
+@@ -16009,7 +16009,12 @@ vm_map_remap_extract(
+ 					assert(src_entry->protection == VM_PROT_NONE);
+ 				}
+ 				assert(src_entry->use_pmap);
+-				assert(!src_map->mapped_in_other_pmaps);
++				/*
++				 * hakios: src_map may well be a submap other pmaps map (the shared region): an entry of it that
++				 * has no object yet, copied by an app's vm_remap(copy) (Douyin, 2026-12-16 and 12-18). There are no
++				 * pages to write-protect in anyone's pmap, and vm_object_copy_quickly() below takes a NULL object:
++				 * the copy is an entry with no object either. (Was an assertion, which only a development kernel has.)
++				 */
+ 			}
+ 
+ 			/* CoW setup and src_entry->needs_copy=true was done in preflight */
+diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -954,6 +954,9 @@ vm_pages_free_mask_clear(uint32_t index, int8_t bit)
+ 
+ #endif /* CONFIG_SPTM */
+ 
++/* hakios: freed pages in front of the free queue, still in the caches (upstream 7822b25); hakios_free_hot=0: Apple's way */
++static TUNABLE(bool, hakios_free_hot, "hakios_free_hot", false);
++
+ __attribute__((always_inline))
+ void
+ vm_page_free_queue_enter(vm_memory_class_t class, vm_page_t mem, ppnum_t pnum)
+@@ -1010,7 +1013,7 @@ vm_page_free_queue_enter(vm_memory_class_t class, vm_page_t mem, ppnum_t pnum)
+ 		mem->vmp_on_specialq = VM_PAGE_SPECIAL_Q_EMPTY;
+ 		mem->vmp_lopage      = false;
+ 		mem->vmp_canonical   = true;
+-		enter_first          = false;
++		enter_first          = hakios_free_hot && startup_phase >= STARTUP_SUB_KMEM;
+ 		break;
+ 	}
+ 
+@@ -2769,6 +2772,11 @@ pmap_startup(
+ 
+ 		++vm_pages_count;
+ 		vm_page_init(vm_page_get(i), phys_page);
++		if (hakios_in_ram_hole(ptoa_64(phys_page))) {
++			/* hakios: not RAM of ours (ram_hole=): an entry of the linear array, never free (skipped below) */
++			vm_page_get(i)->vmp_error = true;
++			continue;
++		}
+ 		if (fillval) {
+ 			fillPage(phys_page, fillval);
+ 		}
 diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
 --- a/osfmk/vm/vm_shared_region.c
 +++ b/osfmk/vm/vm_shared_region.c

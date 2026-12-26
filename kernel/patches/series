@@ -27,6 +27,7 @@
 
 # Virtual memory: the shared region and the dyld pager for a cache rewritten without PAC.
 0005-vm.patch                   osfmk/vm/ osfmk/mach/shared_region.h bsd/vm/
+0005-vm.patch                   osfmk/mach/arm/vm_param.h
 
 # Processes: exec, code signing, entitlements, sysctls and system calls of newer Darwin user space.
 0006-bsd-process.patch          bsd/kern/ bsd/dev/arm/ bsd/sys/spawn_internal.h bsd/uxkern/ux_exception.c

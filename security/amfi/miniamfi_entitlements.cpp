@@ -23,6 +23,8 @@ extern "C" {
 struct proc;
 int cs_entitlements_blob_get(struct proc *p, void **out_start, size_t *out_length);
 
+void *miniamfi_kept_list(struct proc *proc);              /* bsd/kern/kern_minimac.c */
+void miniamfi_keep_list(struct proc *proc, void *list);
 kern_return_t miniamfi_entitlement_boolean(struct proc *proc, const char *name);
 kern_return_t miniamfi_entitlement_string(struct proc *proc, const char *name, const char *value);
 kern_return_t miniamfi_entitlement_object(struct proc *proc, const char *name, void **object);
@@ -39,6 +41,10 @@ copy_entitlements(struct proc *proc)
 	OSDictionary *dict;
 	char *text;
 
+	dict = (OSDictionary *)miniamfi_kept_list(proc);
+	if (dict != NULL) {
+		return dict;
+	}
 	if (proc == NULL || cs_entitlements_blob_get(proc, &start, &length) != 0 || start == NULL ||
 	    length <= sizeof(CS_GenericBlob)) {
 		return NULL;
@@ -61,6 +67,7 @@ copy_entitlements(struct proc *proc)
 	if (dict == NULL && parsed != NULL) {
 		parsed->release();
 	}
+	miniamfi_keep_list(proc, dict);
 	return dict;
 }
 

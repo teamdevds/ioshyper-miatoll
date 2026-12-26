@@ -350,6 +350,87 @@ who_thread(void *arg __unused, wait_result_t wr __unused)
 extern bool ml_cpu_sched(int cpu_id, uint32_t *pset, int *runq, int *rt, bool *is_idle, bool *recommended);
 static uint32_t rq_every_ms;
 
+/*
+ * With cpurq, every 3 s:
+ *   tl: lat at US Q:N/A/L/M/B ... | idle C:t/r/s/n/k ...
+ * Q the QoS bucket (0 fixed, 1 foreground, 2 initiated, 3 default, 4 utility, 5 background), N the times one of its
+ * threads got a core, A the average wait for it in us, L those over 16 ms, M the longest in ms, B the N on the big
+ * cores in percent; then for each core, what it did without work of its own (kern/hakios_lat.h).
+ */
+/* (as in osfmk/kern/hakios_lat.h, which this side does not see) */
+#define LAT_BUCKETS 6
+struct hakios_lat { uint64_t n, sum, most, late; };
+extern struct hakios_lat hakios_lats[MAX_CPUS][LAT_BUCKETS];
+extern uint64_t hakios_lat_late;
+extern bool hakios_lat_on;
+extern uint64_t hakios_idle_out[MAX_CPUS][5];
+struct hakios_lat_who { uint64_t us, tid, since, same; int pid, pri, base, bucket, bound, flags; char name[24], task[20]; };
+extern struct hakios_lat_who hakios_lat_whos[MAX_CPUS];
+
+static void
+lat_say(uint64_t us)
+{
+	static struct hakios_lat was[MAX_CPUS][LAT_BUCKETS];
+	static uint64_t out_was[MAX_CPUS][5];
+	const ml_topology_info_t *topology = ml_get_topology_info();
+	char line[480];
+	int at = snprintf(line, sizeof(line), "tl: lat at %llu", us);
+
+	for (uint32_t b = 0; b < LAT_BUCKETS; b++) {
+		uint64_t n = 0, sum = 0, late = 0, most = 0, big = 0, a = 0, m = 0;
+
+		for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS; i++) {
+			struct hakios_lat *l = &hakios_lats[i][b], *w = &was[i][b], now = *l;
+
+			n += now.n - w->n;
+			sum += now.sum - w->sum;
+			late += now.late - w->late;
+			most = MAX(most, now.most);
+			if (((topology->cpus[i].phys_id >> 8) & 0xff) >= 6) {
+				big += now.n - w->n;
+			}
+			l->most = 0;
+			*w = now;
+		}
+		if (n == 0) {
+			continue;
+		}
+		absolutetime_to_nanoseconds(sum / n, &a);
+		absolutetime_to_nanoseconds(most, &m);
+		at += snprintf(line + at, sizeof(line) - at, " %u:%llu/%llu/%llu/%llu/%llu", b, n, a / 1000, late, m / 1000000, 100 * big / n);
+	}
+	/* tl: long MS pid P(NAME) tid T pri P/BASE bucket B bound C flags F since US: the waits of a second and more */
+	for (unsigned int i = 0; i < MAX_CPUS; i++) {
+		struct hakios_lat_who w = hakios_lat_whos[i];
+		uint64_t ns = 0, since = 0, same = 0;
+		char name[32] = "";
+
+		if (w.us == 0) {
+			continue;
+		}
+		hakios_lat_whos[i].us = 0;
+		absolutetime_to_nanoseconds(w.us, &ns);
+		absolutetime_to_nanoseconds(w.since, &since);
+		absolutetime_to_nanoseconds(w.same, &same);
+		if (w.pid > 0) {
+			proc_name(w.pid, name, sizeof(name));
+		}
+		hakios_tl("tl: long %llu pid %d(%s) tid %llu pri %d/%d bucket %d bound %d flags %x since %llu on %u same %llu\n", ns / 1000000,
+		    w.pid, name, w.tid, w.pri, w.base, w.bucket, w.bound, w.flags, since / 1000, i, same / 1000000);
+	}
+	at += snprintf(line + at, sizeof(line) - at, " | idle");
+	for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS && at < (int)sizeof(line) - 60; i++) {
+		at += snprintf(line + at, sizeof(line) - at, " %u", (topology->cpus[i].phys_id >> 8) & 0xff);
+		for (int k = 0; k < 5; k++) {
+			uint64_t v = hakios_idle_out[i][k];
+
+			at += snprintf(line + at, sizeof(line) - at, "%c%llu", k ? '/' : ':', v - out_was[i][k]);
+			out_was[i][k] = v;
+		}
+	}
+	hakios_tl("%s\n", line);
+}
+
 static void
 rq_thread(void *arg __unused, wait_result_t wr __unused)
 {
@@ -401,6 +482,16 @@ rq_thread(void *arg __unused, wait_result_t wr __unused)
 			continue;
 		}
 		next = us + NSEC_PER_SEC;
+		if (!hakios_lat_on) {
+			nanoseconds_to_absolutetime(16 * NSEC_PER_MSEC, &hakios_lat_late);
+			hakios_lat_on = true;
+		} else {
+			static uint32_t third;
+
+			if (++third % 3 == 0) {
+				lat_say(us / 1000);
+			}
+		}
 		{
 			char line[320];
 			int at = snprintf(line, sizeof(line), "tl: rq at %llu sets", us / 1000);
@@ -634,13 +725,14 @@ extern bool ml_hakios_edges(uint32_t out_us, uint32_t back_us, uint32_t *num_out
 static void
 edges_thread(void *arg __unused, wait_result_t wr __unused)
 {
-	uint32_t out_us = 0, back_us = 0, opened = 0;
+	uint32_t out_us = 64, back_us = 0, opened = 0;
 
 	PE_parse_boot_argn("hakios_edge_out", &out_us, sizeof(out_us));
 	PE_parse_boot_argn("hakios_edge_back", &back_us, sizeof(back_us));
 	for (int tries = 0; tries < 600; tries++) {
 		if (ml_hakios_edges(out_us, back_us, &opened)) {
-			hakios_tl("tl: edges opened: %u (weights out %u us, back %u us) after %d tries\n", opened, out_us, back_us, tries);
+			hakios_tl("tl: edges opened: %u (weights out %u us, back %u us) after %d tries, %u cores, foreign %x %x\n",
+			    opened & 0xff, out_us, back_us, tries, opened >> 8 & 0xff, opened >> 16 & 0xff, opened >> 24);
 			return;
 		}
 		delay_for_interval(100, NSEC_PER_MSEC);

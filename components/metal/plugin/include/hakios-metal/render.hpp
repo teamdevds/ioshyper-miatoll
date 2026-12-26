@@ -249,6 +249,8 @@ struct Program {
     // found in the NIR: a stage that only reads them may be replayed tile by tile (gmemDrawOk). A program not made by
     // linkProgram says all: unknown is taken as writing.
     uint8_t ssboWrites = 3;
+    // a number no other program has (linkProgram); 0 for one made otherwise, which CommandBuffer::setKeep takes for unknown
+    uint64_t uid = 0;
 };
 
 namespace render {
@@ -519,12 +521,50 @@ struct Options {
 // have joined each opened a pass of their own -- some runs, not others. Bytes only, so there is no padding.
 static_assert(alignof(Options) == 1, "render::Options holds bools and bytes only: no padding for the join's memcmp to read");
 
+// whether every pixel a draw of PROGRAM touches ends up as its fragment stage's output alone, all channels of it: no
+// blending, no masked channel, nothing discarded, no fetch, no depth, stencil or sample mask output, one sample
+bool solid(const Program& program);
+
 // Tiled rendering (GMEM). Sysmem rendering sends every blended pixel of every draw through the colour CCU to memory and
 // back: CoreAnimation's full-screen layers then cost a read and a write of the whole target each (8 blended layers at
 // 1125 x 2436 took the GPU 7.6 ms so, 3.1 ms in GMEM: probe "GMEM cost"). In GMEM the target is loaded tile by tile into the on-chip memory, all of the pass's draws run
 // against the tile there, and the tile is stored once. The tiles: as few columns as the bin width allows
 // (kTileMaxW), as tall as the GMEM below the CCU's colour cache holds (kGmemCcuColorOffset), balanced so the last
 // row and column are not slivers.
+// (CommandBuffer::setKeep) a pass in tiles that begins with a picture kept from before: in place of the Clear of colour
+// attachment 0 each tile loads FROM there, and its draws' words are the ones without those the picture holds. But a tile a
+// draw reads another attachment in (READS, X0 Y0 X1 Y1 inclusive) has WHOLE, every draw's words, and the Clear: what those
+// left in the other attachments is not kept.
+struct GmemKeep {
+    const Texture* from = nullptr;
+    uint32_t draws = 0;                     // the pass's draws the picture holds
+    std::vector<std::pair<uint64_t, uint32_t>> whole;
+    struct Area { uint32_t a[4]; };
+    std::vector<Area> reads;
+    bool isWhole(uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2) const {
+        for (const Area& r : reads)
+            if (r.a[0] <= x2 && r.a[2] >= x1 && r.a[1] <= y2 && r.a[3] >= y1) return true;
+        return false;
+    }
+};
+
+// (CommandBuffer::setFence) a fetching draw's stop -- CACHE_INVALIDATE and a wait for idle (encodeInPass's barrier) -- is in
+// the words every tile runs, but it is there for what draws before it wrote where it reads. A tile where none did since the
+// last stop it made, or since it began, steps over those words. DRAWS are the pass's in order: the pixels each may touch,
+// inclusive; whether it reads its attachments; and the word its stop is at in the pass's words, kNone for none (the
+// rasterizer orders it after the fetching draws before it, up to one with a stop).
+struct GmemStops {
+    static constexpr uint32_t kNone = ~0u, kWords = 3;
+    static constexpr int32_t kNear = 16;    // (pixels: as near as this counts as the same)
+    struct Draw { int32_t x0, y0, x1, y1; bool fetch; uint32_t at; };
+    std::vector<Draw> draws;
+    uint32_t words = 0;                     // the pass's
+    // the runs of words (first, count) the tile X1 Y1 X2 Y2, inclusive, makes of them, begun with what the first HELD draws
+    // left there; MADE and LEFT count its stops
+    void runs(int32_t x1, int32_t y1, int32_t x2, int32_t y2, uint32_t held, std::vector<std::pair<uint32_t, uint32_t>>* out, uint32_t* made,
+              uint32_t* left) const;
+};
+
 struct GmemPlan {
     // Where in GMEM each colour attachment's bin lies (RB_MRT's BASE_GMEM) and how much room it has there: GMEM below
     // the CCU's colour cache shared out by bytes a pixel. Fixed when the pass opens -- the draws are encoded with it --
@@ -605,7 +645,8 @@ bool gmemDrawOk(const Program& program, const RenderPass& pass, const Draw& draw
 inline constexpr uint32_t kGmemClearDepthBit = 8, kGmemClearStencilBit = 9;
 void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& plan, const std::vector<std::pair<uint64_t, uint32_t>>& bodies,
                 uint64_t table, const Options& o, uint32_t load, uint32_t store, bool fetch, uint32_t clear = 0, const uint32_t (*clearWords)[4] = nullptr,
-                uint64_t vsc = 0, uint32_t resolve = 0);
+                uint64_t vsc = 0, uint32_t resolve = 0, const GmemKeep* keep = nullptr, const GmemStops* stops = nullptr,
+                uint32_t* stopsMade = nullptr, uint32_t* stopsLeft = nullptr);
 // the visibility streams' memory a binned GMEM pass needs: each pipe's draw stream and its size word, each pipe's
 // primitive stream
 constexpr uint32_t kVscDrawPitch = 0x4000, kVscPrimPitch = 0x20000;
@@ -640,7 +681,7 @@ bool encode(pm4::Stream& stream, const Program& program, const RenderPass& pass,
 // tail into the pass's TABLE. encode is the three over one table.
 // (SKIP_CLEARS: colour attachments whose Clear a GMEM pass does in its tiles instead)
 bool encodeBegin(pm4::Stream& stream, const RenderPass& pass, uint64_t table, uint8_t* tableCpu, std::string* why,
-                 const Options& options = Options{}, uint32_t skipClears = 0);
+                 const Options& options = Options{}, uint32_t skipClears = 0, uint32_t clearRows = ~0u);
 // (GMEM: the pass's plan when it is drawn in tiles -- the attachments' bins in RB_MRT's BASE_GMEM, a framebuffer fetch
 // reading its bin in GMEM; nullptr in sysmem. AFTER_FETCH: the draw before it in the pass read its attachments too, so
 // in raster order a fetch needs no barrier)

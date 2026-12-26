@@ -78,6 +78,11 @@ void Stream::nop(uint32_t words) {
     words_.insert(words_.end(), words, 0u);
 }
 
+void Stream::blank(size_t at) {
+    assert(at < words_.size() && (words_[at] >> 28) == 7);
+    words_[at] = type7(kNop, words_[at] & 0x3fff);
+}
+
 void Stream::waitForIdle() { command(kWaitForIdle, 0); }
 void Stream::waitMemWrites() { command(kWaitMemWrites, 0); }
 void Stream::waitForMe() { command(kWaitForMe, 0); }

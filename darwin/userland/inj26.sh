@@ -44,10 +44,11 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios.dylib -framework CoreFounda
 # the status bar's clock past the hole punch: components/statusbar/inject_statusbar.c (16.5's statusbar.c checks 16.5's addresses)
 # (what it knows of each board, user_boards.h, is made from the device packages that are there now)
 "$RN/../tools/boards.py" gen --out "$O/boards" > /dev/null
-$DYN "${SB_DEFS[@]}" -DHAKIOS_POSTER_SWITCHER=1 -dynamiclib -install_name /hakios/lib/libhakios-sb.dylib -framework CoreFoundation -framework IOKit -lobjc -F"$SDK/System/Library/PrivateFrameworks" -weak_framework CMPhoto -o "$O/libhakios-sb.dylib" "$O/src/inject_sb.c" -I"$O/boards" "$RN/../components/statusbar/inject_statusbar.c" "$RN/../components/flashlight/sb_flashlight.c" "$RN/../components/statusbar/sb_cellular.c" "$RN/../components/rear/sb_rear.c" "$RN/userland/heic_vt.c"
+$DYN "${SB_DEFS[@]}" -DHAKIOS_POSTER_SWITCHER=1 -dynamiclib -install_name /hakios/lib/libhakios-sb.dylib -framework CoreFoundation -framework IOKit -lobjc -F"$SDK/System/Library/PrivateFrameworks" -weak_framework CMPhoto -o "$O/libhakios-sb.dylib" "$O/src/inject_sb.c" -I"$O/boards" "$RN/../components/statusbar/inject_statusbar.c" "$RN/../components/flashlight/sb_flashlight.c" "$RN/../components/statusbar/sb_cellular.c" "$RN/../components/rear/sb_rear.c" "$RN/userland/heic_vt.c" "$RN/../components/power/sb_lowpower.c"
 # (components/flashlight/sb_flashlight.c: Control Center's and the lock screen's flashlight, built in 11-24 -- was the tweak
 # Enable Flashlight 1.3; components/statusbar/sb_cellular.c: the status bar's signal and carrier from the kernel's modem,
 # built in 11-24 -- was the tweak Enable Status Bar 2.2, its offsets dropped)
+# components/power/sb_lowpower.c: iOS's Low Power Mode told to the kernel (kern.hakios.low_power), 12-18
 # text messages from and to the modem in imagent and MessagesBlastDoorService (components/sms/inject_sms.m, built in 11-24 --
 # was 16.5's tweak Enable SMS 2.0)
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-sms.dylib -framework Foundation -lobjc -o "$O/libhakios-sms.dylib" "$RN/../components/sms/inject_sms.m"
@@ -150,6 +151,9 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-poster.dylib -framework Cor
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-gallerytrace.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-gallerytrace.dylib" "$RN/../components/wallpaper/inject_gallerytrace.c"
 # (2026-11-28) poster snapshots as PNG, not ATX (components/wallpaper/inject_snapformat.c): the gallery's tiles
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-snapformat.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-snapformat.dylib" "$RN/../components/wallpaper/inject_snapformat.c"
+# (2026-12-17) a wallpaper made from a photo is saved: HEIC (no HEVC encoder here) written as PNG in PosterBoard and the
+# Photos wallpaper maker (components/wallpaper/inject_heicpng.c)
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-heicpng.dylib -framework CoreFoundation -framework ImageIO -o "$O/libhakios-heicpng.dylib" "$RN/../components/wallpaper/inject_heicpng.c"
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-posterhost.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-posterhost.dylib" "$RN/../components/wallpaper/inject_posterhost.c"
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-wallpaper.dylib -framework Foundation -framework QuartzCore -framework CoreGraphics -lobjc -o "$O/libhakios-wallpaper.dylib" "$RN/../components/wallpaper/inject_wallpaper.m"
 # BlueTool: bluetoothd's "boot" and "init" answered by what the kernel did with the WCN6750's Bluetooth
@@ -175,9 +179,12 @@ if [ -f "$FFP/lib/libavcodec.a" ]; then
 		-framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework AudioToolbox -lobjc \
 		-Wl,-U,_VTRegisterVideoDecoder -Wl,-U,_VTVideoDecoderGetClassID -Wl,-U,_VTDecoderSessionGetPixelBufferPool \
 		-Wl,-U,_VTDecoderSessionSetPixelBufferAttributes -Wl,-U,_VTDecoderSessionEmitDecodedFrame \
-		-Wl,-U,_CMDerivedObjectCreate -Wl,-U,_CMBaseObjectGetDerivedStorage -o "$O/libhakios-videodec.dylib" \
-		"$RN/../components/video/src/videodec.c" "$FFP/lib/libavcodec.a" "$FFP/lib/libavutil.a" -lm
+		-Wl,-U,_CMDerivedObjectCreate -Wl,-U,_CMBaseObjectGetDerivedStorage -framework IOSurface \
+		-o "$O/libhakios-videodec.dylib" "$RN/../components/video/src/videodec.c" "$RN/../components/video/src/vtparavirt.c" \
+		"$FFP/lib/libavcodec.a" "$FFP/lib/libavutil.a" -lm
 fi
+# Settings > General > iPhone Storage: the sizes of applications and volumes, which the daemon asks APFS for (components/storage/storage_sizes.c)
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-storage.dylib -o "$O/libhakios-storage.dylib" "$RN/../components/storage/storage_sizes.c"
 # locationd's Mescal signer given up before it waits on fairplayd for good (components/location/inject_locationd.c)
 $DYN -dynamiclib -install_name /hakios/lib/liblocationd-silo.dylib -lobjc -o "$O/liblocationd-silo.dylib" "$RN/../components/location/inject_locationd.c"
 # (12-08) wifid: Wallet's Wi-Fi passes answered as none without passd, which never answers here and held auto-join (components/wifi/inject_wifid.c)
@@ -227,6 +234,8 @@ python3 -I "$RN/../components/audiotune/mktune.py" "$IOS/rootfs/Library/Audio/Tu
 $DYN -O2 -I"$OBJ/audiotune-gen" -dynamiclib -install_name /hakios/lib/libhakios-audiotune.dylib -o "$O/libhakios-audiotune.dylib" "$RN/../components/audiotune/inject_audiotune.c"
 $DYN -O2 -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-calls.dylib -framework Foundation -lobjc -o "$O/libhakios-calls.dylib" "$RN/../components/calls/inject_calls.m"
 $DYN -O2 -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-spotlight.dylib -framework Foundation -lobjc -o "$O/libhakios-spotlight.dylib" "$RN/../components/spotlight/inject_spotlight.m"
+$DYN -O2 -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-qumodel.dylib -framework Foundation -lobjc -o "$O/libhakios-qumodel.dylib" "$RN/../components/spotlight/inject_qumodel.m"
+$DYN -Wall -Wno-format-security -O2 -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-kbfast.dylib -framework Foundation -lobjc -o "$O/libhakios-kbfast.dylib" "$RN/../components/spotlight/inject_kbfast.m"
 $DYN -dynamiclib -fobjc-arc -framework Foundation -framework CoreMotion -framework CoreLocation -lobjc -install_name /hakios/lib/libhakios-motion.dylib -o "$O/libhakios-motion.dylib" "$RN/../components/sensors/motion.m"
 $DYN -dynamiclib -fobjc-arc -framework Foundation -lobjc -install_name /hakios/lib/libhakios-crashlog.dylib -o "$O/libhakios-crashlog.dylib" "$RN/../components/debug/crashlog.m"
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-oslog.dylib -o "$O/libhakios-oslog.dylib" "$RN/../components/debug/oslog_relaunch.c"

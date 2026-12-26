@@ -53,14 +53,69 @@ public:
     bool gpuOnly() const { return gpuOnly_.load(std::memory_order_relaxed); }
     void setDiscarded(bool on) const { discarded_.store(on && gpuOnly(), std::memory_order_relaxed); }
     bool discarded() const { return discarded_.load(std::memory_order_relaxed); }
+    // What GPU-only memory holds below a row (CommandBuffer::setCrop): of the image LEVEL 0 at ADDRESS, every row from ROWS on
+    // is the clear value WORDS, and every smaller level is it from where that row (MIP_ROWS) falls in it; ~0 for not known.
+    // BY is the command buffer that left it so: 0 being recorded, 1 handed to the GPU, 2 never run. Any write recorded
+    // (CommandBuffer::use) ends it, whoever's; and while another command buffer that wrote this memory is still not handed
+    // over, nothing is known of it, as its writes may land after.
+    using Fate = std::shared_ptr<std::atomic<int>>;
+    struct Blank {
+        uint64_t address = 0;
+        uint32_t fmt = 0, pitch = 0, width = 0, height = 0;
+        uint32_t words[4] = {};
+        uint32_t rows = ~0u, mipRows = ~0u;
+        uint64_t faults = 0, errors = 0;
+        const void* queue = nullptr;
+        Fate by;
+    };
+    bool blank(Blank* out) const {
+        if (!hasBlank_.load(std::memory_order_acquire)) return false;
+        std::lock_guard<std::mutex> g(blankLock_);
+        if (blank_ == nullptr) return false;
+        *out = *blank_;
+        return true;
+    }
+    // the GPU has written here: this processor cannot say what a draw to come will read
+    void setGpuWritten() const { gpuWritten_.store(true, std::memory_order_relaxed); }
+    bool gpuWritten() const { return gpuWritten_.load(std::memory_order_relaxed); }
+    // this processor was given the address of a texture's rows, and may write there untold
+    void setHanded() const { handed_.store(true, std::memory_order_relaxed); }
+    bool handed() const { return handed_.load(std::memory_order_relaxed); }
+    void setBlank(const Blank& b) const {
+        if (!gpuOnly()) return;
+        std::lock_guard<std::mutex> g(blankLock_);
+        settleWriters(b.by);
+        if (!writers_.empty()) return;
+        blank_ = std::make_unique<Blank>(b);
+        hasBlank_.store(true, std::memory_order_release);
+    }
+    // a write recorded by the command buffer of fate BY (none: by a processor)
+    void wrote(const Fate& by) const {
+        bo_->changed();
+        if (!gpuOnly()) return;
+        std::lock_guard<std::mutex> g(blankLock_);
+        blank_.reset();
+        hasBlank_.store(false, std::memory_order_release);
+        settleWriters(nullptr);
+        if (by != nullptr && std::find(writers_.begin(), writers_.end(), by) == writers_.end()) writers_.push_back(by);
+    }
 
 private:
+    // the writers handed over or gone are no longer waited for, nor is BUT
+    void settleWriters(const Fate& but) const {
+        writers_.erase(std::remove_if(writers_.begin(), writers_.end(), [&](const Fate& f) { return f == but || f->load() != 0; }), writers_.end());
+    }
+    mutable std::mutex blankLock_;
+    mutable std::atomic<bool> hasBlank_{false};
+    mutable std::unique_ptr<Blank> blank_;
+    mutable std::vector<Fate> writers_;
     std::unique_ptr<Bo> bo_;
     uint64_t length_;
     std::atomic<bool> gpuOnly_{false};
-    mutable std::atomic<bool> discarded_{false};
+    mutable std::atomic<bool> discarded_{false}, gpuWritten_{false}, handed_{false};
 };
 
+extern std::atomic<uint64_t> gCropErrors;   // command buffers that ended in error (Buffer::Blank::errors)
 std::shared_ptr<Buffer> newBuffer(Gpu& gpu, uint64_t length, std::string* why);
 // the live Buffer whose memory holds GPU address ADDRESS, and *OFFSET its offset in it; nullptr when none does. An
 // argument buffer names a buffer member by the address it was encoded with (setBuffer:offset:atIndex:, or the
@@ -212,6 +267,55 @@ public:
     // GMEM or sysmem for each pass by CommandQueue::preferGmem (each pass stamped for it) rather than GMEM whenever a
     // pass can have it: what the plug-in asks; off by default, so that a test gets the mode it asks for
     void setGmemTuned(bool on) { tuning_ = on; }
+    // The passes ended so far handed to the GPU while the rest is still recorded (after danstronics' ios27-s9plus-exynos,
+    // its "eager" command buffer): a frame of the window server is some 18 passes, its heavy full-screen ones first, and
+    // the GPU stood idle until -commit. Only while no other such buffer of the queue is open (what is committed first runs
+    // first), at a pass's end, and never more than kMaxParts times a buffer. Off by default. Before anything is recorded; off again
+    // later: no further part (an event the rest waits for)
+    void setEarly(bool on);
+    // The next draw's primitives cover its whole target (the caller's word for it: it knows the vertices). If the draw also
+    // replaces what is there -- no blending, every channel, nothing discarded, no fetch, depth or stencil --, the draws
+    // before it in its pass are never seen: their draw packets are blanked (hideBefore), their state left as it is.
+    // CoreAnimation fills a layer's background once a layer, four full screens of black under an opaque wallpaper.
+    void setCovers(bool on) { covers_ = on; }
+    uint32_t hiddenDraws() const { return hidden_; }
+    // Whether the rows of a cleared target known to hold its clear value already (Buffer::Blank) are left as they are: a
+    // pass that clears colour attachment 0 and nothing else clears and tiles only the rows its draws may touch and those
+    // not known blank, and generateMipmaps halves only those. The memory ends the same, byte for byte.
+    void setCrop(bool on) { crop_ = on; }
+    /*
+     * The passes that begin as the same pass of the frame before did -- the same draws of the same things, to the byte --
+     * begin with the picture those draws left, kept, and draw only what comes after (render::GmemKeep). Each draw of such a
+     * pass is written down as it is recorded (signDraw): its program, its fixed state, the vertices, indices and constants it
+     * reads, and for each texture which memory it is and how often that may have changed. As the pass closes the whole of it
+     * is compared: with what the kept picture was drawn with, and with the frame before, for a new one. A draw of which not
+     * everything is known ends what can be kept.
+     */
+    static constexpr uint64_t kKeepPixels = 700000;   // (the passes followed: of this many pixels or more)
+    void setKeep(bool on, uint64_t pixels = kKeepPixels) { keep_ = on, keepPixels_ = pixels; }
+    struct KeepCounts { uint32_t made = 0, used = 0, whole = 0, tiles = 0, draws = 0, why = 0; };
+    const KeepCounts& keepCounts() const { return keepCounts_; }
+    // the next draw touches no row of its target from ROWS on (its corners, which the caller has read and this has not): what
+    // is below them is not taken for drawn on
+    void setReach(uint32_t rows) { reach_ = rows; }
+    uint64_t croppedRows() const { return croppedRows_; }
+    // Whether a tile steps over the stops before fetching draws that it has no need of (render::GmemStops), by where each
+    // draw may touch the target: its viewport and scissor, and the pixels the caller says the next draw stays within
+    // (inclusive; its corners, which the caller has read)
+    void setFence(bool on) { fencing_ = on; }
+    void setBox(int32_t x0, int32_t y0, int32_t x1, int32_t y1) { box_[0] = x0, box_[1] = y0, box_[2] = x1, box_[3] = y1, boxed_ = true; }
+    struct FenceCounts { uint32_t made = 0, left = 0, unknown = 0; };   // stops made, stepped over; passes not followed
+    const FenceCounts& fenceCounts() const { return fenceCounts_; }
+    uint32_t earlyParts() const { return uint32_t(parts_.size()); }
+    uint32_t earlyPartsHanded() const { return handed_; }   // (the same, and after completion)
+    static constexpr size_t kMaxParts = 4;
+#ifdef HAKIOS_METAL_EARLY_ALWAYS   // (the test build that runs every test so: a part a pass)
+    static constexpr uint32_t kEarlyPasses = 1;
+    static constexpr uint64_t kEarlyPixels = 0;
+#else
+    static constexpr uint32_t kEarlyPasses = 4;          // this many ended passes, ...
+    static constexpr uint64_t kEarlyPixels = 600000;     // ... or this many pixels of targets, make a part
+#endif
     // GMEM for a pass of at least DRAWS draws, sysmem for one of fewer; 0: not by the draws. The draws are counted as
     // they come, so the pass is recorded both ways until it closes. SpringBoard's passes of 63 to 161 draws took 13 to
     // 22 ms in GMEM against 17 to 31 in sysmem, its passes of 45 to 49 draws 8 to 10 against 6 to 8, its light ones 5
@@ -281,9 +385,12 @@ private:
                      const uint32_t* immediates, const compute::Options& options);
     // the end of it, however it ends: the status, the handlers (which see that status), and only then the waiters
     void finish(Status s, bool recycle = true);
-    void use(const Buffer& b, bool write) {
+    // (REAL false: named for writing because its table can be written through, by a program that does not write there)
+    void use(const Buffer& b, bool write, bool real = true) {
         uses_.push_back(BoUse{&b.bo(), write});
+        if (write && real) b.setGpuWritten();
         if (write && b.discarded()) b.setDiscarded(false);   // (written: its contents defined again)
+        if (write) b.wrote(fate_);
     }
 public:
     // What each register written in a pass holds, for appendDeduped: a draw writes some 500 of them and almost all
@@ -405,9 +512,62 @@ private:
         std::vector<StaticGroup> statics;
         uint64_t staticSet = 0;
         bool nonStatic = false;     // a draw of the pass went into the groups by register: no static group after it (render.cpp)
+        // (setCovers) the pass's draws so far, where each one's draw packet is in BODIES (gmem) or in SYS_STREAM (dual) or the
+        // command buffer's stream, ~0 for not there, and what it writes; HIDEABLE false once one had another effect
+        struct Hideable { size_t body, sys; uint32_t written; };
+        std::vector<Hideable> hideable;
+        bool allHideable = true;
+        // (setCrop) CROP: a pass whose target's blank rows are followed: those from BLANK.rows on held the clear value as it
+        // opened, and its draws reached no row from DIRTY on
+        bool crop = false;
+        Buffer::Blank blank;
+        uint32_t dirty = 0;
+        // (setKeep) KEEPING: the pass is one whose beginning may be kept, KEEP_CONFIG what it is; SIG what its draws so far
+        // are, each one's part up to SIG_END, its packet and the end of its words in BODIES, and how much of the target it
+        // may touch; SIGNING until a draw that is not fully known. LAST_HIDE: how many draws there were when one last hid
+        // those before it. READERS: the draws that read an attachment past the first
+        bool keeping = false, signing = false;
+        std::vector<uint8_t> keepConfig, sig;
+        struct Signed { size_t sigEnd, packet, wordsEnd; float cover; };
+        std::vector<Signed> signs;
+        uint32_t lastHide = 0;
+        struct Reader { uint32_t draw; render::GmemKeep::Area area; };
+        std::vector<Reader> readers;
+        bool fencing = false;       // (setFence) STOPS has every draw so far
+        render::GmemStops stops;
         bool lastFetched = false;   // the last draw read its attachments (render::encodeInPass's AFTER_FETCH for the next)
     };
     void closePass();
+    void handOver();                                // the ended passes to the GPU, when it is time (setEarly)
+    bool settleParts();                             // waits for the parts of a buffer that will not run whole; false: still running
+    void uniqueUses();
+    bool early_ = false, earlyStopped_ = false;     // counted in the queue's earlyOpen_; no further part
+    bool covers_ = false;                           // (setCovers) the next draw's
+    uint32_t hidden_ = 0;
+    bool keep_ = false;                             // (setKeep)
+    uint64_t keepPixels_ = kKeepPixels;
+    KeepCounts keepCounts_;
+    bool keepOpens(const RenderPass& pass, const render::GmemPlan& plan, std::vector<uint8_t>* config) const;
+    bool signDraw(const Program& program, const RenderPass& pass, const Draw& d, const Bindings& vsb, const Bindings& fsb, bool covers,
+                  std::vector<uint8_t>* sig);
+    bool keepBackground(pm4::Stream& tiles, const render::GmemPlan& plan, const render::Options& options, uint64_t bodyAt,
+                        const std::vector<std::pair<uint64_t, uint32_t>>& bodies, render::GmemKeep* keep, std::vector<std::pair<uint64_t, uint32_t>>* after);
+    bool crop_ = false;                             // (setCrop)
+    uint32_t reach_ = ~0u;                          // (setReach) the next draw's
+    bool fencing_ = false, boxed_ = false;            // (setFence, setBox)
+    int32_t box_[4] = {};
+    FenceCounts fenceCounts_;
+    uint64_t croppedRows_ = 0;                      // rows of targets and levels left as they were
+    Buffer::Fate fate_ = std::make_shared<std::atomic<int>>(0);
+    bool knownBlank(const Texture& t, Buffer::Blank* b) const;
+    Buffer::Blank blankOf(const Texture& t) const;
+    bool cropOpens(const RenderPass& pass, Buffer::Blank* b) const;
+    void hideBefore(const Program& program, const RenderPass& pass, const Draw& d, const Bindings& vsb, const Bindings& fsb, bool covers, size_t bodyAt,
+                    size_t sysAt);
+    uint32_t partPasses_ = 0;                       // passes closed since the last part, and their targets' pixels
+    uint64_t partPixels_ = 0;
+    uint32_t partFence_ = 0, handed_ = 0;
+    std::vector<std::unique_ptr<Bo>> parts_;        // the parts' command streams, the GPU's until this completes
     // a draw's words onto a pass in tiles with its state in draw-state groups (render.cpp; OpenPass::DrawGroup)
     // (a draw's static state for appendGrouped: the place of its group in the pass's statics, or -1 and its words to make
     // one of, with its key and the key's hash)
@@ -541,6 +701,8 @@ public:
     // read by checkVsc once a buffer with a binned pass has completed)
     bool binningOk() const { return !vscOverflowed_.load(); }
     void checkVsc();
+    struct EarlyStats { uint64_t parts = 0, buffers = 0, blocked = 0, crossed = 0, dropped = 0; int64_t ns = 0; };
+    EarlyStats earlyStats() { std::lock_guard<std::mutex> g(lock_); return early_; }
     bool preferGmem(uint64_t key);
     void tuned(uint64_t key, bool gmem, double us);
     // What the GPU's times of a pass's like say beyond its draws (setGmemMinDraws' bar): +1 GMEM -- its like measured
@@ -587,6 +749,24 @@ private:
     std::unordered_multimap<const uint32_t*, Resident> resident_;   // (under lock_) programBuffer's
     uint64_t residentBytes_ = 0;
     std::atomic<bool> vscOverflowed_{false};
+    // (under keptLock_) CommandBuffer::setKeep's, one for each pass of a frame whose beginning is followed: what the frame
+    // before began with (LAST), and the picture kept (COPY), of DRAWS draws, SIG what they are, BY the command buffer that
+    // made it. USERS are the command buffers that begin with it. RUN: how many frames in a row began as the one before did;
+    // a new picture is made after NEED of them, more each time one was of no use
+    struct Kept {
+        uint64_t kind = 0;
+        uint32_t ordinal = 0;
+        std::vector<uint8_t> config, last, sig;
+        std::vector<size_t> lastEnds, ends;
+        std::shared_ptr<Texture> copy;
+        Buffer::Fate by;
+        std::vector<Buffer::Fate> users;
+        uint64_t faults = 0, errors = 0, seen = 0, usedAt = 0;
+        uint32_t run = 0, need = 1, uses = 0;
+    };
+    std::mutex keptLock_;
+    std::vector<Kept> kept_;
+    uint64_t keptTick_ = 0;
     std::vector<std::shared_ptr<Buffer>> private_[2];   // (under lock_) privateMemory's, by layout, the last the current one
     uint32_t privatePerFiber_[2] = {0, 0};
     uint32_t id_;
@@ -606,6 +786,9 @@ private:
     // reading their memory, so they are held here for the queue's life -- never freed, never returned to a pool
     std::vector<std::shared_ptr<CommandBuffer>> quarantined_;
     std::vector<std::unique_ptr<Bo>> idle_;
+    EarlyStats early_;         // (under lock_)
+    uint32_t earlyBegun_ = 0;  // (under lock_) ...of them, those with a part on the GPU: 0 or 1
+    uint32_t earlyOpen_ = 0;   // (under lock_) buffers with setEarly not yet submitted whole nor dropped
     // (under lock_) command buffers' streams' memory, given back at submit for the next command buffer (pm4::Stream::release)
     std::vector<std::vector<uint32_t>> spareStreams_;
     bool quit_ = false;

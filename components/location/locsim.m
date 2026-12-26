@@ -19,7 +19,7 @@
  * kern.hakios.gnss_fix -- "<latitude> <longitude> <uncertainty> <altitude>" as raw IEEE bits in hex (double, double, float,
  * float), then the fix's UTC in ms and the kernel's seconds since boot -- and counts them in kern.hakios.gnss_fixes. Every
  * 2 s: a new fix (the count went up) is sent as it is (its uncertainty and altitude, its time). Until the first one, and
- * while none comes (indoors), the last position -- the fixed one, or the GPS's last -- is sent again every 5 minutes with a
+ * while none comes (indoors), the last position -- the fixed one, or the GPS's last -- is sent again every minute with a
  * fresh time stamp. No coordinates are ever printed (the console goes to the PC's logs).
  *
  *   locsim gps                     the GPS's fixes only, nothing before the first (the launchd job, as 16.5 since 2026-11-18)
@@ -56,6 +56,12 @@ send(NSDate *when)
 
 	[manager stopLocationSimulation];
 	[manager clearSimulatedLocations];
+	/* (2026-12-20) each position is given out once. locationd otherwise gives the last one out again every second, for as long
+	 * as the phone is on, and everything that follows the position wakes up with it. Clearing the list puts this back to
+	 * "repeat", so it is set each time. (Found by iDroid, github.com/tiann/iDroid.) */
+	if ([manager respondsToSelector:@selector(setLocationRepeatBehavior:)]) {
+		manager.locationRepeatBehavior = 2;
+	}
 	[manager appendSimulatedLocation:here];
 	[manager flush];
 	[manager startLocationSimulation];
@@ -138,9 +144,6 @@ main(int argc, char **argv)
 			fprintf(stderr, "usage: locsim gps | locsim LATITUDE LONGITUDE | locsim stop\n");
 			return 2;
 		}
-		if ([manager respondsToSelector:@selector(setLocationRepeatBehavior:)]) {
-			manager.locationRepeatBehavior = 1;     /* the one point, over and over */
-		}
 		static NSDate *last_send;
 		if (gps_only) {
 			[manager stopLocationSimulation];
@@ -164,7 +167,7 @@ main(int argc, char **argv)
 			if (new_fix(&when)) {
 				send(when);
 				last_send = [NSDate date];
-			} else if (last_send != nil && -[last_send timeIntervalSinceNow] >= 300) {
+			} else if (last_send != nil && -[last_send timeIntervalSinceNow] >= 60) {
 				send([NSDate date]);    /* (the last position again, a fresh time stamp) */
 				last_send = [NSDate date];
 			}

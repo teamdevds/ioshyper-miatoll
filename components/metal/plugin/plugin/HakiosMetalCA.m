@@ -3211,6 +3211,10 @@ hm_prof_on(void)
 	return on;
 }
 
+static int hm_keep_mode(void);
+static BOOL hm_keep_on(double at);
+static void hm_surface_written(uint32_t surface);
+
 /* whether this process is the window server, the client the CoreAnimation-only parts of this plug-in were made for */
 static bool
 hm_window_server(void)
@@ -4326,6 +4330,7 @@ hm_shared_cache_parent(const char *dir)
 		[self release];
 		return nil;
 	}
+	if (hm_keep_mode() != 0 && !hm_window_server()) hakios_metal_set_surface_written(hm_surface_written);
 	/* Without this the device inherits _MTLDevice's own name, "Apple GPU": true of the code, false of the hardware.
 	 * The chip id is asked of the kernel (hakios-metal reads it off the GPU's parameters), not written down. */
 	_name = [[NSString alloc] initWithFormat:@"Adreno (hakios-metal, chip %#llx)", (unsigned long long)hakios_metal_gpu_id(_gpu)];
@@ -7920,6 +7925,228 @@ hm_depth_limit(void)
 static pthread_mutex_t hm_depth_lock = PTHREAD_MUTEX_INITIALIZER;
 static id hm_depth_ring[9];
 static unsigned hm_depth_at;
+/* boot-arg metal_early=1: the window server's ended passes go to the GPU while the frame is still encoded (command.hpp:
+ * CommandBuffer::setEarly). Off without it. metal_early=2: on and off by turns, half a second each (the odd ones of the clock on), to
+ * compare the two in one run under the same hand ("tl: M"'s made says which). */
+static int
+hm_early_mode(void)
+{
+	static int mode = -1;
+
+	if (mode < 0) mode = !hm_window_server() ? 0 : hm_boot_arg_set("metal_early=1") ? 1 : hm_boot_arg_set("metal_early=2") ? 2 : 0;
+	return mode;
+}
+
+static BOOL
+hm_early_on(void)
+{
+	return hm_early_mode() != 0;
+}
+
+static BOOL
+hm_early_phase(double at)
+{
+	return hm_early_mode() != 2 || ((uint64_t)(at * 2) & 1) != 0;
+}
+
+static void
+hm_early_say(hakios_metal_queue *q)
+{
+	static double last;
+	static uint64_t before;
+	uint64_t s[6];
+	const double now = hm_now();
+
+	if (now - last < 10) return;
+	last = now;
+	hakios_metal_queue_early_stats(q, s);
+	if (s[1] == before) return;
+	before = s[1];
+	hm_print("early: %llu frames begun before their commit in %llu parts, %.0f us a part; %llu held for another open one, %llu "
+		 "committed past one, %llu dropped\n", (unsigned long long)s[0], (unsigned long long)s[1], s[1] ? s[5] / 1000.0 / s[1] : 0.0,
+		 (unsigned long long)s[2], (unsigned long long)s[3], (unsigned long long)s[4]);
+}
+
+/*
+ * boot-arg metal_hidden=1: the draws a full-screen solid one covers are not drawn (command.hpp: CommandBuffer::setCovers), in
+ * the window server; metal_hidden=2: on and off by turns, half a second each, as metal_early=2. Off without it.
+ *
+ * Here, what the core cannot know: whether the draw's two triangles cover the target. CoreAnimation's own plain vertex
+ * functions alone (VfxXh, VfxU10Xh: the position times the float4x4 at buffer 2), a quad of four corners, each at a corner
+ * of clip space to a quarter of a pixel. Anything else is not said to cover.
+ */
+static BOOL
+hm_hidden_on(double at)
+{
+	static int mode = -1;
+
+	if (mode < 0) mode = !hm_window_server() ? 0 : hm_boot_arg_set("metal_hidden=1") ? 1 : hm_boot_arg_set("metal_hidden=2") ? 2 : 0;
+	return mode == 1 || (mode == 2 && ((uint64_t)(at * 2) & 1) != 0);
+}
+
+static BOOL
+hm_quad_covers(hakios_metal_program *program, const struct hakios_metal_render_pass *pass, unsigned primitive, unsigned count, unsigned instances,
+	       hakios_metal_buffer *indexBuffer, unsigned indexType, uint64_t indexOffset, long baseVertex, hakios_metal_buffer *const *vs, const uint64_t *offsets,
+	       unsigned n)
+{
+	const char *name = hakios_metal_program_name(program);
+
+	if (primitive != 3 || count != 6 || instances != 1 || indexBuffer == NULL || indexType != 0 || baseVertex < 0 || n < 3 || vs[1] == NULL || vs[2] == NULL ||
+	    pass->color0 == NULL || name == NULL || (strncmp(name, "VfxXh+", 6) != 0 && strncmp(name, "VfxU10Xh+", 9) != 0) ||
+	    !hakios_metal_program_flat_quads(program)) {
+		return NO;
+	}
+	const uint8_t *ib = (const uint8_t *)hakios_metal_buffer_contents(indexBuffer), *vb = (const uint8_t *)hakios_metal_buffer_contents(vs[1]),
+		      *mb = (const uint8_t *)hakios_metal_buffer_contents(vs[2]);
+	uint16_t index[6];
+	float m[16];
+	if (ib == NULL || vb == NULL || mb == NULL || indexOffset + sizeof(index) > hakios_metal_buffer_length(indexBuffer) ||
+	    offsets[2] + sizeof(m) > hakios_metal_buffer_length(vs[2])) {
+		return NO;
+	}
+	memcpy(index, ib + indexOffset, sizeof(index));
+	memcpy(m, mb + offsets[2], sizeof(m));
+	const float ex = 0.5f / hakios_metal_texture_width(pass->color0), ey = 0.5f / hakios_metal_texture_height(pass->color0);   /* a quarter pixel */
+	unsigned corners[2] = {0, 0};
+	for (unsigned i = 0; i < 6; i++) {
+		const uint64_t at = offsets[1] + 48 * ((uint64_t)index[i] + (uint64_t)baseVertex);
+		float p[4], c[4];
+		if (at + sizeof(p) > hakios_metal_buffer_length(vs[1])) return NO;
+		memcpy(p, vb + at, sizeof(p));
+		for (unsigned r = 0; r < 4; r++) c[r] = m[r] * p[0] + m[4 + r] * p[1] + m[8 + r] * p[2] + m[12 + r] * p[3];
+		if (c[3] != 1.0f || !(c[2] >= 0 && c[2] <= 1) || !(fabsf(fabsf(c[0]) - 1) <= ex) || !(fabsf(fabsf(c[1]) - 1) <= ey)) return NO;
+		corners[i / 3] |= 1u << ((c[0] > 0 ? 1 : 0) | (c[1] > 0 ? 2 : 0));
+	}
+	/* each triangle three of the four corners, the two they leave out opposite ones: they share a diagonal */
+	const unsigned left0 = 15u ^ corners[0], left1 = 15u ^ corners[1];
+	return (left0 == 1 && left1 == 8) || (left0 == 8 && left1 == 1) || (left0 == 2 && left1 == 4) || (left0 == 4 && left1 == 2);
+}
+
+/*
+ * boot-arg metal_crop=1: the rows of a cleared layer that are blank already are not cleared, tiled or halved again
+ * (command.hpp: CommandBuffer::setCrop), in the window server; metal_crop=2: on and off by turns, half a second each. Off
+ * without it. An application's card as it closes covers 46 % of its 832 x 1792 layer, which was cleared and stored whole,
+ * copied whole, and the copy halved down whole, every frame.
+ */
+static BOOL
+hm_crop_on(double at)
+{
+	static int mode = -1;
+
+	if (mode < 0) mode = !hm_window_server() ? 0 : hm_boot_arg_set("metal_crop=1") ? 1 : hm_boot_arg_set("metal_crop=2") ? 2 : 0;
+	return mode == 1 || (mode == 2 && ((uint64_t)(at * 2) & 1) != 0);
+}
+
+/*
+ * boot-arg metal_fence=1: a tile makes only the stops before a fetching draw that it needs (command.hpp:
+ * CommandBuffer::setFence), in the window server; metal_fence=2: on and off by turns, half a second each. Off without it.
+ * Every glass edge and label shadow stopped the GPU once in each of the screen's 56 tiles, though it lies in a few of them:
+ * of home's 1176 stops a frame some 200 are needed (26.12).
+ */
+static BOOL
+hm_fence_on(double at)
+{
+	static int mode = -1;
+
+	if (mode < 0) mode = !hm_window_server() ? 0 : hm_boot_arg_set("metal_fence=1") ? 1 : hm_boot_arg_set("metal_fence=2") ? 2 : 0;
+	return mode == 1 || (mode == 2 && ((uint64_t)(at * 2) & 1) != 0);
+}
+
+/*
+ * The rows of its target a draw of CoreAnimation's can touch, from the top: 0 to N - 1 (CommandBuffer::setReach); ~0 when that
+ * is not known. Its plain vertex functions alone (VfxXh, VfxU10Xh: the position times the float4x4 at buffer 2, read as
+ * the phone compiles them, 26.12), every corner the draw names, none behind another plane (w 1); a triangle reaches no lower
+ * than its lowest corner, and a row is added for the edge. The scissor alone said the whole target of the copy of a closing
+ * application's card, whose corners end with the card. BOX: the pixels it stays within, x0 y0 x1 y1 inclusive, one more on
+ * each side for the edge; *KNOWN whether it was found.
+ */
+#define HM_REACH_CORNERS 96
+
+static unsigned
+hm_draw_reach(hakios_metal_program *program, const struct hakios_metal_render_pass *pass, unsigned primitive, unsigned count, unsigned instances,
+	      hakios_metal_buffer *indexBuffer, unsigned indexType, uint64_t indexOffset, long baseVertex, hakios_metal_buffer *const *vs, const uint64_t *offsets,
+	      unsigned n, int box[4], BOOL *known)
+{
+	const char *name = hakios_metal_program_name(program);
+
+	if (primitive != 3 || count == 0 || count > HM_REACH_CORNERS || instances != 1 || indexBuffer == NULL || indexType != 0 || baseVertex < 0 || n < 3 ||
+	    vs[1] == NULL || vs[2] == NULL || pass->color0 == NULL || name == NULL ||
+	    (strncmp(name, "VfxXh+", 6) != 0 && strncmp(name, "VfxU10Xh+", 9) != 0) || !hakios_metal_program_corners_first(program)) {
+		return ~0u;
+	}
+	const uint8_t *ib = (const uint8_t *)hakios_metal_buffer_contents(indexBuffer), *vb = (const uint8_t *)hakios_metal_buffer_contents(vs[1]),
+		      *mb = (const uint8_t *)hakios_metal_buffer_contents(vs[2]);
+	uint16_t index[HM_REACH_CORNERS];
+	float m[16], lowest = -INFINITY;
+	if (ib == NULL || vb == NULL || mb == NULL || indexOffset + 2 * (uint64_t)count > hakios_metal_buffer_length(indexBuffer) ||
+	    offsets[2] + sizeof(m) > hakios_metal_buffer_length(vs[2])) {
+		return ~0u;
+	}
+	memcpy(index, ib + indexOffset, 2 * count);
+	memcpy(m, mb + offsets[2], sizeof(m));
+	const float H = hakios_metal_texture_height(pass->color0), W = hakios_metal_texture_width(pass->color0);
+	float least[2] = {65536, 65536}, most[2] = {-65536, -65536};
+	for (unsigned i = 0; i < count; i++) {
+		const uint64_t at = offsets[1] + 48 * ((uint64_t)index[i] + (uint64_t)baseVertex);
+		float p[4];
+		if (at + sizeof(p) > hakios_metal_buffer_length(vs[1])) return ~0u;
+		memcpy(p, vb + at, sizeof(p));
+		const float y = m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13] * p[3], w = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15] * p[3];
+		const float x = m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12] * p[3];
+		const float row = (1 - y) / 2 * H, column = (1 + x) / 2 * W;
+		if (w != 1.0f || !(row > -65536.0f && row < 65536.0f) || !(column > -65536.0f && column < 65536.0f)) return ~0u;
+		least[0] = fminf(least[0], column), least[1] = fminf(least[1], row);
+		most[0] = fmaxf(most[0], column), most[1] = fmaxf(most[1], row);
+		lowest = fmaxf(lowest, row);
+	}
+	box[0] = (int)floorf(least[0]) - 1, box[1] = (int)floorf(least[1]) - 1, box[2] = (int)ceilf(most[0]) + 1, box[3] = (int)ceilf(most[1]) + 1;
+	*known = YES;
+	return lowest <= 0 ? 1 : lowest + 2 >= H ? ~0u : (unsigned)ceilf(lowest) + 1;
+}
+
+/*
+ * boot-arg metal_keep=1: a full-screen pass that begins as it did the frame before begins with the picture kept from then
+ * (command.hpp: CommandBuffer::setKeep), in the window server; metal_keep=2: on and off by turns, half a second each. Off
+ * without it. Home's wallpaper, its three colour adjustments and what they are laid over it with were drawn anew every frame
+ * of an animation, 4 to 5 ms of the GPU's, the same to the pixel in nine of ten (26.12).
+ *
+ * The wallpaper is an IOSurface another program draws. Its seed tells of that program's own writes, but not of its GPU's:
+ * with metal_keep every other program says so itself, once the kernel has the command buffer (hm_surface_written).
+ */
+static int
+hm_keep_mode(void)
+{
+	static int mode = -1;
+
+	if (mode < 0) mode = hm_boot_arg_set("metal_keep=1") ? 1 : hm_boot_arg_set("metal_keep=2") ? 2 : 0;
+	return mode;
+}
+
+static BOOL
+hm_keep_on(double at)
+{
+	return hm_window_server() && (hm_keep_mode() == 1 || (hm_keep_mode() == 2 && ((uint64_t)(at * 2) & 1) != 0));
+}
+
+static void
+hm_surface_written(uint32_t surface)
+{
+	IOSurfaceRef s = IOSurfaceLookup(surface);
+
+	if (s == NULL) return;
+	if (IOSurfaceLock(s, kIOSurfaceLockAvoidSync, NULL) == kIOReturnSuccess) IOSurfaceUnlock(s, kIOSurfaceLockAvoidSync, NULL);
+	CFRelease(s);
+}
+
+/* the contents of a texture's surface as its users know them (IOSurfaceGetSeed, plus one: 0 is not known) */
+static void
+hm_mark_surface(id texture, hakios_metal_texture *t)
+{
+	IOSurfaceRef s = texture != nil && t != NULL ? [texture iosurface] : NULL;
+
+	if (s != NULL) hakios_metal_texture_set_mark(t, (unsigned long long)IOSurfaceGetSeed(s) + 1);
+}
+
 static unsigned hm_depth_waits;
 static double hm_depth_waited;
 
@@ -8085,10 +8312,17 @@ HM_REFUSES_OUT_LOUD
 		 * one part of the static state kept out of it (hakios-metal-statics-exclude: with every part out it draws, with
 		 * any part in it does not). /private/var/tmp/hakios-metal-statics turns them on again, to go on looking.
 		 */
+		hakios_metal_cb_set_crop(_cb, hm_crop_on(_createdAt));
+		hakios_metal_cb_set_fence(_cb, hm_fence_on(_createdAt));
+		hakios_metal_cb_set_keep(_cb, hm_keep_on(_createdAt));
 		hakios_metal_cb_set_gmem_off(_cb, hm_gmem_off() | (hm_statics_on() ? 0u : 1u << 26) | (hm_canary_on() ? 1u << 27 : 0u));
 		hakios_metal_cb_set_statics_exclude(_cb, hm_statics_exclude());
 		hakios_metal_cb_set_gmem_tuned(_cb, (hm_gmem_off() & 8) == 0);   /* metal_gmem_off's 8: GMEM wherever a pass can have it */
 		hakios_metal_cb_set_profile_draws(_cb, hm_fps_draws());
+		if (hm_early_on()) {
+			hakios_metal_cb_set_early(_cb, 1);
+			if ([queue hakiosDeferring] || !hm_early_phase(_createdAt)) hakios_metal_cb_set_early(_cb, 0);   /* (behind a held one: whole, at its turn) */
+		}
 	}
 	_owesSlot = YES;
 	return self;
@@ -8862,6 +9096,8 @@ hm_fps_on(void)
 }
 
 /* one buffer done (GPU seconds, commit-to-completion seconds, what it held) or one frame presented (present set) */
+static void hm_passes_times(hakios_metal_cb *cb, double made);
+
 static void
 hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 {
@@ -9663,6 +9899,7 @@ hm_completed(hakios_metal_cb *cb, void *context)
 {
 	HakiosMetalCommandBuffer *self = (HakiosMetalCommandBuffer *)context;
 
+	hm_passes_times(cb, [self hakiosCreatedAt]);
 	hm_timeline([self hakiosCreatedAt], [self GPUStartTime], hm_now(), (double)hakios_metal_cb_gpu_nanoseconds(cb) / 1e9);
 	{
 		/* (hakios) boot-arg touch_lat=1: "tl: M made US committed US done US gpu US" of every command buffer, in
@@ -9676,8 +9913,9 @@ hm_completed(hakios_metal_cb *cb, void *context)
 			lines = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "touch_lat=1") != NULL;
 		}
 		if (lines) {
-			fprintf(stderr, "tl: M made %.0f committed %.0f done %.0f gpu %.0f\n", [self hakiosCreatedAt] * 1e6,
-				[self GPUStartTime] * 1e6, hm_now() * 1e6, (double)hakios_metal_cb_gpu_nanoseconds(cb) / 1e3);
+			fprintf(stderr, "tl: M made %.0f committed %.0f done %.0f gpu %.0f parts %u ws %d hid %u crop %llu\n", [self hakiosCreatedAt] * 1e6,
+				[self GPUStartTime] * 1e6, hm_now() * 1e6, (double)hakios_metal_cb_gpu_nanoseconds(cb) / 1e3,
+				hakios_metal_cb_early_parts(cb), (int)hm_window_server(), hakios_metal_cb_hidden_draws(cb), hakios_metal_cb_cropped_rows(cb));
 		}
 	}
 	hm_fps_note(NO, (double)hakios_metal_cb_gpu_nanoseconds(cb) / 1e9, hm_now() - [self GPUStartTime], cb);
@@ -9740,6 +9978,7 @@ hm_completed(hakios_metal_cb *cb, void *context)
 		met = met && [[w objectAtIndex:0] hakiosReached:[[w objectAtIndex:1] unsignedLongLongValue]];
 	}
 	hm_fps_encoded(_committedAt - _createdAt, !met || [_queue hakiosDeferring]);
+	if (hm_early_on()) hm_early_say([_queue hakiosQueue]);
 	if (!met || [_queue hakiosDeferring]) {
 		/* held: committed to the GPU from the queue's own serial queue once every value it waits for has come */
 		NSArray *waits = [_waits copy];
@@ -10151,6 +10390,7 @@ hm_note_handler(const char *kind, id handler)
 		hakios_metal_cb_refuse(_cb, "a wait for an event that is not this device's");
 		return;
 	}
+	if (_cb != NULL && hm_early_on()) hakios_metal_cb_set_early(_cb, 0);   /* what follows is held for the event: at the commit, whole */
 	if (_waits == nil) _waits = [[NSMutableArray alloc] init];
 	[_waits addObject:@[ event, @(value) ]];
 }
@@ -12324,6 +12564,132 @@ hm_luma_boost_left_out(const char *program)
 	return !keep;
 }
 
+/*
+ * boot-arg metal_passes=1 (a diagnostic, the window server's): what every pass of a frame draws, into
+ * /private/var/tmp/hakios-passes.txt (12 MB at most) while /private/var/tmp/hakios-passes-on is there. Of each command
+ * buffer: "F made-us"; of each pass "P target-surface-or-address WxH format load store", and of its first 16 draws "d
+ * program vertices instances scissor hash-of-its-buffers [texture WxH format]...". The hash is of the first 192 bytes at each binding:
+ * the same in the next frame, and with the same textures, the draw is the same.
+ */
+static FILE *hm_passes_file;
+static pthread_mutex_t hm_passes_lock = PTHREAD_MUTEX_INITIALIZER;
+static void
+hm_passes_draw(hakios_metal_program *prog, const void *cbKey, double made, const void *encoder, const struct hakios_metal_render_pass *pass, const char *program, unsigned count,
+	       unsigned instances, hakios_metal_buffer *const *vs, const uint64_t *vsOff, unsigned vsN, hakios_metal_buffer *const *fs,
+	       const uint64_t *fsOff, unsigned fsN, HakiosMetalTexture *const *tex, unsigned texN, const char *where)
+{
+	static int asked = -1;
+	static double looked;
+	static BOOL on;
+	static const void *lastCb, *lastEncoder, *lastTarget;
+	static unsigned draws;
+	const double now = hm_now();
+
+	if (asked < 0) asked = hm_window_server() && hm_boot_arg_set("metal_passes=1");
+	if (!asked) return;
+	pthread_mutex_lock(&hm_passes_lock);
+	if (now - looked > 1) {
+		looked = now;
+		on = access("/private/var/tmp/hakios-passes-on", F_OK) == 0;
+		if (on && hm_passes_file == NULL) {
+			hm_passes_file = fopen("/private/var/tmp/hakios-passes.txt", "w");
+			if (hm_passes_file == NULL) hm_print("passes: no file: %s\n", strerror(errno));
+		}
+		if (hm_passes_file != NULL) fflush(hm_passes_file);
+	}
+	if (!on || hm_passes_file == NULL || ftell(hm_passes_file) > 12 << 20) goto out;
+	if (cbKey != lastCb) fprintf(hm_passes_file, "F %.0f\n", made * 1e6);
+	if (cbKey != lastCb || encoder != lastEncoder || pass->color0 != lastTarget) {
+		draws = 0;
+		fprintf(hm_passes_file, "P %llx %ux%u f%u l%u s%u\n", pass->color0 ? (unsigned long long)hakios_metal_texture_gpu_address(pass->color0) >> 12 : 0ull,
+			pass->color0 ? hakios_metal_texture_width(pass->color0) : 0, pass->color0 ? hakios_metal_texture_height(pass->color0) : 0,
+			pass->color0 ? hakios_metal_texture_format(pass->color0) : 0, pass->load_action, pass->store_action);
+	}
+	lastCb = cbKey, lastEncoder = encoder, lastTarget = pass->color0;
+	if (draws++ >= 16) goto out;
+	{
+		uint32_t h = 2166136261u;
+		for (int stage = 0; stage < 2; stage++) {
+			hakios_metal_buffer *const *b = stage ? fs : vs;
+			const uint64_t *o = stage ? fsOff : vsOff;
+			for (unsigned i = 0; i < (stage ? fsN : vsN); i++) {
+				const uint8_t *p = b[i] != NULL ? (const uint8_t *)hakios_metal_buffer_contents(b[i]) : NULL;
+				const uint64_t n = p != NULL ? hakios_metal_buffer_length(b[i]) : 0;
+				for (uint64_t k = o[i]; p != NULL && k < n && k < o[i] + 192; k++) h = (h ^ p[k]) * 16777619u;
+			}
+		}
+		fprintf(hm_passes_file, "d %.70s v%u i%u %s %08x", program ? program : "?", count, instances, where, h);
+		for (unsigned i = 0; i < texN; i++) {
+			if (tex[i] == nil) continue;
+			hakios_metal_texture *t = [tex[i] hakiosTexture];
+			if (t == NULL) continue;
+			IOSurfaceRef s = [tex[i] iosurface];
+			fprintf(hm_passes_file, " %u:%llx%s:%ux%u:f%u", i, (unsigned long long)hakios_metal_texture_gpu_address(t) >> 12, s ? "S" : "", hakios_metal_texture_width(t),
+				hakios_metal_texture_height(t), hakios_metal_texture_format(t));
+			if (s) fprintf(hm_passes_file, "#%u.%u", IOSurfaceGetID(s), IOSurfaceGetSeed(s));
+		}
+		fputc('\n', hm_passes_file);
+		/* each program once: what it writes and reads; each draw of a big target: its vertices and its small vertex-stage buffers */
+		static const void *known[256];
+		static unsigned knownN;
+		unsigned k = 0;
+		while (k < knownN && known[k] != (const void *)prog) k++;
+		if (k == knownN) {
+			char line[600];
+			if (knownN < 256) known[knownN++] = prog;
+			if (hakios_metal_program_describe(prog, line, sizeof(line)) == 0) fprintf(hm_passes_file, "G %p %s %s\n", (void *)prog, program ? program : "?", line);
+		}
+		if (pass->color0 != NULL && hakios_metal_texture_height(pass->color0) > 1700 && count == 6) {
+			static unsigned dumped;
+			if (dumped < 6000) {
+				dumped++;
+				fprintf(hm_passes_file, "V %p", (void *)prog);
+				for (unsigned i = 0; i < vsN; i++) {
+					const uint8_t *p = vs[i] != NULL ? (const uint8_t *)hakios_metal_buffer_contents(vs[i]) : NULL;
+					const uint64_t n = p != NULL ? hakios_metal_buffer_length(vs[i]) : 0;
+					if (p == NULL) continue;
+					fprintf(hm_passes_file, " %u:", i);
+					for (uint64_t j = vsOff[i]; j < n && j < vsOff[i] + 288; j++) fprintf(hm_passes_file, "%02x", p[j]);
+				}
+				fputc('\n', hm_passes_file);
+			}
+		}
+	}
+out:
+	pthread_mutex_unlock(&hm_passes_lock);
+}
+
+/* ...and each command buffer's passes as the GPU timed them (with a metal_fps= that times them): "T made-us kind WxH draws tiles us ..." */
+static void
+hm_passes_times(hakios_metal_cb *cb, double made)
+{
+	const int n = hm_passes_file != NULL ? hakios_metal_cb_pass_time(cb, 0, NULL, NULL, NULL, NULL, NULL) : -1;
+	char line[2400];
+	size_t at = 0;
+	line[0] = 0;
+	for (int i = 0; i < n && at < sizeof(line) - 80; i++) {
+		unsigned kind, width, height, draws;
+		double us;
+		hakios_metal_cb_pass_time(cb, (unsigned)i, &kind, &width, &height, &draws, &us);
+		at += (size_t)snprintf(line + at, sizeof(line) - at, " %u:%ux%u:d%u:t%d:%.0f", kind, width, height, draws, hakios_metal_cb_pass_tiles(cb, (unsigned)i), us);
+	}
+	pthread_mutex_lock(&hm_passes_lock);
+	if (n > 0 && ftell(hm_passes_file) < 14 << 20) {
+		unsigned k[6];
+
+		hakios_metal_cb_keep_counts(cb, k);
+		fprintf(hm_passes_file, "T %.0f%s\n", made * 1e6, line);
+		if (hm_boot_arg_set("metal_fence=1") || hm_boot_arg_set("metal_fence=2")) {
+			unsigned e[3];
+
+			hakios_metal_cb_fence_counts(cb, e);
+			fprintf(hm_passes_file, "E %.0f on %d stops %u left %u unknown %u\n", made * 1e6, (int)hm_fence_on(made), e[0], e[1], e[2]);
+		}
+		if (hm_keep_mode() != 0) fprintf(hm_passes_file, "K %.0f on %d made %u used %u whole %u of %u left %u why %x\n", made * 1e6, (int)hm_keep_on(made), k[0], k[1], k[2], k[3], k[4], k[5]);
+	}
+	pthread_mutex_unlock(&hm_passes_lock);
+}
+
 /* boot-arg metal_geom=SECONDS (a diagnostic): from SECONDS after the first draw on, 400 draws said with their vertices and
  * instances, and for CoreAnimation's path renderer the pixels each draw covers, read from its vertex buffers: path_blit's
  * rectangles (AxisAlignedRect at buffer 1) and path_rect's (PathRect at buffer 1, its clip-space padding in buffer 5) through the
@@ -12645,10 +13011,21 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 	for (unsigned i = 0; i < _vsHighestSampler; i++) {
 		vsSamp[i] = _vsSamplers[i] != nil ? [_vsSamplers[i] hakiosSampler] : NULL;
 	}
+	if (hm_keep_on([_commandBuffer hakiosCreatedAt])) {
+		for (unsigned i = 0; i < _fsHighestTexture; i++) hm_mark_surface(_fsTextures[i], fsTex[i]);
+		for (unsigned i = 0; i < _vsHighestTexture; i++) hm_mark_surface(_vsTextures[i], vsTex[i]);
+	}
 	hakios_metal_cb_set_vertex_textures(cb, vsTex, _vsHighestTexture, vsSamp, _vsHighestSampler);
 	hakios_metal_program *program = [_pipeline hakiosProgramFor:fs offsets:_fsOffsets count:_fsHighest];
 
 	hm_dump_config(hakios_metal_program_name(program), fs, _fsOffsets, _fsHighest);
+	{
+		char where[80];
+		if (_hasScissor) snprintf(where, sizeof(where), "[%u,%u %ux%u]", (unsigned)_scissor.x, (unsigned)_scissor.y, (unsigned)_scissor.width, (unsigned)_scissor.height);
+		else snprintf(where, sizeof(where), "[all]");
+		hm_passes_draw(program, cb, [_commandBuffer hakiosCreatedAt], self, &_pass, hakios_metal_program_name(program), (unsigned)count, (unsigned)instances, vs, _vsOffsets,
+			       _vsHighest, fs, _fsOffsets, _fsHighest, _fsTextures, _fsHighestTexture, where);
+	}
 	hm_geom(hakios_metal_program_name(program), vs, _vsOffsets, _vsHighest, (unsigned)count, (unsigned)instances, (unsigned)baseInstance, &_pass);
 	if (hm_trace_draw([_pipeline hakiosProgram], hakios_metal_program_name([_pipeline hakiosProgram]), &_pass, fsTex, _fsHighestTexture, (unsigned)primitive, 0)) {
 		return;
@@ -12676,6 +13053,26 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 		hakios_metal_cb_set_indirect(cb, [(HakiosMetalBuffer *)indirectArgs hakiosBuffer], (uint64_t)indirectOffset);
 	}
 	const double coreBegan = hm_fps_on() ? hm_now() : 0;
+	if (indexBuffer != nil && count == 6 && _pass.visibility_mode == 0 && hm_hidden_on([_commandBuffer hakiosCreatedAt])) {
+		const BOOL whole = !_hasViewport || (_viewport.x == 0 && _viewport.y == 0 && _pass.color0 != NULL && _viewport.width == hakios_metal_texture_width(_pass.color0) &&
+						     _viewport.height == hakios_metal_texture_height(_pass.color0) && _viewport.znear == 0 && _viewport.zfar == 1);
+		if (whole && hm_quad_covers(program, &_pass, (unsigned)primitive, (unsigned)count, (unsigned)instances, [(HakiosMetalBuffer *)indexBuffer hakiosBuffer],
+					    (unsigned)indexType, (uint64_t)indexOffset, (long)baseVertex, vs, _vsOffsets, _vsHighest)) {
+			hakios_metal_cb_next_covers(cb);
+		}
+	}
+	if (indexBuffer != nil && count <= HM_REACH_CORNERS && _pass.visibility_mode == 0 &&
+	    (hm_crop_on([_commandBuffer hakiosCreatedAt]) || hm_fence_on([_commandBuffer hakiosCreatedAt]))) {
+		int box[4];
+		BOOL known = NO;
+		const BOOL whole = !_hasViewport || (_viewport.x == 0 && _viewport.y == 0 && _pass.color0 != NULL && _viewport.width == hakios_metal_texture_width(_pass.color0) &&
+						     _viewport.height == hakios_metal_texture_height(_pass.color0) && _viewport.znear == 0 && _viewport.zfar == 1);
+		const unsigned reach = whole ? hm_draw_reach(program, &_pass, (unsigned)primitive, (unsigned)count, (unsigned)instances,
+							     [(HakiosMetalBuffer *)indexBuffer hakiosBuffer], (unsigned)indexType, (uint64_t)indexOffset,
+							     (long)baseVertex, vs, _vsOffsets, _vsHighest, box, &known) : ~0u;
+		if (known && hm_fence_on([_commandBuffer hakiosCreatedAt])) hakios_metal_cb_next_box(cb, box);
+		if (reach != ~0u) hakios_metal_cb_next_reach(cb, reach);
+	}
 	if (indexBuffer != nil) {
 		drawn = hakios_metal_cb_draw_indexed(cb, program, &_pass, _hasViewport ? &_viewport : NULL, _hasScissor ? &_scissor : NULL,
 						     (unsigned)primitive, (unsigned)count, (unsigned)indexType, [(HakiosMetalBuffer *)indexBuffer hakiosBuffer],

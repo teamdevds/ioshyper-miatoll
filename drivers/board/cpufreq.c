@@ -511,9 +511,19 @@ static struct gov_group {
 	uint32_t cores;                 /* the kernel's cores in it, by cpu number */
 	uint32_t hint_row;              /* the lowest row while the interface moves (gov_hint_pct) */
 	uint32_t hint_pct;              /* ...for that floor */
+	uint32_t lp_row;                /* the ceiling while iOS's Low Power Mode is on (low_power_mhz under the top) */
 	uint64_t looks_at[GOV_ROWS];    /* (for the log: how many looks at each row) */
 } gov[CPUFREQ_GROUPS];
 static bool gov_on;
+/*
+ * (miatoll, 2026-12-20) iOS's Low Power Mode (board/thermal.c, kern.hakios.low_power, said by SpringBoard): every governed
+ * group held at LOW_POWER_MHZ under its top speed at most, the interface's floor included -- as popsicle's scmi_perf.c
+ * holds its groups for low_power_steps=5 (200 MHz a step). Boot-arg low_power_mhz=N: another distance, 0 off.
+ */
+#define LOW_POWER_MHZ           1000
+static uint32_t low_power_mhz = LOW_POWER_MHZ;
+static bool gov_low_power_was;
+extern bool hakios_low_power(void);
 /* the thermal limiter's ceiling for each group (board/thermal.c, thermal=2): no row above it is asked for */
 static volatile uint32_t gov_cap[CPUFREQ_GROUPS] = { [0 ... CPUFREQ_GROUPS - 1] = UINT32_MAX };
 
@@ -607,6 +617,9 @@ gov_start(void)
 		g->top = g->rows - 1;
 		PE_parse_boot_argn("gov_hint_pct", &gov_hint_pct, sizeof(gov_hint_pct));
 		gov_hint_row(g);
+		PE_parse_boot_argn("low_power_mhz", &low_power_mhz, sizeof(low_power_mhz));
+		for (g->lp_row = g->top; g->lp_row > 0 && g->khz[g->lp_row] + low_power_mhz * 1000 > g->khz[g->top]; g->lp_row--) {
+		}
 		/* (an index into khz[] and looks_at[]: never past the table, whatever the register reads; Linux bounds it too) */
 		g->row = MIN(rd(g->base + layout->perf_state), g->top);
 		gov_on = true;
@@ -629,7 +642,18 @@ gov_look(const uint32_t *busy)
 	const uint64_t hint = os_atomic_load(&gov_hint_at, relaxed);
 	const bool moving = hint != 0 && mach_absolute_time() - hint < gov_hint_span;
 
+	const bool low_power = low_power_mhz != 0 && hakios_low_power();
+
 	gov_hinted += moving;
+	if (low_power != gov_low_power_was) {
+		gov_low_power_was = low_power;
+		for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
+			if (gov[d].base != 0) {
+				hakios_tl("cpufreq: Low Power Mode %s: group %u at %u MHz at most\n", low_power ? "on" : "off", d,
+				    gov[d].khz[low_power ? gov[d].lp_row : gov[d].top] / 1000);
+			}
+		}
+	}
 	for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
 		struct gov_group *g = &gov[d];
 		uint32_t most = 0, want, need, cap = gov_cap[d];
@@ -654,6 +678,9 @@ gov_look(const uint32_t *busy)
 		}
 		if (moving && want < g->hint_row) {
 			want = g->hint_row;
+		}
+		if (low_power) {
+			cap = MIN(cap, g->lp_row);
 		}
 		want = MIN(want, cap);
 		if (want >= g->row) {

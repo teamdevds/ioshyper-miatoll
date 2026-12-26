@@ -73,6 +73,7 @@
 
 #include "kernel.h"
 #include "backlight_core.h"
+#include "colour_core.h"
 #include "board.h"
 #include "log.h"
 
@@ -727,6 +728,10 @@ static struct {
 	uint32_t shown, latched, kicked, remaps, unlatched;
 } dd;
 
+/* (2026-12-19) the display's registers written by one at a time: a frame (the presenter) or the colour (the window server) */
+static LCK_MTX_DECLARE(dd_lock, &bl_lock_group);
+#define DD_FLUSH_DSPP           (1u << 29)      /* CTL_FLUSH: what CTL_DSPP_n_FLUSH names, too */
+
 static volatile uint64_t *
 dd_table(unsigned n)
 {
@@ -910,7 +915,8 @@ dd_flush_wait(void)
 {
 	vm_offset_t ctl = dd.mdp + DD_CTL0;
 
-	wr(ctl + 0x18, 1u << 0 | 1u << 1 | 1u << 17);
+	/* (a colour the hardware has not taken yet stays asked for) */
+	wr(ctl + 0x18, 1u << 0 | 1u << 1 | 1u << 17 | (rd(ctl + 0x18) & DD_FLUSH_DSPP));
 	for (int us = 0; us < 25000; us += 100) {
 		if ((rd(ctl + 0x18) & 3) == 0) {
 			dd.latched++;
@@ -959,8 +965,8 @@ hakios_dd_seam_key(void)
  * A frame of WIDTH x HEIGHT 32-bit pixels (BGRA, rows STRIDE bytes apart) on the whole panel, scaled by the display.
  * True once the display reads it; false = nothing changed (copy it, as before).
  */
-bool
-hakios_dd_show(const void *pixels, uint32_t width, uint32_t height, uint32_t stride)
+static bool
+dd_show(const void *pixels, uint32_t width, uint32_t height, uint32_t stride)
 {
 	static uint32_t on = ~0u;
 	uint64_t iova;
@@ -1083,9 +1089,20 @@ hakios_dd_show(const void *pixels, uint32_t width, uint32_t height, uint32_t str
 	return true;
 }
 
+bool
+hakios_dd_show(const void *pixels, uint32_t width, uint32_t height, uint32_t stride)
+{
+	bool shown;
+
+	lck_mtx_lock(&dd_lock);
+	shown = dd_show(pixels, width, height, stride);
+	lck_mtx_unlock(&dd_lock);
+	return shown;
+}
+
 /* the pipes back on UEFI's framebuffer, as it left them (the display driver draws into it again) */
-void
-hakios_dd_off(void)
+static void
+dd_off(void)
 {
 	if (!dd.ready || !dd.showing) {
 		return;
@@ -1112,6 +1129,199 @@ hakios_dd_off(void)
 	(void)dd_flush_wait();
 	dd.showing = false;
 	say("dd: back on the framebuffer after %u frames\n", dd.shown);
+}
+
+void
+hakios_dd_off(void)
+{
+	lck_mtx_lock(&dd_lock);
+	dd_off();
+	lck_mtx_unlock(&dd_lock);
+}
+
+/*
+ * ---- Night Shift and True Tone (popsicle, 2026-12-19) ------------------------------------------------------------------
+ * iOS gives the display a colour matrix (MiniIOMobileFramebuffer.cpp, IOMobileFramebufferSetMatrix). The display multiplies
+ * every pixel by it on its way to the panel, after the two mixers: the PCC of DSPP 0 and 1 (Linux dpu_13_0_kaanapali.h,
+ * dpu_hw_dspp.c, dpu_hw_ctl.c), so it costs the processors and the GPU nothing, and screenshots do not have it. The numbers
+ * are board/colour_core.h's. Nothing is written until iOS asks for a colour that changes something.
+ *
+ * display_colour=0: iOS's colour matrix is not shown, as before 12-19 (Night Shift and True Tone change nothing).
+ */
+#define DD_DSPP(n)              (0x105000u + 0x8000u * (n))
+#define DD_PCC                  0x1700u         /* in the DSPP: 0 = off, 1 = on; the nine numbers: below */
+/*
+ * Column by column: what red gives to red, green and blue, then what green gives, then blue (Qualcomm's own driver: +0x10, +0x1c
+ * and +0x28 for the colour that comes in, 4 bytes further for each that goes out). The first version had them row by row:
+ * green's share of red went the other way, and a warm white was yellow-green (the owner's eyes beside an iPhone, 2026-12-19).
+ */
+#define DD_PCC_FROM_TO(in, out) (0x10u + 12 * (in) + 4 * (out))
+#define DD_CTL_DSPP_FLUSH(n)    (0x13cu + 4 * (n))
+#define DD_DSPP_PCC             (1u << 4)
+
+/*
+ * ---- the same on miatoll (SM7125, 2026-12-20): sc7180's display engine (Linux dpu_6_2_sc7180.h) ----------------------------
+ * One colour block: DSPP_0 at the MDP + 0x54000 (the MDP at 0x0ae01000), behind LM_0 -- the mixer UEFI's picture comes from
+ * (CTL_0's LAYER(LM_0) says so, or nothing is done). Its PCC at +0x1700 has popsicle's layout (Linux dpu_hw_dspp.c, PCC v1.7),
+ * and is taken at the next frame once CTL_0's CTL_FLUSH bit 13 is set (dpu_hw_ctl.c, DSPP_0, a DPU without the DSPP
+ * sub-block flushes), with the interface's bit as each page flip of MiniIOMobileFramebuffer.cpp sets it. The display block
+ * is touched only while dsi_reachable() says it is powered; asleep (panel_sleep), the flush waits for the frames to come back.
+ */
+#define SC7180_CTL0             0x0ae02000u
+#define SC7180_DSPP0_PCC        (0x0ae01000u + 0x54000u + 0x1700u)
+#define SC7180_FLUSH_DSPP0      (1u << 13)
+#define SC7180_FLUSH_INTF       (1u << 31)
+#define SC7180_CTL_INTF_FLUSH   0x110u
+#define SC7180_INTF1            (1u << 1)
+static bool panel_asleep;               /* (below: board/backlight.c's panel sleep) */
+
+/* With dd_lock held: the nine numbers (or none) in the colour block. False: not done, and not to be tried again (*off). */
+static bool
+colour_sc7180(const uint32_t pcc[9], bool neutral, bool *off)
+{
+	static vm_offset_t ctl, block;
+	static uint32_t changed;
+	static uint64_t last;
+	const struct hakios_board *board = hakios_board();
+
+	if (dsi == 0 && profile.dsi != 0 && profile.gcc != 0 && profile.dispcc != 0) {
+		gcc = ml_io_map(profile.gcc, 0x80000);
+		dispcc = ml_io_map(profile.dispcc, 0x4000);
+		dsi = ml_io_map(profile.dsi, DSI_SIZE);
+	}
+	if (!dsi_reachable(true)) {
+		return false;                   /* (not now: the next matrix may find it powered) */
+	}
+	if (ctl == 0) {
+		ctl = ml_io_map(board->display.ctl0, 0x1000);
+		block = ml_io_map(SC7180_DSPP0_PCC & ~0xfffu, 0x1000);
+		if (ctl == 0 || block == 0) {
+			*off = true;
+			return false;
+		}
+		block += SC7180_DSPP0_PCC & 0xfffu;
+		say("colour: sc7180 display: CTL_0 layers %#x %#x, top %#x, flush %#x; DSPP_0's PCC %#x, first numbers %#x %#x %#x\n",
+		    rd(ctl + 0x00), rd(ctl + 0x04), rd(ctl + 0x14), rd(ctl + 0x18), rd(block), rd(block + 0x10), rd(block + 0x20),
+		    rd(block + 0x30));
+		if (rd(ctl + 0x00) == 0) {
+			say("colour: the picture does not come from LM_0 (the one with a colour block): Night Shift left out\n");
+			*off = true;
+			return false;
+		}
+	}
+	/* (the one before never taken, a tenth of a second and more after it, with frames going: no more this run) */
+	if (changed != 0 && !panel_asleep && (rd(ctl + 0x18) & SC7180_FLUSH_DSPP0) != 0 && now_us() - last > 100000) {
+		say("colour: the display did not take change %u (flush %#x): left alone from here on\n", changed, rd(ctl + 0x18));
+		*off = true;
+		return false;
+	}
+	for (unsigned i = 0; i < 9 && !neutral; i++) {
+		wr(block + DD_PCC_FROM_TO(i % 3, i / 3), pcc[i]);
+	}
+	wr(block, neutral ? 0 : 1);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	wr(ctl + SC7180_CTL_INTF_FLUSH, SC7180_INTF1);
+	wr(ctl + 0x18, SC7180_FLUSH_DSPP0 | SC7180_FLUSH_INTF);
+	last = now_us();
+	changed++;
+	if (changed <= 4 || (changed & 63) == 0 || neutral) {
+		say("colour: change %u: %s; of 32768: red %u %u %u, green %u %u %u, blue %u %u %u\n", changed, neutral ? "off" : "on",
+		    pcc[0], pcc[1], pcc[2], pcc[3], pcc[4], pcc[5], pcc[6], pcc[7], pcc[8]);
+	}
+	return true;
+}
+
+bool hakios_display_colour(const int64_t matrix[9]);
+bool
+hakios_display_colour(const int64_t matrix[9])
+{
+	static uint32_t on = ~0u;
+	static bool shown, stuck, sc7180;
+	static uint32_t set[9], asked, changed;
+	static uint64_t last;
+	static vm_offset_t mdp;
+	uint32_t pcc[9];
+	bool neutral;
+
+	lck_mtx_lock(&dd_lock);
+	if (on == ~0u) {
+		on = 1;
+		(void)PE_parse_boot_argn("display_colour", &on, sizeof(on));
+		sc7180 = hakios_board() != NULL && hakios_board()->display.ctl0 == SC7180_CTL0;
+		if (!sc7180 && (profile.board == NULL || strcmp(profile.board, "popsicle") != 0)) {
+			on = 0;
+		}
+	}
+	asked++;
+	if (!colour_matrix(matrix, pcc, &neutral)) {
+		if (asked <= 8) {
+			say("colour: not a matrix for this display:");
+			for (unsigned i = 0; i < 9; i++) {
+				say(" %llx", (unsigned long long)matrix[i]);
+			}
+			say("\n");
+		}
+		goto no;
+	}
+	if (!on || stuck || (neutral && !shown)) {
+		goto no;
+	}
+	if (neutral == !shown && (neutral || memcmp(pcc, set, sizeof(set)) == 0)) {
+		lck_mtx_unlock(&dd_lock);
+		return true;
+	}
+	if (sc7180) {
+		bool off = false, done = colour_sc7180(pcc, neutral, &off);
+
+		stuck = off;
+		if (done) {
+			shown = !neutral;
+			memcpy(set, pcc, sizeof(set));
+		}
+		lck_mtx_unlock(&dd_lock);
+		return done;
+	}
+	if (!dsi_reachable(true) || (mdp == 0 && (mdp = ml_io_map(POPSICLE_MDP, POPSICLE_MDP_SIZE)) == 0)) {
+		goto no;
+	}
+	/* (the one before never taken, a tenth of a second and more after it: no more of them this run, the pictures go first) */
+	if (changed != 0 && (rd(mdp + DD_CTL0 + 0x18) & DD_FLUSH_DSPP) != 0 && now_us() - last > 100000) {
+		stuck = true;
+		say("colour: the display did not take change %u (flush %#x): left alone from here on\n", changed,
+		    rd(mdp + DD_CTL0 + 0x18));
+		goto no;
+	}
+	if (changed == 0) {
+		say("colour: the mixers' colour blocks as they were: %#x and %#x (0: off), first numbers %#x and %#x\n",
+		    rd(mdp + DD_DSPP(0) + DD_PCC), rd(mdp + DD_DSPP(1) + DD_PCC), rd(mdp + DD_DSPP(0) + DD_PCC + 0x10),
+		    rd(mdp + DD_DSPP(1) + DD_PCC + 0x10));
+	}
+	for (unsigned half = 0; half < 2; half++) {
+		vm_offset_t block = mdp + DD_DSPP(half) + DD_PCC;
+
+		for (unsigned i = 0; i < 9 && !neutral; i++) {
+			wr(block + DD_PCC_FROM_TO(i % 3, i / 3), pcc[i]);
+		}
+		wr(block, neutral ? 0 : 1);
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+	/* taken at the start of the next frame the display sends the panel (it sends them by itself), not waited for */
+	wr(mdp + DD_CTL0 + DD_CTL_DSPP_FLUSH(0), DD_DSPP_PCC);
+	wr(mdp + DD_CTL0 + DD_CTL_DSPP_FLUSH(1), DD_DSPP_PCC);
+	wr(mdp + DD_CTL0 + 0x18, DD_FLUSH_DSPP | 1u << 17);
+	last = now_us();
+	shown = !neutral;
+	memcpy(set, pcc, sizeof(set));
+	changed++;
+	if (changed <= 4 || (changed & 63) == 0 || neutral) {
+		say("colour: change %u (asked %u times): %s; of 32768: red %u %u %u, green %u %u %u, blue %u %u %u\n", changed, asked,
+		    neutral ? "off" : "on", pcc[0], pcc[1], pcc[2], pcc[3], pcc[4], pcc[5], pcc[6], pcc[7], pcc[8]);
+	}
+	lck_mtx_unlock(&dd_lock);
+	return true;
+no:
+	lck_mtx_unlock(&dd_lock);
+	return false;
 }
 
 static bool
@@ -1647,6 +1857,8 @@ video_panel_to_sleep(void)
 		gcc = ml_io_map(profile.gcc, 0x80000);
 		dispcc = ml_io_map(profile.dispcc, 0x4000);
 		dsi = ml_io_map(profile.dsi, DSI_SIZE);
+	}
+	if (video_intf == 0) {                  /* (apart: Night Shift's colour_sc7180() may have mapped the three above first) */
 		video_intf = ml_io_map(board->display.intf & ~0xfffu, 0x1000);
 		video_intf_at = board->display.intf & 0xfffu;
 	}
@@ -1992,11 +2204,22 @@ hakios_backlight_from_ios(uint32_t level65536)
 		}
 		auto_off_at = 0;
 	}
-	automatic = 0;
-	auto_offset = 0;
+	/*
+	 * (12-21, owner: "even if i increase brightness ... it goes to low brightness immediately") With Settings'
+	 * Auto-Brightness on, iOS's level is where the user wants the panel at this light: the kernel's curve moves by the
+	 * difference (as a hw.backlight.level write does), and automatic stays on. Switching it off here was undone within
+	 * 3 s by SpringBoard's Auto-Brightness push (inject_brightness.c), which set the offset back to 0: the slider snapped
+	 * back to the curve's level (in the dark: the lowest).
+	 */
 	user_level = v;
+	if (automatic) {
+		auto_offset = (int32_t)v - (int32_t)bl_auto_level(ambient_mlx);
+	} else {
+		auto_offset = 0;
+	}
 	if (++calls <= 30 || calls % 50 == 0) {
-		say("backlight: from iOS (AppleARMBacklight): %u of 65536 -> level %u (call %u)\n", level65536, v, calls);
+		say("backlight: from iOS (AppleARMBacklight): %u of 65536 -> level %u, %s %d (call %u)\n", level65536, v,
+		    automatic ? "automatic, offset" : "by hand, offset", auto_offset, calls);
 	}
 	bl_poke();
 }

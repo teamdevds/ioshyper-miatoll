@@ -127,6 +127,47 @@ lru_front(struct apfs_w *w, struct apfs_wblk *b)
 	w->blocks = b;
 }
 
+/*
+ * The blocks the transaction changed or made, in a list of their own: a commit walked the list of all blocks held
+ * twice to find them, a cache miss for each of thousands (half of apfs_w_commit's time, 2026-12-24).
+ */
+static void
+chg_add(struct apfs_w *w, struct apfs_wblk *b)
+{
+	if (b->chg) {
+		return;
+	}
+	b->chg = true;
+	b->chg_next = NULL;
+	b->chg_prev = w->changed_tail;
+	if (w->changed_tail != NULL) {
+		w->changed_tail->chg_next = b;
+	} else {
+		w->changed = b;
+	}
+	w->changed_tail = b;
+}
+
+static void
+chg_unlink(struct apfs_w *w, struct apfs_wblk *b)
+{
+	if (!b->chg) {
+		return;
+	}
+	if (b->chg_prev != NULL) {
+		b->chg_prev->chg_next = b->chg_next;
+	} else {
+		w->changed = b->chg_next;
+	}
+	if (b->chg_next != NULL) {
+		b->chg_next->chg_prev = b->chg_prev;
+	} else {
+		w->changed_tail = b->chg_prev;
+	}
+	b->chg_prev = b->chg_next = NULL;
+	b->chg = false;
+}
+
 static struct apfs_wblk *
 blk_new(struct apfs_w *w, uint64_t addr)
 {
@@ -182,6 +223,7 @@ blk_drop(struct apfs_w *w, struct apfs_wblk *b)
 		*link = b->next;
 	}
 	lru_unlink(w, b);
+	chg_unlink(w, b);
 	if (b->dirty) {
 		w->ndirty--;
 	}
@@ -199,6 +241,7 @@ blk_drop_all(struct apfs_w *w)
 		blk_free(w, b);
 	}
 	w->blocks = w->blocks_tail = NULL;
+	w->changed = w->changed_tail = NULL;
 	w->nblocks = w->ndirty = 0;
 	memset(w->hash, 0, sizeof(w->hash));
 }
@@ -209,6 +252,7 @@ blk_set_dirty(struct apfs_w *w, struct apfs_wblk *b)
 	if (!b->dirty) {
 		b->dirty = true;
 		w->ndirty++;
+		chg_add(w, b);
 	}
 }
 
@@ -1339,6 +1383,45 @@ apfs_w_take_io(struct apfs_w *w)
 	return l;
 }
 
+/*
+ * The first N writes of a commit by address, so that neighbours go out as one (a commit's 55 blocks went out as 41 writes
+ * of a millisecond each, 24 December 2026). They all come before the flush and the superblock, so their order among
+ * themselves says nothing to a crash; a block written twice keeps its two in the order they were made (a merge sort, which
+ * is stable). No memory for it: as they came.
+ */
+void
+apfs_w_io_sort(struct apfs_wiolist *l)
+{
+	uint32_t n = l->super_from < l->n ? l->super_from : l->n;
+	struct apfs_wio *a = l->v, *b, *tmp;
+
+	if (n < 2 || (tmp = apfs_alloc((size_t)n * sizeof(*tmp))) == NULL) {
+		return;
+	}
+	b = tmp;
+	for (uint32_t w = 1; w < n; w = w > n / 2 ? n : w * 2) {
+		for (uint32_t lo = 0; lo < n; ) {
+			uint32_t mid = n - lo > w ? lo + w : n, hi = n - mid > w ? mid + w : n;
+			uint32_t i = lo, j = mid;
+
+			for (uint32_t k = lo; k < hi; k++) {
+				b[k] = i < mid && (j >= hi || a[i].addr <= a[j].addr) ? a[i++] : a[j++];
+			}
+			lo = hi;
+		}
+		{
+			struct apfs_wio *t = a;
+
+			a = b;
+			b = t;
+		}
+	}
+	if (a != l->v) {
+		memcpy(l->v, a, (size_t)n * sizeof(*a));
+	}
+	apfs_free(tmp, (size_t)n * sizeof(*tmp));
+}
+
 /* The blocks before the superblock, a flush, the superblock's, a flush: the order that keeps the last checkpoint whole */
 int
 apfs_w_io_write(const struct apfs_dev *dev, uint32_t bs, const struct apfs_wiolist *l)
@@ -1347,10 +1430,45 @@ apfs_w_io_write(const struct apfs_dev *dev, uint32_t bs, const struct apfs_wioli
 	uint8_t *run = apfs_alloc((size_t)most * bs);
 	int err = 0;
 
+	uint32_t from = 0;
+
 	if (run == NULL) {
 		return ENOMEM;
 	}
-	for (uint32_t i = 0; i < l->n && err == 0;) {
+	/*
+	 * Those before the superblock all at once, if the device can and they are sorted (apfs_w_io_sort): one after another
+	 * they were 114 of a commit log's 140 seconds (2 ms each, 24 December 2026). A block there twice goes once, as it was
+	 * last. They are done, and flushed, before the superblock is written, as ever.
+	 */
+	if (dev->write_many != NULL) {
+		const uint32_t n = l->super_from < l->n ? l->super_from : l->n;
+		uint64_t (*v)[2] = n > 1 ? apfs_alloc((size_t)n * sizeof(*v)) : NULL;
+		uint32_t m = 0;
+
+		for (uint32_t i = 0; v != NULL && i < n; i++) {
+			if (m != 0 && l->v[i].addr < v[m - 1][0]) {
+				m = 0;          /* not sorted */
+				break;
+			}
+			if (m == 0 || l->v[i].addr != v[m - 1][0]) {
+				m++;
+			}
+			v[m - 1][0] = l->v[i].addr;
+			v[m - 1][1] = (uint64_t)(uintptr_t)l->v[i].data;
+		}
+		if (m > 1) {
+			err = dev->write_many(dev->ctx, bs, (const uint64_t (*)[2])v, m);
+			if (err == 0) {
+				from = n;
+			} else if (err == ENXIO) {
+				err = 0;
+			}
+		}
+		if (v != NULL) {
+			apfs_free(v, (size_t)n * sizeof(*v));
+		}
+	}
+	for (uint32_t i = from; i < l->n && err == 0;) {
 		uint32_t j = i + 1;
 
 		if (i == l->super_from && dev->flush != NULL && (err = dev->flush(dev->ctx)) != 0) {
@@ -1476,7 +1594,7 @@ apfs_w_commit(struct apfs_w *w)
 		}
 	}
 	/* 4. every other block the transaction changed (the internal pool's frees above are in the queue now) */
-	for (struct apfs_wblk *b = w->blocks; b != NULL; b = b->lru_next) {
+	for (struct apfs_wblk *b = w->changed; b != NULL; b = b->chg_next) {
 		if (!b->dirty) {
 			continue;
 		}
@@ -1640,8 +1758,9 @@ apfs_w_commit(struct apfs_w *w)
 		w->durable = w->xid;
 	}
 	w->xid++;
-	for (struct apfs_wblk *b = w->blocks; b != NULL; b = b->lru_next) {
+	for (struct apfs_wblk *b; (b = w->changed) != NULL;) {
 		b->fresh = false;
+		chg_unlink(w, b);
 	}
 	w->allocated = w->freed = 0;
 	err = 0;

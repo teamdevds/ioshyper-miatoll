@@ -108,6 +108,11 @@ struct apfs_dev {
 	int     (*read_data)(void *ctx, uint64_t off, void *buf, size_t len);
 	int     (*write)(void *ctx, uint64_t off, const void *buf, size_t len);
 	int     (*flush)(void *ctx);    /* the device's write cache to its medium (NULL: nothing to do) */
+	/*
+	 * N blocks of BS bytes, their numbers rising, no number twice: {number, address of its bytes} each. All on their
+	 * way at once, in no order; back when all are done. ENXIO: none is still under way, write them one by one. NULL: so too.
+	 */
+	int     (*write_many)(void *ctx, uint32_t bs, const uint64_t (*v)[2], uint32_t n);
 };
 
 /* A cached block's memory, given up while somebody may still be reading it (nx->retired) */
