@@ -43,6 +43,7 @@
 #define PAGE_MASK               (PAGE_SIZE - 1)
 #define MAXPATHLEN              1024
 #define XATTR_MAXNAMELEN        127
+#define PROTECTION_CLASS_C      3
 #define PROTECTION_CLASS_D      4
 
 enum vtype { VNON, VREG, VDIR, VBLK, VCHR, VLNK, VSOCK, VFIFO, VBAD };
@@ -65,11 +66,13 @@ typedef uint64_t user_addr_t;
 #define Z_WAITOK                0
 #define Z_ZERO                  0
 #define Z_NOFAIL                0
+#define Z_NOWAIT                0
 #define KMA_NONE                0
 #define KMA_KOBJECT             0
 #define KMA_ZERO                0
 #define KMA_NOPAGEWAIT          0
 #define KMA_DATA                0
+#define KMA_PAGEABLE            0
 #define KMA_DATA_SHARED         0
 #define VM_KERN_MEMORY_FILE     0
 #define LCK_ATTR_NULL           NULL
@@ -90,7 +93,11 @@ enum { KMEM_RANGE_ID_FIRST = 1, KMEM_RANGE_ID_PTR_1, KMEM_RANGE_ID_IO, KMEM_RANG
 #define os_atomic_load(p, o)            (*(p))
 #define os_atomic_inc(p, o)             (++*(p))
 #define os_atomic_dec(p, o)             (--*(p))
+#define os_atomic_add(p, n, o)          (*(p) += (n))
+#define os_atomic_sub(p, n, o)          (*(p) -= (n))
+#define panic(...)                      do { fprintf(stderr, __VA_ARGS__); abort(); } while (0)
 #define LCK_GRP_DECLARE(name, str)      int name
+#define LCK_MTX_DECLARE(name, group)    lck_mtx_t name
 #define lck_rw_init(l, g, a)            ((void)0)
 #define lck_rw_destroy(l, g)            ((void)0)
 #define lck_mtx_init(l, g, a)           ((void)0)

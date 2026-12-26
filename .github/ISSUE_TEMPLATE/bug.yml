@@ -12,11 +12,11 @@ body:
     attributes:
       label: Where it happens
       options:
-        - Building (ios-hyper-build.sh)
-        - Copying the phone's files (pull-phone.sh)
-        - Installing iOS's storage area (install-system.sh)
-        - Installing the boot menu (ios-hyper-setup.sh / switch)
-        - The boot menu or starting iOS
+        - Building the kernel or the loader
+        - Building the images (tools/miatoll/build-image.sh)
+        - Making the recovery image (tools/miatoll/make-recovery.sh)
+        - Starting iOS from a PC (tools/miatoll/start.sh)
+        - Starting iOS from the recovery partition
         - Something in iOS (an app, a feature)
         - Other
     validations:
@@ -39,8 +39,8 @@ body:
     id: versions
     attributes:
       label: Versions
-      description: Your HyperOS version (Settings > About phone) and the ios-hyper commit you built (`git log --oneline -1`).
-      placeholder: "OS3.0.319.0.WPBCNXM, 1a2b3c4"
+      description: Your phone's model and Android version (Settings > About phone) and the commit you built (`git log --oneline -1`).
+      placeholder: "Redmi Note 9S, LineageOS 23, 1a2b3c4"
   - type: textarea
     id: log
     attributes:

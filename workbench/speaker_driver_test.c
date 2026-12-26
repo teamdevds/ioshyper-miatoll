@@ -103,6 +103,15 @@ void hakios_speaker_quiesce(void);
 #define put speaker_put
 #include "board/board.c"
 #include "board/speaker.c"
+
+/* (board/speaker_tas2562.c, the Note 9S's amplifier: this phone has the others, so none of these is reached) */
+bool hakios_tas2562_here(void) { return false; }
+bool hakios_tas2562_prepare(void) { return false; }
+bool hakios_tas2562_start(void) { return false; }
+bool hakios_tas2562_volume(uint32_t below, uint32_t step_ms) { (void)below; (void)step_ms; return false; }
+bool hakios_tas2562_healthy(void) { return false; }
+void hakios_tas2562_stop(void) { }
+void hakios_tas2562_quiesce(void) { }
 #undef get
 #undef put
 

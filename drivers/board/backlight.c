@@ -1535,7 +1535,7 @@ wled_put(uint8_t reg, uint8_t value)
 	uint8_t back = 0xff;
 
 	if (broken || wled_write == 0 || wled_lsb == 0 || (reg != wled_lsb && reg != wled_msb && reg != WLED_SYNC)) {
-		say("backlight: wled: a write of %#04x that may not be made: no more writing this run\n", reg);
+		say("backlight: wled: a write of 0x%02x that may not be made: no more writing this run\n", reg);
 		broken = true;
 		return false;
 	}
@@ -1553,7 +1553,7 @@ wled_put(uint8_t reg, uint8_t value)
 		}
 	}
 	if (problem != NULL) {
-		say("backlight: wled: %#04x <- %#04x: %s: no more writing this run\n", reg, value, problem);
+		say("backlight: wled: 0x%02x <- 0x%02x: %s: no more writing this run\n", reg, value, problem);
 		broken = true;
 		return false;
 	}
@@ -1582,13 +1582,13 @@ wled_put(uint8_t reg, uint8_t value)
 			ok = wled_get(reg, &back, 1) == NULL && back == value;
 		}
 		if (!ok) {
-			say("backlight: wled: %#04x <- %#04x, but it reads %#04x (read 3 times, written again): no more writing this "
+			say("backlight: wled: 0x%02x <- 0x%02x, but it reads 0x%02x (read 3 times, written again): no more writing this "
 			    "run\n", reg, value, back);
 			broken = true;
 			return false;
 		}
 		if (tries > 1) {
-			say("backlight: wled: %#04x <- %#04x read back wrong at first; right on try %d (%s)\n", reg, value, tries,
+			say("backlight: wled: 0x%02x <- 0x%02x read back wrong at first; right on try %d (%s)\n", reg, value, tries,
 			    tries == 4 ? "after writing it again" : "read again only");
 		}
 	}
@@ -1646,7 +1646,7 @@ wled_module(bool on)
 	}
 	wled_unlock();
 	if (problem != NULL || back != value) {
-		say("backlight: wled: the module %s: %s (wrote %#04x, reads %#04x): no more writing this run\n", on ? "on" : "off",
+		say("backlight: wled: the module %s: %s (wrote 0x%02x, reads 0x%02x): no more writing this run\n", on ? "on" : "off",
 		    problem != NULL ? problem : "not as written", value, back);
 		broken = true;
 		return false;

@@ -453,7 +453,8 @@ a_long_description(void)
 			too_many[i].count = 8;
 		}
 		dsu_refused = NULL;
-		CHECK(dsu_parse(big, metadata(big, "system_gsi", too_many, DSU_MAX_EXTENTS + 1), USERDATA_SECTORS) == 0 &&
+		CHECK(dsu_parse(big, metadata(big, "system_gsi", too_many, DSU_MAX_EXTENTS + 1), USERDATA_SECTORS,
+		    "system_gsi", dsu_extent, &dsu_extents, &dsu_bytes) == 0 &&
 		    dsu_refused != NULL && strstr(dsu_refused, "more extents than the loader takes") != NULL, "too many extents: %s",
 		    dsu_refused != NULL ? dsu_refused : "(no reason)");
 	}

@@ -168,7 +168,10 @@ whole(void)
 	CHECK(!mdt_header_whole(file, 4, size, &hashes) && hashes == 0, "no block of hashes, and nothing after the table");
 	size = header(4, 200);
 	hashes_at(1, TABLE_END(4) + 8, 200);
-	CHECK(!mdt_header_whole(file, 4, size, &hashes), "hashes said to be elsewhere than after the table");
+	CHECK(mdt_header_whole(file, 4, size, &hashes) && hashes == 200, "hashes said to be further on, packed after the table all the same (miatoll's adsp)");
+	CHECK(!mdt_header_whole(file, 4, size + 8, &hashes), "and not packed: a header of another size");
+	hashes_at(1, TABLE_END(4) - 1, 200);
+	CHECK(!mdt_header_whole(file, 4, size, &hashes), "hashes said to be inside the table");
 	hashes_at(1, TABLE_END(4), 200);
 	hashes_at(2, TABLE_END(4), 200);
 	CHECK(!mdt_header_whole(file, 4, size, &hashes), "two blocks of hashes");

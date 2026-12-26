@@ -14,7 +14,8 @@
 #   MKAPFS=   apfsprogs' mkapfs          RC_JOBS=  other start-up jobs (darwin/userland/rc.jobs.ssh: with SSH)
 set -euo pipefail
 export HAKIOS; HAKIOS=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
-export IOS=${IOS:?IOS=DIR: the unpacked IPSW} OBJ=${OBJ:-$IOS/obj} BOARD=   # (BOARD: none, the firmware is put in below)
+export IOS=${IOS:?IOS=DIR: the unpacked IPSW}
+export OBJ=${OBJ:-$IOS/obj} BOARD=   # (BOARD: none, the firmware is put in below)
 WORK=${WORK:-$HAKIOS/build/miatoll}
 mkdir -p "$WORK"
 WORK=$(cd "$WORK" && pwd)

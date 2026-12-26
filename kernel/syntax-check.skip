@@ -20,3 +20,19 @@ bsd/kern/kern_minimac.c
 
 # Skywalk's kernel pipe and the mbuf KPI's private headers (the Bluetooth bridge bluetoothd opens)
 bsd/dev/hakios_bt_host.c
+
+# the current thread's and task's insides, for the BSD half (MACH_KERNEL_PRIVATE)
+osfmk/arm64/vm_bsd.c
+
+# Apple's HFS+ (fs/hfs): the kernel's private headers for compressed files, namespaces and page lists
+bsd/hfs/hfs_attrlist.c
+bsd/hfs/hfs_journal.c
+bsd/hfs/hfs_link.c
+bsd/hfs/hfs_readwrite.c
+bsd/hfs/hfs_vfsutils.c
+bsd/hfs/hfs_vnops.c
+bsd/hfs/hfs_xattr.c
+
+# ... and its text encodings, by the header paths of Apple's own HFS project: the kernel is built without these two
+bsd/hfs_encodings/hfs_encodinghint.c
+bsd/hfs_encodings/hfs_encodings.c

@@ -32,6 +32,14 @@ print(const char *format, ...)
 #include "src/xnu.h"
 #include "src/base.c"
 #include "src/payload.c"
+
+/* (the loader's own is in src/usb.c, with everything USB needs) */
+static int
+starts_with(const char *s, const char *prefix)
+{
+	return strncmp(s, prefix, strlen(prefix)) == 0;
+}
+
 #include "src/window.c"
 
 #undef memset
@@ -312,6 +320,40 @@ forced_base(void)
 }
 
 /*
+ * "ram_low=1": the free block below the window joins it, and what lies between is told as a hole (the Note 9S: 224 MB
+ * under the firmware's own); not without the argument, nor when another argument only ends in its name
+ */
+static void
+low_block(const char *cmdline, bool joined)
+{
+	range(EfiConventionalMemory, 0xd0000000ULL, 0xde000000ULL);
+	range(0, 0xde000000ULL, 0xfe000000ULL);
+	range(EfiConventionalMemory, 0xfe000000ULL, 0x180000000ULL);
+	payload.cmdline = cmdline;
+	CHECK(choose() == 1, "a window is found");
+	CHECK(win_base + win_size == 0x180000000ULL, "its end stays: %#llx + %#llx", (unsigned long long)win_base, (unsigned long long)win_size);
+	if (joined) {
+		CHECK(win_base == 0xd0000000ULL && hole_lo == 0xde000000ULL && hole_hi == 0xfe000000ULL, "from the low block on, the hole %#llx - %#llx",
+		    (unsigned long long)hole_lo, (unsigned long long)hole_hi);
+		CHECK(claims[1].at == 0xd0000000ULL && claims[1].pages == 0xe000000ULL >> 12, "and claimed as it is");
+	} else {
+		CHECK(win_base == 0xfe000000ULL && hole_lo == 0 && hole_hi == 0, "the window alone: %#llx", (unsigned long long)win_base);
+	}
+}
+
+static void
+ram_low(void)
+{
+	low_block("cpus=8 ram_low=1 gpu=1", true);
+}
+
+static void
+ram_low_not_asked(void)
+{
+	low_block("cpus=8 xram_low=1 ram_low=0", false);
+}
+
+/*
  * "getvar result": the last command's line, formatted apart from the log -- a run leaves the log full, and a line taken
  * from it came back empty ("result: "), which bench took for a run that had ended -- and at most 63 letters of it
  */
@@ -370,6 +412,7 @@ main(int argc, char **argv)
 		{ "longer_descriptors", longer_descriptors }, { "nothing_free", nothing_free }, { "firmware_says_no", firmware_says_no },
 		{ "no_low_memory", no_low_memory }, { "forced_base", forced_base }, { "up_to_the_payload", up_to_the_payload },
 		{ "payload_in_the_middle", payload_in_the_middle }, { "ends_in_the_payload", ends_in_the_payload }, { "memory_map_said", memory_map_said },
+		{ "ram_low", ram_low }, { "ram_low_not_asked", ram_low_not_asked },
 	};
 
 	if (argc < 2) {

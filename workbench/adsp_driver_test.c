@@ -117,6 +117,9 @@ void loader_return(void) { }
 #include "board/board.c"
 #define get adsp_get
 #include "board/adsp.c"
+
+/* (board/sm7150_adsp.c, another phone's DSP: it did not run here) */
+void hakios_adsp_sm7150_quiesce(void) { }
 #undef get
 #undef printf
 

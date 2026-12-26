@@ -1,3 +1,4 @@
+#!/bin/sh
 # on the phone: lock, run on battery (USB input suspended 200 s), settle 30 s, then 12 x 10 s samples of battery mA
 H=/private/var/hakios
 $H/key >/dev/null 2>&1; sleep 3

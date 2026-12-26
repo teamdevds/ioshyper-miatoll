@@ -113,6 +113,13 @@ void hakios_tl(const char *format __unused, ...) {}
 #include "board/board.c"
 #include "board/cpufreq.c"
 
+/* (board/thermal.c, Low Power Mode as Darwin sets it: off here) */
+bool
+hakios_low_power(void)
+{
+	return false;
+}
+
 static int failures;
 #define CHECK(cond, ...) do { if (!(cond)) { failures++; fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond); \
 	fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)

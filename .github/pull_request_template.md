@@ -10,7 +10,7 @@
 - [ ] `make check` passes
 - [ ] `kernel/verify.sh` passes (if `kernel/` changed)
 - [ ] Kernel built with `kernel/build.sh`
-- [ ] Tried on a Xiaomi 17 Pro Max: what you did, what happened (and what you could not check)
+- [ ] Tried on a Redmi Note 9S / Note 9 Pro India: what you did, what happened (and what you could not check)
 
 ## Checklist
 

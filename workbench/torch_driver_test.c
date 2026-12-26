@@ -824,7 +824,7 @@ board_without_the_part(void)
 	boot_args = "torch=3";
 	hakios_torch_init();
 	usleep(200 * 1000);
-	CHECK(logged("lists no \"torch-pm8350c\""), "said in the log: %s", log_text);
+	CHECK(logged("lists neither \"torch-pm8350c\" nor"), "said in the log: %s", log_text);
 	CHECK(spmi.transfers == 0 && spmi.elsewhere == 0, "nothing read or written");
 }
 

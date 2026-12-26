@@ -35,12 +35,22 @@ static void test_delay(uint32_t interval, uint32_t scale);      /* (below: a cor
 
 #define CORES   3                               /* the kernel's cpus 0 (the boot processor), 1 and 2 */
 
-typedef struct { uint32_t cpu_phys_id; } cpu_data_t;
-static cpu_data_t cpu_data[CORES] = { { 0x000 }, { 0x100 }, { 0x200 } };     /* MPIDR: core n is n << 8 */
+typedef struct { uint32_t cpu_phys_id; uintptr_t cpu_reset_handler; } cpu_data_t;
+static cpu_data_t cpu_data[CORES] = { { .cpu_phys_id = 0x000 }, { .cpu_phys_id = 0x100 }, { .cpu_phys_id = 0x200 } };     /* MPIDR: core n is n << 8 */
 static int this_cpu;
 #define cpu_number()                            this_cpu
 static cpu_data_t *cpu_datap(int cpu) { return cpu >= 0 && cpu < CORES ? &cpu_data[cpu] : NULL; }
 static int ml_get_max_cpu_number(void) { return CORES - 1; }
+/* (deep_idle=2, a core switched off while idle, is not asked for here: what it needs to compile, and nothing more) */
+#define getCpuDatap()                           (&cpu_data[this_cpu])
+typedef int hw_lock_data_t;
+#define LCK_GRP_NULL                            NULL
+#define hw_lock_init(lock)                      ((void)(lock))
+#define hw_lock_lock(lock, group)               ((void)(lock), (void)(group))
+#define hw_lock_unlock(lock)                    ((void)(lock))
+#define ISB_SY                                  0xf
+#define __builtin_arm_isb(what)                 ((void)(what))
+char resume_idle_cpu[16];
 static struct { int cpu_id; } boot_processor;
 #define master_processor                        (&boot_processor)
 
@@ -96,6 +106,16 @@ gic_v3_irq_signal_stop(uint32_t phys_id)
 	}
 }
 void gic_v3_irq_cpu_shutdown(void) {}
+/* (deep_idle=2's: never called here) */
+void gic_v3_irq_signal(uint32_t phys_id) { (void)phys_id; }
+kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
+kern_return_t
+gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context)
+{
+	(void)intid; (void)edge; (void)handler; (void)context;
+	return KERN_SUCCESS + 1;
+}
+#define ml_io_map(address, size)                ((void)(address), (void)(size), (vm_offset_t)0)
 static bool stop_sent_to(uint32_t phys_id)
 {
 	for (unsigned i = 0; i < nstops; i++) {

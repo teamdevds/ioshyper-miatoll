@@ -126,11 +126,11 @@ wcn6750(void)
 		unsigned n;
 
 		n = bt_answer_here(props, sizeof(props), BT_Q_DEFAULT, event, sizeof(event));
-		CHECK(n == 11 && event[2] == 8, "0xfdda: four bytes after the status (%u)", n);
+		CHECK(n == 7 + 9 && event[2] == 13, "0xfdda: four bytes after the status, filled up to nine (%u)", n);
 		n = bt_answer_here(scan_limits, sizeof(scan_limits), BT_Q_DEFAULT, event, sizeof(event));
 		CHECK(n == 7 + 16, "0xfce2/0x2c: a byte stream (%u)", n);
 		n = bt_answer_here(host_wake, sizeof(host_wake), BT_Q_DEFAULT, event, sizeof(event));
-		CHECK(n == 7, "0xfce2/0x2a: the status alone (%u)", n);
+		CHECK(n == 7 + 9 && event[6] == 0 && event[7] == 0, "0xfce2/0x2a: nine zeros, its sub-command not echoed (%u)", n);
 		n = bt_answer_here(calibration, sizeof(calibration), BT_Q_DEFAULT, event, sizeof(event));
 		CHECK(n == 7 + 64 && event[7] == 0x51, "0xfd1b: the table's number first (%u)", n);
 		CHECK(bt_answer_here(reset, sizeof(reset), BT_Q_DEFAULT, event, sizeof(event)) == 0, "HCI_Reset goes to the controller");
@@ -177,7 +177,7 @@ wcn6750(void)
 		uint8_t event[32];
 		unsigned n = bt_answer_here(table, sizeof(table), BT_Q_DEFAULT, event, sizeof(event));
 
-		CHECK(n == 8 && event[6] == 0 && event[7] == 0x0c, "0xfe2c answered with its sub-command (%u)", n);
+		CHECK(n == 7 + 9 && event[6] == 0 && event[7] == 0x0c, "0xfe2c answered with its sub-command (%u)", n);
 	}
 	/* advertising sets: an address asked for before the set is made, kept and given it once it is */
 	{

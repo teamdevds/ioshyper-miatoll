@@ -1,10 +1,13 @@
 # Contributing
 
-Improvements are welcome: open an [issue](https://github.com/melvincarroz/ios-hyper/issues) for a problem or an idea, or a pull request with a change.
+Improvements are welcome: open an [issue](https://github.com/teamdevds/ioshyper-miatoll/issues) for a problem or an idea, or a pull request with a change.
 
-- **Say what you tested, and on what.** This repository is the port to one phone, the Xiaomi 17 Pro Max
-  (*popsicle*). In the pull request, say what you changed, why, and whether you saw it work on that phone (and what
-  you could not check). "It compiles" and "it works on the phone" are different things.
+- **Say what you tested, and on what.** This repository is the port to one phone, the Redmi Note 9S / Note 9 Pro India
+  (*curtana*, board `miatoll`). In the pull request, say what you changed, why, and whether you saw it work on that phone
+  (and what you could not check). "It compiles" and "it works on the phone" are different things. Another phone of the
+  family (joyeuse, excalibur, gram) is worth a report too: none has been tried. A change that is not about this phone
+  helps more people in [ios-hyper](https://github.com/melvincarroz/ios-hyper) or
+  [HakiOS](https://github.com/oosexgang/hakios-xnu-kernel).
 - **Never include** files of Apple's (anything from an IPSW), Xiaomi's or Qualcomm's (firmware, blobs, the phone's
   calibration or partitions), built output, or anything personal (accounts, keys, logs with your phone's identity,
   your Wi-Fi). The build makes all of those from each user's own files; `tools/check-publishable.sh` looks for them.
@@ -32,7 +35,8 @@ HakiOS' files. There are none now: keep it so.
 
 | The change | Goes in | Then |
 | --- | --- | --- |
-| A new phone, or a value of an existing one | Its device package on the `devices` branch: `NAME/board.dts`, with its README and notes. Not `arch/arm64/boot/dts/NAME` on the main branch, which git ignores there. | `tools/boards.py check`, with the package in `arch/arm64/boot/dts/` of a checkout of the main branch (`tools/device.py add NAME --from DIR` copies it there from a directory and checks it) |
+| A value of the Note 9S | `arch/arm64/boot/dts/miatoll/`: this phone's package is kept on the main branch here | `tools/boards.py check` |
+| Another phone | Its device package on the `devices` branch: `NAME/board.dts`, with its README and notes. Not `arch/arm64/boot/dts/NAME` on the main branch, which git ignores there. | `tools/boards.py check`, with the package in `arch/arm64/boot/dts/` of a checkout of the main branch (`tools/device.py add NAME --from DIR` copies it there from a directory and checks it) |
 | A new SoC, or a value of an existing one | `NAME/soc.dtsi` of each package with that chip | `tools/boards.py check` |
 | A driver, or anything else HakiOS adds to the kernel | `kernel/overlay/` | — |
 | A change to one of Apple's files | An assembled tree, then `kernel/export.sh` | Never edit `kernel/patches/*.patch` by hand: `kernel/verify.sh` rejects it. |

@@ -178,6 +178,12 @@ void hakios_haptic_quiesce(void);
 #define get haptic_get
 #include "board/board.c"
 #include "board/haptic.c"
+
+/* (the other phones' chips have drivers of their own, board/haptic_drv2624.c and haptic_aw8624.c: not the one here) */
+void hakios_haptic_drv2624_init(uint32_t level_asked) { (void)level_asked; }
+void hakios_haptic_drv2624_quiesce(void) { }
+void hakios_haptic_aw8624_init(uint32_t level_asked) { (void)level_asked; }
+void hakios_haptic_aw8624_quiesce(void) { }
 #undef get
 
 static int failures;

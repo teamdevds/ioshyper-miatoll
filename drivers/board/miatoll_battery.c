@@ -160,7 +160,7 @@ get(const struct peripheral *p, uint8_t reg, uint8_t *bytes, uint32_t count)
 		}
 	}
 	if (level >= 2) {
-		say("qg: reading %#04x of %s: %s\n", reg, p->name, problem);
+		say("qg: reading 0x%02x of %s: %s\n", reg, p->name, problem);
 	}
 	return false;
 }
@@ -459,8 +459,8 @@ charger_report(const char *why)
 	(void)get(&misc, 0x10, &misc_rt, 1);
 	(void)get(&misc, 0x51, &wd, 1);
 	(void)get(&misc, 0x53, &bite, 1);
-	say("qg: charger (%s): errors %#04x, modes %#04x, temperature band %#04x, enable command %#04x; misc interrupts %#04x, "
-	    "watchdog config %#04x, bite config %#04x\n", why, s2, s5, s7, en, misc_rt, wd, bite);
+	say("qg: charger (%s): errors 0x%02x, modes 0x%02x, temperature band 0x%02x, enable command 0x%02x; misc interrupts 0x%02x, "
+	    "watchdog config 0x%02x, bite config 0x%02x\n", why, s2, s5, s7, en, misc_rt, wd, bite);
 }
 
 static struct reading
