@@ -1,0 +1,136 @@
+/dts-v1/;
+
+// Redmi Note 9 Pro (India, curtana; the miatoll family: Note 9S, 9 Pro, 10 Lite, POCO M2 Pro). Started by
+// tools/boards.py new from the Mu-Silicium miatoll.dtb (Android's tree for the family), then filled in from the
+// Darwin 16.5 port of this phone (qdizax-w/hakios-xnu-kernel, xnuloader/loader.c platform_miatoll and
+// devices/miatoll), which ran on it. Every value is to be checked on the phone before it is relied on.
+/ {
+	name = "miatoll";                       // what the loader puts in /chosen/darwin-board
+	description = "Redmi Note 9 Pro (curtana)";
+	soc = "sm7125";
+
+	// A feature is listed once its driver is to be tried here under Darwin 27 (each still needs its boot-arg).
+	//   buttons-pmic   power, volume down (PON) and volume up (PM6150L GPIO2): read only; buttons=1
+	//   touch-ft8756   the panel's FT8756 on SPI by hand, firmware fw/ft8756.bin in the boot RAM disk; touchscreen=1
+	//   gpu-a618       the Adreno 618, by board/adreno_a618.c with miatoll's values (gpu=1; metal=1 for HakiosMetal)
+	//   display-scan   frames follow the panel's readout, and a full-screen surface is scanned out as it is (fb_scan)
+	//   cpufreq-epss   the OSM's groups, by load (cpufreq=1)
+	//   adsp           the audio DSP the Darwin 16.5 port's way (APCS doorbells, the image relocated, the service
+	//                  registry's locator answered by the kernel): adsp=1; with it sound=4, the TAS2562 on the tertiary
+	//                  MI2S port (board/sound.c and board/speaker_tas2562.c, by the board's name: no feature bit is left)
+	features = "buttons-pmic", "touch-ft8756", "gpu-a618", "display-scan", "cpufreq-epss", "battery-miatoll", "haptic-aw8624", "torch-pm6150l", "wifi-wcn3990", "mic-wcd938x", "bluetooth-wcn-uart",
+	           "adsp";
+
+	// The panel: qcom,mdss_dsi_ft8756_huaxing_video (video mode). Its light is the PM6150L's WLED, which no driver
+	// of this tree drives yet: the picture is dimmed in software.
+	backlight {
+		type = "soft";
+	};
+
+	// The keys, for the feature "buttons-pmic": power and volume down on the PM6150's PON (slave 0, 0x800: the 16.5
+	// tree's buttons driver on miatoll), volume up GPIO2 of the PM6150L (SID 4, 0xc100).
+	// The flashlight, for the feature "torch-pm6150l": the PM6150L's flash LED module (qcom,leds@d300,
+	// "qcom,qpnp-flash-led-v2" under qcom,pm6150l@5) and that PMIC's temperature alarm (slave 4, 0x2400): the 16.5
+	// port's hakios.torch.c on this phone.
+	torch {
+		flash = <0x5d3>;
+		alarm = <0x424>;
+	};
+
+	buttons {
+		pon = <0x008>;
+		pon-name = "the PM6150's power-on block";
+		volume-up = <0x4c1>;
+		volume-up-name = "GPIO2 of the PM6150L";
+	};
+
+	rtc {
+		peripheral = <0x060>;
+		name = "the PM6150's RTC";
+	};
+
+	// "mic-wcd938x" stands for the family: this phone's codec is a WCD937x (board/mic.c tells them apart by its SoundWire ID)
+	// Bluetooth: the WCN3990's BT half on QUP wrapper 0 SE3 (qcom,qup_uart@88c000 in the phone's own tree, wakeup byte
+	// 0xfd), CTS/RTS/TX/RX = GPIO 38/39/40/41, function qup03 (= 1) in the SOUTH tile (Linux pinctrl-sc7180.c). Clocks
+	// from Linux gcc-sc7180.c: wrap0 m/s AHB halt 0x17004/0x17008, s3 halt 0x173c0, s3 RCG 0x173c4; votes in 0x52008
+	// (NOT the SM7150's 0x5200c): core 2x 9, core 8, m AHB 6, s AHB 7, s3 13. Supplies (pm6150 L10, pm6150l L1/L2/L10)
+	// are the Wi-Fi half's, on already: woken by pulses, as on the Pixel 4a. Firmware from the phone's own bluetooth
+	// partition (image/crbtfw32.tlv, crnv32.bin: ROM 0x0302 -> 32; private). bt=-1 looks, bt=1 identifies, bt=2 Bluetooth for Darwin.
+	bluetooth {
+		serial-engine = <0x88c000>;
+		wrapper = <0x8c0000>;
+		clocks = <0x17004 0x17008 0x173c0>;
+		clock-source = <0x173c4>;
+		vote-register = <0x52008>;
+		votes = <9 8 6 7 13>;
+		uart-pins = <38 39 40 41>;
+		uart-function = <1>;
+		tlmm = <0x03d00000>;
+		power = "pulses";
+		nvm-baud-byte = <1>;           // a WCN3991 (SoC id 0x40010320, ROM 0x0302: run 231949)
+		speed-index = <14>;
+		rampatch = "crbtfw32.tlv";
+		nvm = "crnv32.bin";
+	};
+
+	mic {
+		codec-reset = <58>;
+		tlmm = <0x03500000>;            // GPIO 58's tile: the west one (Linux's pinctrl-sc7180.c: PINGROUP(58, WEST, lpass_ext ...))
+	};
+
+	// The audio DSP, for the feature "adsp": qcom,lpass@62400000 (pas-id 1), its memory-region pil_adsp_region@91100000,
+	// 40 MB (the image is linked at 0x90b00000 and relocated there, as Linux's qcom_mdt_load() does). Its adsp.mdt and
+	// adsp.bNN are this phone's own (/vendor/firmware_mnt/image), in fw/ of the boot RAM disk (build27-miatoll.sh), or
+	// else in /fw-audio of the root.
+	adsp {
+		firmware = "fw-audio";
+		memory = <0x91100000>;
+		memory-size = <0x2800000>;
+	};
+
+	// The port's own partition: sda19 "darwin", the last 15 GiB of what was userdata, made 29 November 2026 (GPT written
+	// and read back the same; phone-tools/gpt-new/plan.txt). Its type is parted's "Linux data", not APFS: as written.
+	// From block 0 iOS 27's system (1685979 blocks) and then the firmware container; from 2097152 (8 GiB, ufs_var_first)
+	// the data volume, 1835003 blocks. Only blocks from write-first on are ever written by the kernel.
+	storage {
+		type-guid = "0fc63daf-8483-4772-8e79-3d69d8477de4";
+		unique-guid = "b581e141-c857-47ad-a5c7-6b23a1f77be1";
+		first-lba = <10567680>;
+		last-lba = <14499834>;
+		write-first = <2097152>;
+	};
+
+	// The loader under Mu-Silicium's miatollPkg: it reports the framebuffer at 0x9c000000 ("Display Reserved",
+	// cont_splash_memory), 1080 x 2400. The Pixel 4a's U-Boot reports the same address: build one or the other.
+	// The payload is at 0xB0000000 here, not 0xF0000000 (on a 4 GB phone that would split the only long stretch of
+	// RAM): the loader is built with LOADER_CFLAGS=-DPAYLOAD_BASE=0xB0000000.
+	loader {
+		fb-base = <0x9C000000>;
+		// log-other-cpu;  (2026-12-20 off: its mid-run log note landed in the data volume and broke it, 12-16 and 12-20 -- the nolog loader)
+	};
+
+	// Mu-Silicium 3.6's miatollPkg (build_uefi.py -d miatoll -m 1, clang 18; devices/miatoll/uefi of the 16.5 tree).
+	uefi {
+		fd-base = <0x9FD00000>;
+		fd-size = <0x200000>;
+	};
+
+	// The first Darwin 27 runs: the kernel on a big core (7, a Cortex-A76) as on 16.5, the EL1 virtual timer on
+	// PPI 3 = interrupt 19 (the tree's arm,armv8-timer: <1 1> <1 2> <1 3> <1 0>), and every part driver off.
+	// What Darwin's interface is told of the screen. The front camera is a hole in the middle of the top edge, clear of the
+	// status bar's clock: no shift.
+	screen {
+		statusbar-leading-shift = <0>;
+		// the firmware's framebuffer reservation: 0x9c000000-0x9d800000, 24 MB of type 0 in Mu-Silicium's memory map
+		// (logs/ios27-183153-ios.txt), Android's cont_splash_region@9c000000: two 1080 x 2400 frames (10 MB each, rounded)
+		// for frames shown by address, not copied
+		flip-region = <0x1800000>;
+	};
+
+	boot {
+		fastboot-product = "curtana";
+		cpus = <8>;
+		bootargs = "bootcpu=7", "vtimer_intid=19", "gpu=0", "metal=0", "wifi=0", "adsp=0", "sound=0", "cam=0",
+		           "touchscreen=1", "buttons=1", "battery=0", "launchd_unsecure_cache=1", "loader_return_after=0";
+	};
+};

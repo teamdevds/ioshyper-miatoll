@@ -28,6 +28,7 @@ darwin/userland/obj27/
 !/arch/arm64/boot/dts/qemu-virt/
 # (ios-hyper) this port's phone: its device package is published (written for this port; no data of the phone's own)
 !/arch/arm64/boot/dts/popsicle/
+!/arch/arm64/boot/dts/miatoll/
 /devices/
 qemu-kernel.log
 

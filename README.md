@@ -1,111 +1,133 @@
-# HakiOS kernel
+# iOS 27 on the Redmi Note 9S
 
-Apple's XNU kernel (`xnu-12377.121.6`, the kernel of Darwin 26 and 27) with what it takes to start Darwin on
-Qualcomm phones and in QEMU: our loader, our drivers, and stand-ins for Apple's closed parts.
+An experimental port of iOS 27.0 (build 24A437) to the **Redmi Note 9S / Note 9 Pro India** (*curtana*, of the
+*miatoll* family; Snapdragon 720G, 4 GB of RAM), beside Android. Apple's open-source XNU kernel runs on the phone
+itself, with drivers for its hardware: this is not an emulator and not a theme.
 
-Nothing of Apple's is in this repository: no firmware, no IPSW, no system images, no screenshots. They are made
-on your machine from files you have.
+It is [ios-hyper](https://github.com/melvincarroz/ios-hyper), the Xiaomi 17 Pro Max port, joined with
+[HakiOS](https://github.com/oosexgang/hakios-xnu-kernel) and the earlier work for this phone. Only what is
+particular to the Note 9S was changed. [Credits](#credits) are below.
 
-## This branch: the Google Pixel 4a (sunfish, SM7150), iOS 27.2
+**Nothing of Apple's, Xiaomi's or Qualcomm's is in this repository.** No firmware, no system images. They are made on
+your own computer, from Apple's IPSW and from files copied off your own phone.
 
-Branch `sunfish-27` of lopro104/hakios_kernel_google_sunfish is upstream's `common` with the Pixel 4a's drivers.
-The board package, the build and boot scripts and the step-by-step guide are in lopro104/hakios_device_google_sunfish
-(branch `sunfish-27`): **[ios27/BUILDING.md](https://github.com/lopro104/hakios_device_google_sunfish/blob/sunfish-27/ios27/BUILDING.md)**,
-and the boot arguments in plain words in [ios27/BOOT-ARGS.md](https://github.com/lopro104/hakios_device_google_sunfish/blob/sunfish-27/ios27/BOOT-ARGS.md).
-On the phone, iOS 27.2 (24B119), December 2026:
+> **This is not ready to install.** It is one developer's port, tested on one phone. It needs an unlocked boot loader
+> and a new partition, and making that partition **erases Android's data**. The scripts that start and install it are not
+> published yet, so what is here is the source, to read, build and take from. You can lose your data or your phone's
+> system: anything you do with it is at your own risk.
 
-| What | State |
+## What works
+
+As last seen on the phone, December 2026.
+
+| Area | State |
 | --- | --- |
-| Boot | From RAM (`fastboot boot` of U-Boot and the loader, nothing flashed); the system image in the phone's own `darwin` partition (`root_darwin=1`). Lock screen about 90 s after the kernel starts. |
-| CPU | All 8 cores, OSM frequency scaling (`cpufreq=1`), temperature limit (`thermal=2`). |
-| Display | The command-mode panel through `panel_autorefresh=1`; brightness slider and auto-brightness (`backlight=2`). |
-| Touch, buttons, battery | FTM5 touch screen, power and volume keys, battery level and charging from the PM6150. |
-| Wi-Fi | The modem and the WCN3990: scan, WPA2 join from Settings, DHCP, Safari, SSH. Stopping the modem hangs (`mpss_no_shutdown=1`). |
-| Bluetooth | The WCN3990's Bluetooth over the UART (`bt=2`): on and off from Settings and Control Center, pairing, and audio to Bluetooth headphones and speakers. |
-| GPU | The Adreno 618 and the Metal plug-in built for it (`HAKIOS_METAL_CHIP=618`): Liquid Glass, blur, wallpapers (`gpu=1 metal=1`). |
-| Sound | The speaker through the audio DSP (`adsp=9`), quieter than Android: without its protection firmware the amplifier is kept at low gain. The microphone records in the kernel but is not connected to iOS yet. |
-| Sensors | Accelerometer, gyroscope, light sensor through the sensors DSP (`fastrpc=1 sns=2`): auto-rotate, auto-brightness. |
-| Storage | `/private/var` on the flash, in `darwin` from 8 GiB on (`var_hfs=` or `var_apfs=1`). |
-| Flashlight, vibration | `torch=3` (Control Center's button), `haptic=5` (the DRV2624 motor). |
-| Not yet | Cellular, camera, the 3.5 mm jack, booting without the PC. |
+| Starting | From the recovery partition, with no computer: Power + Volume Up starts iOS, a normal start is Android. The home screen comes after about 2 minutes |
+| Display | 60 Hz, drawn by the phone's own GPU: Liquid Glass, blur, wallpapers and animations |
+| Brightness | The slider, and Auto-Brightness from the light sensor |
+| Touch and buttons | Multitouch; power and both volume keys; raise to wake |
+| Rotation | From the accelerometer |
+| Wi-Fi | Joins from Settings and joins again by itself after a restart |
+| GPS | A position fix |
+| Sound | The loudspeaker and the microphone |
+| Flashlight | From Control Center |
+| Vibration motor | The driver runs it; iOS's own haptic feedback does not reach it (see below) |
+| Video | H.264 decoded by the processor (a test clip, every frame) |
+| Storage | Apps, photos and settings are kept between restarts, on about 7 GB |
+| Apps | Settings, Safari, Mail, Weather, Photos, Maps and Messages open; Spotlight and the keyboard work |
+| Low Power Mode | Lowers the clocks of the processor and the GPU |
 
-The drivers are listed in [Documentation/drivers.md](Documentation/drivers.md#the-google-pixel-4as-own-sunfish-sm7150).
+## What is only partly there
+
+| Area | State |
+| --- | --- |
+| Smoothness | Not a steady 60 frames a second. Most openings of an app have a pause of about 0.3 s just before the animation, and the first minutes after a start are slow |
+| Bluetooth | Turns on and finds devices. Pairing and audio have not been tested |
+| Haptics and system sounds | iOS's haptic feedback and interface sounds did not work when last checked (11 December) |
+| Battery | About 240 mA with the screen off, because the processor's deep sleep is off: it made the phone hang after 15 to 25 minutes. Charging is slow, about 0.5 A against Android's 1.6 to 1.9 A |
+
+## What does not work
+
+* Calls, SMS and mobile data: the code is here, not finished for this phone.
+* The cameras and the fingerprint reader.
+* Signing in to iCloud, and downloading from the App Store.
+
+Not tested: the 3.5 mm jack.
+
+## Known faults
+
+* Once, a picture of Control Center showed two round buttons with slices missing. It did not come back in about 285 more
+  pictures. The cause is not known; the boot argument `metal_fence=1` is the first suspect.
+* iOS once ended by itself about four minutes after its start (25 December). The log of it was lost.
+* The storage is small, and iOS's own logs and downloads can fill it.
+
+If you see one of these, or another, please open an issue: say what was on the screen and how long after the start.
+
+## How the drawing was made faster
+
+The Adreno 618 draws a frame in 56 tiles, and repeated work in each tile costs the most. Each of these is off without
+its boot argument, and the pictures were compared with it on and off:
+
+| Boot argument | What it does |
+| --- | --- |
+| `metal_hidden=1` | Leaves out full-screen fills that a later one covers |
+| `metal_crop=1` | Draws only the part of a closing app's layer that is used |
+| `metal_keep=1` | Begins a frame with the background kept from the last one, when it is the same (home screen: 11.6 to 7.6 ms) |
+| `metal_fence=1` | Waits for the GPU only in the tiles that need it (about 0.5 ms a frame) |
+
+The code is in [components/metal/plugin](components/metal/plugin/README.md), its tests in `components/metal/plugin/tests`.
 
 ## Where things are
 
 | Directory | What |
 | --- | --- |
-| `arch/arm64/` | The machine: `boot/` (the loader and the UEFI port), `boot/dts/` (the boards), `kernel/`, `include/`, `configs/` (defconfigs), `tools/` |
+| `arch/arm64/boot/dts/miatoll/` | This phone's board files: [what they hold and what to change](arch/arm64/boot/dts/miatoll/README.md) |
+| `tools/miatoll/` | [Making the recovery image](tools/miatoll/README.md) that starts iOS without a computer |
+| `arch/arm64/` | The machine: `boot/` (the loader), `boot/dts/` (the boards), `kernel/`, `include/`, `configs/` |
 | `drivers/` | The drivers (`board/`) and the IOKit stand-ins (`iokit/`) |
-| `include/` | The headers the drivers share with user space |
 | `fs/` | Our APFS, read and written, and the file system in memory |
 | `crypto/`, `security/` | The kernel's cryptography provider; the AMFI stand-in |
-| `init/`, `lib/` | The first programs Darwin runs, and their small C library |
-| `components/` | What makes a part of Darwin work: Metal, Apple ID, the keystore, camera, sound, brightness, wallpaper, status bar, tweaks |
-| `kernel/` | Apple's release, the patches to it, and the tools that assemble, check and build the kernel |
-| `darwin/` | Darwin 26/27 user space: the image and library builders |
-| `tools/`, `workbench/` | The tools; the tests that need no phone |
-| `scripts/` | What you run by hand: set a machine up (`setup-ubuntu.sh`), release the sources (`release.sh`) |
-| `samples/` | Starting points to copy: a phone's own repository, a defconfig of your own |
-| `MAINTAINERS` | Each part of the project: its files, its tests, its documents (`scripts/tests-for.py FILE` says what to run) |
-| `Documentation/` | Everything else ([layout.md](Documentation/layout.md) has the whole map) |
+| `components/` | What makes a part of iOS work: Metal, Bluetooth, brightness, Mail, Spotlight, wallpaper, video |
+| `kernel/` | The patches to Apple's release, and the tools that assemble, check and build the kernel |
+| `darwin/`, `userland/` | The builders of the system image, and the programs added to it |
+| `Documentation/` | Everything else ([layout.md](Documentation/layout.md) has the map) |
 
-## Where it is
+The Note 9S's own drivers in `drivers/board/`: `adreno_a618.c` (GPU), `ft8756.c` (touch), `speaker_tas2562.c`
+(loudspeaker), `miatoll_battery.c`, `sm7150_mpss.c` (modem and Wi-Fi), `sm7150_adsp.c` (audio DSP), `sm7150_rpmh.c`
+(power). [drivers.md](Documentation/drivers.md) lists the rest.
 
-Said plainly, each with where it is recorded; "seen on a phone", "runs in QEMU" and "passes the host tests" are three
-different statements.
+## Building
 
-| What | State |
-| --- | --- |
-| Darwin 27.2 (24B119, the iPhone12,1's files) | The home screen on a Snapdragon 780G phone, from RAM, drawn in software (`gpu=0`); in QEMU the lock screen. [darwin26-boot.md](Documentation/darwin26-boot.md) |
-| Darwin 26.6.2 (23G90) | The home screen on the same phone, first on 31 October 2026. Same document. |
-| Each driver | What it has been seen to do, and how tied it is to one phone: [drivers.md](Documentation/drivers.md); what a phone can turn on next: `tools/boards.py status NAME`. |
-| New, not yet seen on a phone | Bluetooth for Darwin (`bt=2`: the controller's firmware, bluetoothd's service, channel and control), the kernel's own UFS driver in `phone_perf`, one image for a phone ([images.md](Documentation/images.md)). Held by the host tests and, where it can be, by QEMU. |
-| Not there | What Darwin draws with the GPU -- applications' icons, Liquid Glass -- while the GPU is off ([metal-glass.md](Documentation/metal-glass.md)). |
+You need Linux (Ubuntu 24.04 under WSL was used here), LLVM, Apple's IPSW for the iPhone12,1 and your own phone's
+firmware.
 
-A day with a phone, the runs in order and what each must say: [Documentation/phone-test.ru.md](Documentation/phone-test.ru.md).
-
-## How do I build it
-
-1. The kernel: `kernel/build.sh` (or `make kernel-check`, with LLVM's tools). It makes the tree beside the repository
-   and builds `BUILD/obj/mach.development.bcm2837` in it. `build.config.arm64` says what kind of kernel.
+1. The kernel: `kernel/build.sh`.
 2. The loader: `arch/arm64/boot/build.sh`.
-3. Darwin's images: `darwin/userland/root26-darwin.sh` after `darwin/userland/inj26.sh` (`build.config.darwin27`).
+3. The system image: `darwin/userland/inj26.sh`, then `darwin/userland/root26-darwin.sh`.
 
-What each needs: [Documentation/building.md](Documentation/building.md).
+[building.md](Documentation/building.md) says what each one needs, [boot-args.md](Documentation/boot-args.md) what the boot
+arguments do, and [porting.md](Documentation/porting.md) how to begin with another phone.
 
-## How do I run it
+[ios-hyper-guide.md](Documentation/ios-hyper-guide.md) and [README.zh.md](README.zh.md) are ios-hyper's own and are about
+the Xiaomi 17 Pro Max: **do not follow their phone steps on a Note 9S.**
 
-* In QEMU: `make qemu` (the kernel booted as a phone boots it, its shell and its tests), or
-  `tools/qemu-kernel.sh [--defconfig NAME] KERNEL`.
-* On a phone: `./bench enter`, `./bench ramdisk IMAGE`, then `BENCH_DEFCONFIG=NAME ./bench run`, NAME going
-  `phone_first`, `phone_look`, `phone_metal`, `phone_ufs_check`, `phone_perf` on a phone's first day.
-  `tools/defconfig.py --list` names the defconfigs.
+## Credits
 
-The Redwood device package and its U-Boot/Mu-Silicium port are kept in the separate `poco-x5-pro-device` and
-`poco-x5-pro-uefi` repositories beside this checkout; the kernel stays device-generic.
+* [ios-hyper](https://github.com/melvincarroz/ios-hyper) by melvincarroz: the iOS 27 port this one follows.
+* [HakiOS](https://github.com/oosexgang/hakios-xnu-kernel) by oosexgang: the kernel, the loader and the user space under both.
+* [hakios_kernel_google_sunfish](https://github.com/lopro104/hakios_kernel_google_sunfish) by lopro104: the Pixel 4a port,
+  whose chip is this one's near relative.
+* [hakios-sm7125](https://github.com/qdizax-w/hakios-sm7125) by qdizax-w: iOS 16.5 on this same phone, where many of its hardware
+  values come from.
+* [Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium): the phone's UEFI.
 
-A new phone: [Documentation/porting.md](Documentation/porting.md). A phone kept in a repository of its own
-(its `board.dts` at the top) is built with `make phone FROM=URL`.
-
-## How do I submit changes
-
-1. BEST: change the file where it is kept (`drivers/board/thermal.c`, not a copy in an assembled tree), or work in
-   the tree and take it back with `kernel/export.sh`.
-2. LESS GOOD: a patch made elsewhere: apply it to an assembled tree, then `kernel/export.sh`
-   (`kernel/import-patch.sh` does both).
-
-Requirements:
-
-* `make check` passes, and so do `kernel/verify.sh` and `kernel/syntax-check.sh` for a change to the kernel.
-* One topic a commit. The subject starts with what it touches (`drivers/board/thermal:`, `Metal:`, `arch/arm64/boot:`),
-  and the body says why.
-* A driver starts only on the boards whose file lists its feature, and does nothing without its boot argument.
-* Nothing of Apple's, of a phone maker's or of a vendor's is committed: `tools/check-publishable.sh` looks.
-
-More: [CONTRIBUTING.md](CONTRIBUTING.md).
+[NOTICE.md](NOTICE.md) lists every project used, with its licence.
 
 ## Licence
 
-Our work is MIT (`LICENSES/preferred/MIT`); what extends Apple's kernel and what came from HakiOS is APSL 2.0
-(`LICENSES/other/APSL-2.0`). [NOTICE.md](NOTICE.md) has the list.
+There is no one licence for the whole. What extends Apple's kernel and what came from HakiOS is under the
+[Apple Public Source License 2.0](LICENSES/other/APSL-2.0); the tools and documents written for it are
+[MIT](LICENSES/preferred/MIT); some files are under others, the GPL among them, and say so at their top.
+Read [NOTICE.md](NOTICE.md) before you reuse a part.
+
+An unofficial project, not connected with Apple, Xiaomi or Qualcomm. iOS and iPhone are Apple's trademarks.
