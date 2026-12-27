@@ -77,6 +77,9 @@ its boot argument, and the pictures were compared with it on and off:
 
 The code is in [components/metal/plugin](components/metal/plugin/README.md), its tests in `components/metal/plugin/tests`.
 
+Not about drawing: `io_throttle_period_tier1=5 io_throttle_period_tier2=15 io_throttle_period_tier3=25` paces background
+reads for flash instead of a hard disk (28 ms a read, not 228). Swipes were not measurably smoother with it.
+
 ## Where things are
 
 | Directory | What |
